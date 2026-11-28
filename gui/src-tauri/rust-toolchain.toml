@@ -1,0 +1,5 @@
+# Tauri 2 needs a newer Rust than some installed defaults. rustup installs this
+# version for this folder only. The default toolchain does not change.
+[toolchain]
+channel = "1.100.0"
+profile = "minimal"

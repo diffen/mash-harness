@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mash-harness"
+dynamic = ["version"]
+description = "Multi Agent Super Harness"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = []
+
+[project.scripts]
+mash = "mash.cli:main"
+
+[tool.setuptools]
+packages = ["mash"]
+
+[tool.setuptools.dynamic]
+version = {attr = "mash.__version__"}
+
+[tool.setuptools.package-data]
+mash = ["templates/*.txt"]

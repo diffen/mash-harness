@@ -1,0 +1,280 @@
+# mash turn messages
+
+Mash sends the required `log-paths` block and one selected turn block at the start of every agent turn. Place `log-paths` after any preambles and before the selected turn block.
+On a live provider session, that message is a follow-up in the same conversation. Mash does not start a new provider session for each turn.
+Mash replaces placeholders with absolute paths and current values.
+Mash MUST NOT leave template placeholders in the text that the agent receives. Literal angle-bracket text supplied by the user MUST remain unchanged.
+
+Optional blocks:
+- Insert `ask-user-history` only when at least one saved question exists.
+- Before sending `reviewer`, require an accepted implementation log. Before sending `implementer-after-review`, require an accepted review log. If the required reference is absent, stop and tell the user which log is missing and which manual role command can supply it.
+- Use `manual-implementer` for `/implementer` and `manual-reviewer` for `/reviewer`, with or without extra text.
+- Insert `user-follow-up` before the manual template's action instructions only when the command included extra text. Insert that user text unchanged; do not interpret it as template syntax.
+- Insert `continue-after-interrupt` after `log-paths` and before the manual template only when continuing the same interrupted or failed role.
+- Insert `reopen-note` when this role still has unused follow-up instructions from `/reopen`. Place it like `clarify-note`, before `clarify-note`. Drop that role's copy only after the provider completes that turn. After a stop or a failure, insert it again in the next attempt of that role. Render `<reopen-context>` from the completion reason that the latest reopen record saved: `The reviewer reported no blocking issue.` or `The user accepted the result with blockers.`
+- Insert `clarify-note` when this role still has an unused `/clarify` note. In a manual template, place it before `user-follow-up`, or before the action instructions if that block is absent. Then drop that role's copy.
+- Insert `new-session-preamble` when mash starts a new provider session because exact continuation failed or the user changed this role's assignment.
+- Insert `resume-preamble` on each role's first turn after the conversation is selected through `/resume`. Put it after any role prompt and `new-session-preamble`, and before `log-paths`. Do not repeat it for that role until another picker selection. Continuing after Ctrl-C alone does not add it.
+- For a conversation that started as a chat (see `chat-prompts.txt`), the user added a reviewer later. Until mash accepts an implementation log, each implementer attempt starts with the role prompt, also in a live session. For the automatic first attempt, `chat-to-review` replaces `first-implementer`. For a manual attempt and for `invalid-log-retry`, insert `chat-to-review` before the selected block. Insert `chat-transcript` before `chat-to-review` when the implementer session is new and has no context of the chat.
+- For a conversation that started as a chat, `<task>` is fixed text: `This task started as a chat between the user and one agent. The user messages were:`, then each message with its chat turn number, then `Review instructions:` and the text that the user gave when they added the reviewer, or `Check the result of the chat.`
+
+In template text, mash MUST collapse three or more adjacent blank lines to two. Mash MUST preserve user-supplied text unchanged.
+
+Placeholders:
+- `<task>`
+- `<workspace-path>` (directory)
+- `<latest-implementation-log-path>` (latest accepted implementation `.md` file, if any)
+- `<latest-review-log-path>` (latest accepted review `.md` file, if any)
+- `<assigned-log-path>` (current role's output `.md` file; separate from accepted inputs)
+- `<role>`
+- `<previous-turn-context>` (fixed text from saved state, as defined below)
+- `<validation-error>`
+- `<user-follow-up>`
+- `<clarify-note>`
+- `<reopen-note>`
+- `<reopen-context>`
+- `<ask-user-history>`
+- `<chat-transcript>` (saved chat messages and replies, oldest first)
+- `<omitted-turns>` (fixed text: empty, or the number of earlier chat turns that the transcript does not include)
+
+Log paths MUST refer to regular files under `<workspace>/.mash/exchange/<conversation-id>/history/` and MUST be full file paths that end in `.md`. The placeholders use workspace copies for accepted inputs and a separate workspace output. Canonical paths MUST NOT be assigned to agents. Mash chooses the filename, including the turn number. Mash MUST NOT send a log directory.
+
+For manual templates, render `<previous-turn-context>` from the previous saved role and outcome before updating the current attempt. Use fixed text:
+- No previous attempt: `No agent turn has run yet.`
+- Accepted: `The previous ROLE turn was accepted.`
+- Interrupted: `The previous ROLE turn was interrupted. Mash did not accept its log. The workspace may contain partial changes.`
+- Failed: `The previous ROLE turn failed. Mash did not accept its log. The workspace may contain partial changes.`
+- Invalid log: `The previous ROLE attempt ended, but its log failed validation. Mash did not accept that turn.`
+Replace `ROLE` with the saved previous role, independently of the role selected by the command. Do not infer the outcome from log prose. Insert optional user instructions immediately before the paragraph that starts `Inspect the current workspace` in either manual template.
+
+When an accepted log does not exist, replace its full line in `log-paths` with `Latest accepted implementation log: None yet.` or `Latest accepted review log: None yet.` as applicable. Omit any instruction in the selected turn block to read that missing file. Do not substitute an empty history copy or an unaccepted partial file.
+
+---
+
+## log-paths
+
+Latest accepted implementation log: `<latest-implementation-log-path>`
+Latest accepted review log: `<latest-review-log-path>`
+Assigned write file for this turn: `<assigned-log-path>`
+
+Active role: <role>. Complete only this role. Mash starts the other role separately. Create no other protocol log, including through helper agents.
+
+The accepted logs are inputs. Do not change them. You may inspect older turn logs from this same conversation in the history directory containing these files. Their presence alone does not establish acceptance. Write your protocol log only to the assigned write file, with your file-write tool and not with a shell command. That file is not an accepted log for this turn. Keep it when you finish; do not remove `.mash` or its older logs.
+
+---
+
+## first-implementer
+
+Your assigned role is implementer.
+
+User task:
+
+<task>
+
+Workspace: `<workspace-path>`
+
+Write your implementation log to:
+
+`<assigned-log-path>`
+
+This is the first implementer turn. There is no reviewer feedback yet. Do the user task. Write the complete cumulative implementation log at that `.md` path as your last action. Then stop.
+
+---
+
+## implementer-after-review
+
+Your assigned role is implementer.
+
+User task:
+
+<task>
+
+The reviewer set `Blockers: Yes`. Read the reviewer feedback in:
+
+`<latest-review-log-path>`
+
+Inspect the current workspace at:
+
+`<workspace-path>`
+
+Examine each review item under your implementer instructions. Make the changes that you agree with. For a blocker that you disagree with, give your reason in the log or ask the user to decide. Write the complete cumulative implementation log to:
+
+`<assigned-log-path>`
+
+Write that log as your last action. Then stop.
+
+---
+
+## reviewer
+
+Your assigned role is reviewer.
+
+User task:
+
+<task>
+
+The implementer finished. Read the implementation log in:
+
+`<latest-implementation-log-path>`
+
+You may also inspect the current workspace at:
+
+`<workspace-path>`
+
+Judge whether the user task is complete. Report defects, risks, omissions, and incorrect statements. Write your review to:
+
+`<assigned-log-path>`
+
+The first line of that file must be exactly `Blockers: Yes` or `Blockers: No`. Undo any temporary workspace changes before you stop. Write the review log as your last action. Then stop.
+
+---
+
+## invalid-log-retry
+
+Your assigned role is <role>.
+
+Mash did not accept the log for this turn. <validation-error>
+
+Write the assigned log now to:
+
+`<assigned-log-path>`
+
+Do not do other work on this retry. Write that log as your last action. Then stop.
+
+---
+
+## continue-after-interrupt
+
+You are continuing your interrupted or failed turn. Mash did not accept its log. The workspace may contain partial changes. If a partial log exists at your assigned path, inspect it before you continue. That file is not proof that the previous work finished. Complete your assigned work from the current files, then replace the assigned log as your last action.
+
+---
+
+## resume-preamble
+
+Mash resumed this conversation. The workspace may have changed while mash was stopped. Inspect the current files before you continue.
+
+---
+
+## new-session-preamble
+
+Mash started a new provider session for this role. The previous session is not available in this session.
+
+User task:
+
+<task>
+
+Workspace: `<workspace-path>`
+
+Read both latest accepted logs listed in the `log-paths` block when they exist. They contain the saved record from the previous sessions. Your assigned write file is separate and may be empty or contain unaccepted partial work.
+
+---
+
+## manual-implementer
+
+Your assigned role is implementer.
+
+The user asked you to work on the current task.
+
+User task:
+
+<task>
+
+Workspace: `<workspace-path>`
+
+<previous-turn-context>
+
+Inspect the current workspace and the accepted logs supplied above when they exist. Complete the user task under the user instructions for this turn. If no extra instructions were supplied, use the original task and your normal implementer instructions. Write the complete cumulative implementation log to:
+
+`<assigned-log-path>`
+
+Write that log as your last action. Then stop.
+
+---
+
+## manual-reviewer
+
+Your assigned role is reviewer.
+
+The user asked you to review the current work.
+
+User task:
+
+<task>
+
+Workspace: `<workspace-path>`
+
+<previous-turn-context>
+
+Inspect the current workspace and the accepted logs supplied above when they exist. Judge the work against the user task under the user instructions for this turn. If no extra instructions were supplied, use the original task and your normal reviewer instructions. Review the available work even if the implementer has no accepted log. Undo any temporary workspace changes before you finish. Write your review to:
+
+`<assigned-log-path>`
+
+The first line must be exactly `Blockers: Yes` or `Blockers: No`. Write that log as your last action. Then stop.
+
+---
+
+## chat-to-review
+
+Your assigned role is implementer.
+
+This conversation started as a chat between the user and you, without a reviewer and without protocol logs. The user added a reviewer. From now on, the implementer instructions and the log protocol above apply.
+
+User task:
+
+<task>
+
+Workspace: `<workspace-path>`
+
+Write a complete cumulative implementation log of the chat result to:
+
+`<assigned-log-path>`
+
+- List in **Files added**, **Files updated**, and **Files deleted** the workspace changes that the chat made. Use your session context, the chat transcript when mash supplies it, and the current workspace. Use Git too, if the workspace is a repository. Confirm each change in the workspace before you list it.
+- State in **Explanations** the answers of the chat that the reviewer must check.
+- State in **Explanations** the workspace changes that you found but cannot connect to the chat, for example changes that existed before the chat. Do not list them as chat changes.
+- Put each change or answer that you cannot verify under the heading "Not verified" in **Explanations**, with the reason.
+- If the review instructions ask for more work, do that work before you write the log.
+
+Write that log as your last action. Then stop.
+
+---
+
+## chat-transcript
+
+Your session does not contain the chat. The saved transcript of the chat turns follows, oldest turn first. It is a record of the messages and replies, not a verified record of workspace changes. <omitted-turns>
+
+<chat-transcript>
+
+---
+
+## user-follow-up
+
+User instructions for this turn:
+
+<user-follow-up>
+
+---
+
+## reopen-note
+
+The user continued this conversation after it was complete. <reopen-context> The user gave these follow-up instructions for both roles:
+
+<reopen-note>
+
+The follow-up instructions extend the user task. The implementer does the follow-up work. The reviewer judges the current result against the user task and all follow-up instructions. The accepted logs from before this continuation are the record of the earlier work. The workspace may have changed after the conversation was complete. Inspect the current files before you continue. The implementation log stays cumulative: it describes the full current result from the start of the conversation.
+
+---
+
+## clarify-note
+
+User clarification for both roles:
+
+<clarify-note>
+
+---
+
+## ask-user-history
+
+User answers from earlier questions are below as a JSON array, in saved order. Each record gives the role that asked, the questions, and the answers in question order. Questions can include options and a multiple-selection flag. An answer can be a selected option or text that the user typed. These answers are user decisions. Follow them, including their text instructions. A later answer replaces an earlier answer on the same item.
+
+<ask-user-history>

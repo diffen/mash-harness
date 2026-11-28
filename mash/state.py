@@ -1,0 +1,814 @@
+"""Atomic conversation records and turn acceptance."""
+from __future__ import annotations
+import copy
+import fcntl
+import hashlib
+import shutil
+import json
+import os
+import stat
+import tempfile
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from .exchange import (check_exchange, ensure_directory, exchange_root,
+                       prepare_exchange, regular_file)
+
+ROLES = ("implementer", "reviewer")
+# Outcomes of a chat turn (a turn of a conversation without a reviewer).
+CHAT_OUTCOMES = ("replied", "interrupted", "failed")
+MISSING = "The assigned log file is missing or empty."
+INVALID = "The first line of the review log is not exactly Blockers: Yes or Blockers: No."
+UNWRITTEN = "The agent did not write the assigned log during this attempt."
+
+
+class LogValidationError(ValueError):
+    """The assigned log is missing, unwritten, or invalid."""
+
+
+def _log_stamp(info):
+    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns]
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def atomic_write(path: Path, data: bytes):
+    fd, name = tempfile.mkstemp(prefix=".mash-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(name, path)
+        directory = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+
+class Conversation:
+    def __init__(self, directory, data):
+        self.directory = Path(directory).resolve()
+        self.data = data
+        self.notices = []
+        # Optional callable. Mash calls it with this conversation after each
+        # save. The engine sets it from its UI (see UI.conversation_saved).
+        self.observer = None
+
+    @classmethod
+    def create(cls, state_dir, workspace, task, settings):
+        state_dir = Path(state_dir).expanduser().resolve()
+        workspace = Path(workspace).expanduser().resolve()
+        if state_dir == workspace or workspace in state_dir.parents:
+            raise ValueError("The state directory must be outside the workspace.")
+        # A conversation without a reviewer is a chat: one agent, no protocol logs.
+        chat = settings["roles"].get("reviewer") is None
+        identifier = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S-") + uuid.uuid4().hex[:12]
+        directory = state_dir / identifier
+        directory.mkdir(parents=True, mode=0o700)
+        directory.chmod(0o700)
+        (directory / "history").mkdir(mode=0o700)
+        if chat:
+            (directory / "chat").mkdir(mode=0o700)
+        data = dict(schema_version=1, id=identifier, task=task, workspace=str(workspace),
+            status="in_progress", next_role="implementer", turn_number=0, turn_phase=None,
+            current_role=None, assigned_log_path=None, previous_role=None, previous_outcome=None,
+            latest_accepted_logs={r: None for r in ROLES}, pending_finalization=None,
+            accepted_turns=[], pending_review_limit_decision=False, completion_reason=None,
+            session_prompt_sent={r: False for r in ROLES},
+            provider_sessions={r: None for r in ROLES}, clarify_notes={r: None for r in ROLES},
+            ask_user_history=[], resume_pending=[], attempt_id=None, validation_failures=0,
+            role_changes=[], replacement_pending=[], user_instructions=[],
+            reopenings=[], reopen_notes={r: None for r in ROLES},
+            created_at=now(), updated_at=now(), **settings)
+        for choice in data["roles"].values():
+            if choice is not None:
+                choice.setdefault("effort", None)
+        if chat:
+            # Schema 2: a mash version without chat support refuses the file,
+            # also after a reviewer is added (see Conversation.load).
+            # A chat has no review loop and no exchange directory. Mash
+            # prepares the exchange when the user adds a reviewer.
+            data.update(schema_version=2, next_role=None, max_reviews=None,
+                        chat_turns=[], chat_continue_pending=False,
+                        review_handoff_pending=False, conversions=[],
+                        exchange_layout_version=1,
+                        exchange_root=str(exchange_root(workspace, identifier)))
+        else:
+            data.update(exchange_layout_version=1,
+                        exchange_root=str(prepare_exchange(workspace, identifier)))
+        obj = cls(directory, data)
+        obj.save()
+        return obj
+
+    @classmethod
+    def load(cls, directory):
+        directory = Path(directory).resolve()
+        data = json.loads((directory / "conversation.json").read_text())
+        if not isinstance(data, dict) or data.get("schema_version") not in (1, 2) or data.get("id") != directory.name:
+            raise ValueError("Invalid conversation schema or identifier.")
+        if data.get("status") not in {"in_progress", "interrupted", "completed", "aborted"}:
+            raise ValueError("Invalid conversation status.")
+        required = {"task", "workspace", "next_role", "turn_number", "turn_phase", "current_role",
+                    "assigned_log_path", "previous_role", "previous_outcome", "latest_accepted_logs",
+                    "pending_finalization", "accepted_turns", "pending_review_limit_decision",
+                    "completion_reason", "roles", "provider_sessions", "session_prompt_sent",
+                    "clarify_notes", "ask_user_history", "resume_pending", "attempt_id",
+                    "validation_failures", "max_reviews", "ctrl_c_cleanup_seconds", "yolo",
+                    "permission_mode", "created_at", "updated_at"}
+        if required - data.keys():
+            raise ValueError("Conversation state is incomplete.")
+        for key in ("roles", "provider_sessions", "session_prompt_sent", "clarify_notes", "latest_accepted_logs"):
+            if not isinstance(data[key], dict) or set(data[key]) != set(ROLES):
+                raise ValueError(f"Invalid saved role data: {key}")
+        chat = data["roles"]["reviewer"] is None
+        if data["schema_version"] == 2:
+            cls._check_chat_fields(data)
+        elif chat:
+            raise ValueError("Invalid saved role settings.")
+        limit = data["max_reviews"]
+        if (data["turn_phase"] not in {None, "running", "finalizing", "accepted"}
+                or type(data["turn_number"]) is not int or data["turn_number"] < 0
+                or (limit is not None if chat else (type(limit) is not int or limit <= 0))):
+            raise ValueError("Invalid saved turn state or review limit.")
+        for role, choice in data["roles"].items():
+            if choice is None and role == "reviewer" and chat:
+                continue
+            if not isinstance(choice, dict):
+                raise ValueError("Invalid saved role settings.")
+            effort = choice.get("effort")
+            if effort is not None and (not isinstance(effort, str) or not effort.strip()):
+                raise ValueError("Invalid saved reasoning effort.")
+            choice.setdefault("effort", None)
+        obj = cls(directory, data)
+        for key in ("role_changes", "replacement_pending", "user_instructions", "reopenings"):
+            if not isinstance(data.get(key, []), list):
+                raise ValueError(f"Invalid saved {key}.")
+            data.setdefault(key, [])
+        if any(role not in ROLES for role in data["replacement_pending"]):
+            raise ValueError("Invalid pending replacement role.")
+        notices = data.setdefault("new_session_notice_pending", [])
+        if not isinstance(notices, list) or any(role not in ROLES for role in notices):
+            raise ValueError("Invalid pending new-session notice role.")
+        notes = data.setdefault("reopen_notes", {r: None for r in ROLES})
+        if (not isinstance(notes, dict) or set(notes) != set(ROLES)
+                or any(v is not None and not isinstance(v, str) for v in notes.values())):
+            raise ValueError("Invalid saved follow-up instructions.")
+        if any(notes.values()) and not data["reopenings"]:
+            raise ValueError("Saved follow-up instructions have no reopen record.")
+        sessions = data.setdefault("grok_permission_sessions", {})
+        grants = data.setdefault("grok_persistent_grants", [])
+        if not isinstance(sessions, dict) or any(r not in ROLES or not isinstance(s, str) for r, s in sessions.items()):
+            raise ValueError("Invalid saved Grok permission sessions.")
+        if not isinstance(grants, list) or any(r not in ROLES for r in grants):
+            raise ValueError("Invalid saved Grok approvals.")
+        layout = data.get("exchange_layout_version")
+        if layout is not None and (type(layout) is not int or layout != 1):
+            raise ValueError("Unsupported exchange layout.")
+        expected = exchange_root(Path(data["workspace"]), data["id"])
+        if layout and data.get("exchange_root") != str(expected):
+            raise ValueError("Invalid saved exchange root.")
+        for path in data["latest_accepted_logs"].values():
+            if path and (Path(path).parent != directory / "history" or Path(path).resolve().parent != directory / "history"):
+                raise ValueError("Invalid saved canonical log path.")
+        assigned = data.get("assigned_log_path")
+        if assigned:
+            parent = expected / "history" if layout else directory / "history"
+            if Path(assigned).parent != parent:
+                raise ValueError("Invalid saved assigned log path.")
+            if data["current_role"] not in ROLES or Path(assigned).name != obj.log_path(data["turn_number"], data["current_role"]).name:
+                raise ValueError("Invalid saved assigned log name.")
+        migration = data.get("exchange_migration_pending", [])
+        if not isinstance(migration, list) or any(role not in ROLES for role in migration):
+            raise ValueError("Invalid pending exchange migration.")
+        pending = data.get("pending_finalization")
+        if data["turn_phase"] == "finalizing":
+            if not isinstance(pending, dict):
+                raise ValueError("Missing finalization data.")
+            if layout and not pending.get("digest"):
+                raise ValueError("Missing finalization digest.")
+            role_file = Path(pending["role_file"])
+            expected_parent = directory / ("pending" if pending.get("digest") else "history")
+            if role_file.parent != expected_parent or role_file.resolve().parent != expected_parent:
+                raise ValueError("Invalid finalization source.")
+            source = pending.get("other_source")
+            if source and (Path(source).parent != directory / "history" or Path(source).resolve().parent != directory / "history"):
+                raise ValueError("Invalid finalization history source.")
+        return obj
+
+    @staticmethod
+    def _check_chat_fields(data):
+        """Check the fields of a conversation that started as a chat (schema 2)."""
+        turns = data.get("chat_turns")
+        if not isinstance(turns, list):
+            raise ValueError("Invalid saved chat turns.")
+        for index, turn in enumerate(turns, 1):
+            if (not isinstance(turn, dict) or type(turn.get("number")) is not int or turn["number"] != index
+                    or turn.get("outcome") not in (None, *CHAT_OUTCOMES)
+                    or (turn.get("outcome") is None and index != len(turns))):
+                raise ValueError("Invalid saved chat turn.")
+        if not isinstance(data.get("conversions"), list):
+            raise ValueError("Invalid saved reviewer additions.")
+        for key in ("chat_continue_pending", "review_handoff_pending"):
+            if not isinstance(data.get(key), bool):
+                raise ValueError(f"Invalid saved {key}.")
+        chat = data["roles"]["reviewer"] is None
+        if chat and (data["status"] not in {"in_progress"} or data["turn_phase"] is not None
+                     or data["turn_number"] != 0 or data["accepted_turns"]
+                     or data["next_role"] is not None or data["conversions"]):
+            raise ValueError("Invalid saved chat state.")
+        if not chat and len(data["conversions"]) != 1:
+            raise ValueError("Invalid saved reviewer additions.")
+
+    @property
+    def chat(self):
+        """True for a conversation without a reviewer: one agent and no protocol logs."""
+        return self.data["roles"]["reviewer"] is None
+
+    @property
+    def chat_origin(self):
+        """True for a conversation that started as a chat, also after a reviewer was added."""
+        return self.data.get("schema_version") == 2
+
+    @property
+    def chat_running(self):
+        """True while a chat turn has no outcome: it runs, or its process stopped."""
+        turns = self.data.get("chat_turns") or []
+        return bool(turns) and turns[-1]["outcome"] is None
+
+    @property
+    def incomplete(self):
+        return self.data["status"] in {"in_progress", "interrupted"}
+
+    @property
+    def review_count(self):
+        return sum(t["role"] == "reviewer" for t in self.data["accepted_turns"])
+
+    def save(self):
+        self.data["updated_at"] = now()
+        atomic_write(self.directory / "conversation.json",
+                     (json.dumps(self.data, indent=2, ensure_ascii=False) + "\n").encode())
+        if self.observer is not None:
+            self.observer(self)
+
+    def event(self, kind, **values):
+        fd = os.open(self.directory / "events.ndjson", os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"time": now(), "kind": kind, **values}, ensure_ascii=False) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+
+    def log_path(self, number, role):
+        name = "implementation" if role == "implementer" else "review"
+        return self.directory / "history" / f"turn-{number:03d}-{name}-log.md"
+
+    @property
+    def exchange_root(self):
+        return exchange_root(Path(self.data["workspace"]), self.data["id"])
+
+    def exchange_log_path(self, number, role):
+        return self.exchange_root / "history" / self.log_path(number, role).name
+
+    def input_log_path(self, role):
+        source = self.data["latest_accepted_logs"][role]
+        return str(self.exchange_root / "history" / Path(source).name) if source else None
+
+    def sync_exchange(self):
+        d = self.data
+        if d.get("exchange_root", str(self.exchange_root)) != str(self.exchange_root):
+            raise ValueError("Exchange location does not match the saved conversation.")
+        if (self.directory / "history").is_symlink():
+            raise ValueError("Canonical history must not be a symlink.")
+        prepare_exchange(Path(d["workspace"]), d["id"])
+        for turn in d["accepted_turns"]:
+            source = self.log_path(turn["turn_number"], turn["role"])
+            target = self.exchange_log_path(turn["turn_number"], turn["role"])
+            try:
+                info = target.lstat()
+            except FileNotFoundError:
+                info = None
+            linked = info is not None and (stat.S_ISLNK(info.st_mode)
+                or (stat.S_ISREG(info.st_mode) and info.st_nlink > 1))
+            if info is not None and not linked and not stat.S_ISREG(info.st_mode):
+                raise ValueError(f"Cannot restore the accepted log because its path is not a regular file: {target}. Move it aside, then retry.")
+            source_info = source.lstat()
+            # Replacing this workspace link will restore the canonical file's single link.
+            canonical_link = (info is not None and stat.S_ISREG(info.st_mode)
+                and stat.S_ISREG(source_info.st_mode) and source_info.st_nlink == 2
+                and (info.st_dev, info.st_ino) == (source_info.st_dev, source_info.st_ino))
+            if not canonical_link:
+                regular_file(source)
+            body = source.read_bytes()
+            if linked or info is None or target.read_bytes() != body:
+                atomic_write(target, body)
+                if linked:
+                    regular_file(source)
+                    self.notice(f"Restored the accepted log from canonical history: {target}. Replaced the workspace link without changing its target content.")
+
+    def migrate_exchange(self):
+        d = self.data
+        if d.get("exchange_layout_version"):
+            self.sync_exchange()
+            return
+        if d["turn_phase"] == "finalizing":
+            raise ValueError("Finish saved acceptance before migrating log paths.")
+        self.sync_exchange()
+        before = copy.deepcopy(d)
+        assigned = d.get("assigned_log_path")
+        if assigned:
+            target = self.exchange_log_path(d["turn_number"], d["current_role"])
+            if d["turn_phase"] == "running" and regular_file(Path(assigned), missing=True):
+                body = Path(assigned).read_bytes()
+                if regular_file(target, missing=True):
+                    if target.read_bytes() != body:
+                        raise ValueError(f"Conflicting partial logs; preserve both files: {assigned} and {target}")
+                else:
+                    atomic_write(target, body)
+            d["assigned_log_path"] = str(target)
+        d.update(exchange_layout_version=1, exchange_root=str(self.exchange_root))
+        # Old provider sessions retain instructions and external writable roots.
+        # Replace them after migration so the new protocol applies in full.
+        for role in ROLES:
+            d["provider_sessions"][role] = None
+            d["session_prompt_sent"][role] = False
+        d["exchange_migration_pending"] = list(ROLES)
+        try:
+            self.save()
+        except BaseException:
+            self.data = before
+            raise
+        self.notice("Migrated log paths to the workspace exchange. Each role will use a new provider session.")
+
+    def notice(self, message):
+        self.event("exchange_notice", message=message)
+        self.notices.append(message)
+
+    def delete(self):
+        target = check_exchange(Path(self.data["workspace"]), self.data["id"])
+        saved = self.data.get("exchange_root")
+        if saved and saved != str(target):
+            raise ValueError("Exchange location does not match the saved conversation.")
+        if target.exists():
+            shutil.rmtree(target)
+        shutil.rmtree(self.directory)
+
+    def prepare(self, role, retry=False):
+        d = self.data
+        if self.chat:
+            raise ValueError("A chat has no implementer or reviewer turns. Send a message, or add a reviewer.")
+        if d["turn_phase"] == "finalizing":
+            raise ValueError("Finish saved log acceptance before another turn.")
+        if d["pending_review_limit_decision"]:
+            raise ValueError("Resolve the review limit before another turn.")
+        self.migrate_exchange()
+        before = copy.deepcopy(d)
+        same = d["current_role"] == role and d["turn_phase"] == "running"
+        continuation = same and d["previous_outcome"] in {"interrupted", "failed"}
+        number = d["turn_number"] if same else d["turn_number"] + 1
+        path = self.exchange_log_path(number, role)
+        if any(t["turn_number"] == number and t["role"] == role for t in d["accepted_turns"]):
+            raise ValueError(f"Cannot use an accepted log as turn output: {path}")
+        exists = regular_file(path, missing=True)
+        if same and not exists:
+            self.notice(f"The partial log is missing: {path}. The next attempt starts with an empty log.")
+        created = False
+        try:
+            if not same and exists:
+                if path.stat().st_size:
+                    # Reserve a unique name before the move. Keep it if any later step fails.
+                    with path.open("rb") as source:
+                        os.fsync(source.fileno())
+                    fd, name = tempfile.mkstemp(prefix=path.stem + ".recovered-", suffix=".md", dir=path.parent)
+                    os.close(fd)
+                    backup = Path(name)
+                    try:
+                        os.replace(path, backup)
+                    except OSError:
+                        backup.unlink(missing_ok=True)
+                        raise
+                    directory = os.open(path.parent, os.O_RDONLY)
+                    try:
+                        os.fsync(directory)
+                    finally:
+                        os.close(directory)
+                    self.notice(f"An extra log file was preserved at {backup}. It is not an accepted log. The new turn starts with an empty log.")
+                    exists = False
+                else:
+                    self.notice(f"Reused an empty extra log file: {path}.")
+            if not exists:
+                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                os.close(fd)
+                created = True
+            if not same:
+                d["validation_failures"] = 0
+            d.update(turn_number=number, current_role=role, assigned_log_path=str(path), next_role=role,
+                     turn_phase="running", status="in_progress", attempt_id=uuid.uuid4().hex,
+                     assigned_log_stamp=_log_stamp(path.stat()))
+            self.save()
+        except BaseException:
+            self.data = before
+            if created:
+                path.unlink(missing_ok=True)
+            raise
+        self.event("attempt", attempt_id=d["attempt_id"], role=role, retry=retry)
+        return continuation
+
+    def interrupt(self, outcome="interrupted"):
+        if self.data["turn_phase"] != "running":
+            return
+        self.data.update(status="interrupted", previous_role=self.data["current_role"],
+                         previous_outcome=outcome)
+        self.save()
+
+    def _validated_output(self):
+        expected = (self.exchange_log_path(self.data["turn_number"], self.data["current_role"])
+                    if self.data.get("exchange_layout_version") else
+                    self.log_path(self.data["turn_number"], self.data["current_role"]))
+        if self.data["assigned_log_path"] != str(expected):
+            raise ValueError("Invalid assigned output path.")
+        check_exchange(Path(self.data["workspace"]), self.data["id"])
+        path = Path(self.data["assigned_log_path"])
+        try:
+            regular_file(path)
+            with path.open("rb") as log:
+                stamp = _log_stamp(os.fstat(log.fileno()))
+                body = log.read()
+        except FileNotFoundError:
+            return b"", MISSING, None
+        if body and stamp == self.data.get("assigned_log_stamp"):
+            return body, UNWRITTEN, None
+        error, blockers = self.validate_bytes(body)
+        return body, error, blockers
+
+    def validate(self):
+        _, error, blockers = self._validated_output()
+        return error, blockers
+
+    def validate_bytes(self, body):
+        if not body:
+            return MISSING, None
+        if self.data["current_role"] == "reviewer":
+            first = body.split(b"\n", 1)[0].removesuffix(b"\r")
+            if first not in (b"Blockers: Yes", b"Blockers: No"):
+                return INVALID, None
+            return None, first == b"Blockers: Yes"
+        return None, None
+
+    def begin_finalization(self, attempt_id):
+        d = self.data
+        if d["attempt_id"] != attempt_id or d["status"] != "in_progress" or d["turn_phase"] != "running":
+            return False
+        body, error, blockers = self._validated_output()
+        if error:
+            raise LogValidationError(error)
+        other = "reviewer" if d["current_role"] == "implementer" else "implementer"
+        staged = ensure_directory(self.directory / "pending") / (attempt_id + ".md")
+        regular_file(staged, missing=True)
+        atomic_write(staged, body)
+        before = copy.deepcopy(d)
+        d["pending_finalization"] = dict(role_file=str(staged),
+            digest=hashlib.sha256(body).hexdigest(),
+            canonical_destination=str(self.log_path(d["turn_number"], d["current_role"])),
+            other_source=d["latest_accepted_logs"][other], blockers=blockers)
+        d["turn_phase"] = "finalizing"
+        try:
+            self.save()
+        except BaseException:
+            self.data = before
+            raise
+        return True
+
+    def finalize(self):
+        d = self.data
+        before = copy.deepcopy(d)
+        if d["turn_phase"] != "finalizing":
+            return
+        pending = d["pending_finalization"]
+        # Required source reads happen before state mutation.
+        source = Path(pending["role_file"])
+        regular_file(source)
+        role_body = source.read_bytes()
+        if pending.get("digest") and hashlib.sha256(role_body).hexdigest() != pending["digest"]:
+            raise ValueError("The staged log digest does not match. Acceptance remains pending.")
+        destination = self.log_path(d["turn_number"], d["current_role"])
+        if pending.get("canonical_destination", str(destination)) != str(destination):
+            raise ValueError("Invalid canonical destination.")
+        if pending["other_source"]:
+            regular_file(Path(pending["other_source"]))
+        other = "reviewer" if d["current_role"] == "implementer" else "implementer"
+        body = Path(pending["other_source"]).read_bytes() if pending["other_source"] else b""
+        for target, content in ((destination, role_body), (self.log_path(d["turn_number"], other), body)):
+            regular_file(target, missing=True)
+            atomic_write(target, content)
+        d["latest_accepted_logs"][d["current_role"]] = str(destination)
+        if not any(t["turn_number"] == d["turn_number"] for t in d["accepted_turns"]):
+            d["accepted_turns"].append(dict(turn_number=d["turn_number"], role=d["current_role"]))
+        d.update(turn_phase="accepted", status="in_progress", next_role=other,
+                 previous_role=d["current_role"], previous_outcome="accepted")
+        if d["current_role"] == "reviewer":
+            if pending["blockers"] is False:
+                d.update(status="completed", completion_reason="reviewer_approved", next_role=None)
+            elif self.review_count >= d["max_reviews"]:
+                d["pending_review_limit_decision"] = True
+        d["pending_finalization"] = None
+        d.pop("assigned_log_stamp", None)
+        if d["current_role"] in d.get("exchange_migration_pending", []):
+            d["exchange_migration_pending"].remove(d["current_role"])
+        if d["current_role"] in d.get("replacement_pending", []):
+            d["replacement_pending"].remove(d["current_role"])
+        if d["current_role"] == "implementer" and d.get("review_handoff_pending"):
+            # The first accepted implementation log ends the chat handoff.
+            d["review_handoff_pending"] = False
+        try:
+            self.save()
+        except BaseException:
+            self.data = before
+            raise
+
+        if pending.get("digest"):
+            source.unlink(missing_ok=True)
+        if d.get("exchange_layout_version"):
+            self.sync_exchange()
+
+    def recover(self):
+        if self.chat:
+            self.recover_chat()
+            return
+        if self.data["turn_phase"] == "finalizing":
+            self.finalize()
+        elif self.data["turn_phase"] == "running":
+            self.interrupt()
+        self.migrate_exchange()
+
+    # Chat turns. A chat has no exchange files: the messages and replies are
+    # canonical records in the `chat` directory of the conversation.
+
+    def chat_path(self, number, kind):
+        """Return the canonical file of a chat turn. `kind` is "message" or "reply"."""
+        return self.directory / "chat" / f"turn-{number:03d}-{kind}.md"
+
+    def begin_chat_turn(self, text):
+        """Save the user message and a new chat turn without an outcome. Return its number."""
+        if not self.chat:
+            raise ValueError("This conversation has a reviewer. Run a role to continue it.")
+        if self.chat_running:
+            raise ValueError("A chat turn is active. Wait for the reply, or stop the turn.")
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("Enter a message.")
+        d = self.data
+        number = len(d["chat_turns"]) + 1
+        ensure_directory(self.directory / "chat")
+        # A message file without a turn record is a remainder of a failed save.
+        path = self.chat_path(number, "message")
+        regular_file(path, missing=True)
+        atomic_write(path, text.encode("utf-8"))
+        before = copy.deepcopy(d)
+        d["chat_turns"].append(dict(number=number, outcome=None, started_at=now(), ended_at=None))
+        d["current_role"] = "implementer"
+        try:
+            self.save()
+        except BaseException:
+            if not self._saved_as(d):
+                self.data = before
+            raise
+        self.event("chat_message", number=number)
+        return number
+
+    def end_chat_turn(self, number, outcome, reply):
+        """Save the reply and the outcome of the active chat turn."""
+        if outcome not in CHAT_OUTCOMES:
+            raise ValueError("Unknown chat outcome.")
+        d = self.data
+        turn = d["chat_turns"][-1] if d.get("chat_turns") else None
+        if turn is None or turn["number"] != number or turn["outcome"] is not None:
+            raise ValueError("The chat turn is not active.")
+        path = self.chat_path(number, "reply")
+        regular_file(path, missing=True)
+        atomic_write(path, (reply or "").encode("utf-8"))
+        turn.update(outcome=outcome, ended_at=now())
+        d["chat_continue_pending"] = outcome != "replied"
+        if outcome == "replied" and "implementer" in d.get("replacement_pending", []):
+            d["replacement_pending"].remove("implementer")
+        self.save()
+        self.event("chat_reply", number=number, outcome=outcome)
+
+    def recover_chat(self):
+        """Give a chat turn whose process stopped the outcome `interrupted`. Start no turn."""
+        if not self.chat_running:
+            return
+        number = self.data["chat_turns"][-1]["number"]
+        reply = self.chat_path(number, "reply")
+        body = reply.read_text(encoding="utf-8", errors="replace") if regular_file(reply, missing=True) else ""
+        self.end_chat_turn(number, "interrupted", body)
+
+    def chat_records(self):
+        """Return the recorded chat turns with their message and reply text."""
+        out = []
+        for turn in self.data.get("chat_turns") or []:
+            record = dict(turn)
+            for kind in ("message", "reply"):
+                path = self.chat_path(turn["number"], kind)
+                try:
+                    record[kind] = path.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    record[kind] = None if kind == "reply" else ""
+            out.append(record)
+        return out
+
+    def add_reviewer(self, choice, reviews, text=""):
+        """Make a chat a normal implementer-reviewer task. Start no turn.
+
+        The implementer session stays. Its next turn gets the implementer role
+        prompt and the handoff block until mash accepts an implementation log.
+        """
+        if not self.chat:
+            raise ValueError("This conversation already has a reviewer.")
+        if self.chat_running:
+            raise ValueError("A chat turn is active. Wait for the reply, or stop the turn.")
+        if not self.data["chat_turns"]:
+            raise ValueError("Send a message before you add a reviewer.")
+        if not isinstance(choice, dict) or not choice.get("provider"):
+            raise ValueError("Select a reviewer provider.")
+        if type(reviews) is not int or reviews <= 0:
+            raise ValueError("Enter a positive integer.")
+        text = (text or "").strip()
+        d = self.data
+        before = copy.deepcopy(d)
+        reviewer = {key: choice.get(key) or None for key in ("provider", "model", "effort")}
+        d["conversions"].append(dict(time=now(), chat_turns=len(d["chat_turns"]),
+                                     text=text, reviewer=copy.deepcopy(reviewer)))
+        if text:
+            d.setdefault("user_instructions", []).append({"role": "both", "text": text})
+        d["roles"]["reviewer"] = reviewer
+        d.update(max_reviews=reviews, status="in_progress", next_role="implementer",
+                 current_role=None, turn_number=0, turn_phase=None,
+                 previous_role=None, previous_outcome=None, review_handoff_pending=True)
+        try:
+            self.save()
+        except BaseException:
+            if not self._saved_as(d):
+                self.data = before
+            raise
+        self.event("reviewer_added", **d["conversions"][-1])
+
+    def set_review_limit(self, limit):
+        if type(limit) is not int or limit <= 0:
+            raise ValueError("Enter a positive integer.")
+        if not self.incomplete:
+            raise ValueError("This conversation has ended.")
+        if self.chat:
+            raise ValueError("A chat has no review limit. Add a reviewer to start reviews.")
+        if limit <= self.data["max_reviews"]:
+            raise ValueError(f"Enter a limit greater than {self.data['max_reviews']} for this conversation.")
+        before = copy.deepcopy(self.data)
+        self.data["max_reviews"] = limit
+        if self.review_count < limit:
+            self.data["pending_review_limit_decision"] = False
+        try:
+            self.save()
+        except BaseException:
+            self.data = before
+            raise
+
+    def change_role(self, role, choice):
+        if not self.incomplete or role not in ROLES:
+            raise ValueError("Select a role in an incomplete conversation.")
+        if self.chat and role != "implementer":
+            raise ValueError("A chat has no reviewer. Add a reviewer instead.")
+        if self.chat_running:
+            raise ValueError("A chat turn is active. Wait for the reply, or stop the turn.")
+        if not isinstance(choice, dict) or not choice.get("provider"):
+            raise ValueError("Select a provider.")
+        if self.data["turn_phase"] == "finalizing":
+            raise ValueError("Finish pending log acceptance before changing a role. Select /implementer or /reviewer first.")
+        old = self.data["roles"][role]
+        if all(old.get(key) == choice.get(key) for key in ("provider", "model", "effort")):
+            return False
+        before = copy.deepcopy(self.data)
+        self.data.setdefault("role_changes", []).append({
+            "time": now(), "role": role, "turn_number": self.data["turn_number"],
+            "from": copy.deepcopy(old), "to": copy.deepcopy(choice),
+            "previous_session_id": self.data["provider_sessions"][role]})
+        self.data["roles"][role] = copy.deepcopy(choice)
+        self.data["provider_sessions"][role] = None
+        self.data["session_prompt_sent"][role] = False
+        pending = self.data.setdefault("replacement_pending", [])
+        if role not in pending:
+            pending.append(role)
+        try:
+            self.save()
+        except BaseException:
+            self.data = before
+            raise
+        return True
+
+    def reopen(self, text, reviews):
+        """Continue a completed conversation with follow-up instructions.
+
+        The accepted logs, sessions, and review count stay. The follow-up gets
+        `reviews` more accepted reviews before the review-limit decision. Both
+        roles get the text once, on their next turn. No turn starts here.
+        """
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("Enter the follow-up instructions.")
+        if type(reviews) is not int or reviews <= 0:
+            raise ValueError("Enter a positive integer.")
+        # Another mash process can show the same completed conversation. The
+        # lock and a new read of the saved state make sure that only one
+        # process continues one completed state.
+        fd = os.open(self.directory / "reopen.lock", os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            self._reopen_locked(text, reviews)
+        finally:
+            # Closing the descriptor releases the lock.
+            os.close(fd)
+
+    def _reopen_locked(self, text, reviews):
+        saved = Conversation.load(self.directory).data
+        if saved["status"] == "completed":
+            # The saved file is the record. Use it, also if this copy is the same.
+            changed = saved["updated_at"] != self.data["updated_at"]
+            self.data = saved
+            if changed:
+                self.notice("The conversation changed in another mash process. Mash continues from the saved state.")
+        d = self.data
+        if saved["status"] != "completed":
+            if self.data["status"] == "completed":
+                raise ValueError("Another mash process continued this conversation. "
+                                 "Use /resume in this process to select it after that process stops.")
+            raise ValueError("Only a completed conversation can continue. "
+                             "Use /resume for an incomplete conversation. An aborted conversation cannot continue.")
+        if d["turn_phase"] == "finalizing" or d["pending_review_limit_decision"]:
+            raise ValueError("The saved conversation state does not permit a continuation.")
+        before = copy.deepcopy(d)
+        record = dict(time=now(), turn_number=d["turn_number"], completion_reason=d["completion_reason"],
+                      review_count=self.review_count, max_reviews=d["max_reviews"], text=text)
+        d.setdefault("reopenings", []).append(record)
+        d.setdefault("user_instructions", []).append({"role": "both", "text": text})
+        d.update(status="in_progress", completion_reason=None, next_role="implementer",
+                 max_reviews=self.review_count + reviews, pending_review_limit_decision=False,
+                 reopen_notes={r: text for r in ROLES})
+        try:
+            self.save()
+        except BaseException:
+            # A failure can occur after the file replacement, for example in
+            # the directory sync. Then the continuation is saved. Keep the
+            # copy in memory the same as the saved state.
+            if not self._saved_as(d):
+                self.data = before
+                raise
+            try:
+                self.event("reopen", **record)
+            except OSError:
+                pass
+            raise
+        self.event("reopen", **record)
+
+    def _saved_as(self, data):
+        """Return True if conversation.json contains exactly `data`."""
+        try:
+            saved = json.loads((self.directory / "conversation.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        return saved == json.loads(json.dumps(data))
+
+    def resolve_limit(self, choice, addition=None):
+        if choice == "add":
+            if type(addition) is not int or addition <= 0:
+                raise ValueError("Enter a positive integer.")
+            self.set_review_limit(self.data["max_reviews"] + addition)
+            return
+        elif choice == "accept":
+            self.data.update(status="completed", completion_reason="user_accepted_with_blockers", next_role=None)
+        elif choice == "abort":
+            self.data["status"] = "aborted"
+        else:
+            raise ValueError("Unknown review-limit choice.")
+        self.data["pending_review_limit_decision"] = False
+        self.save()
+
+
+def list_conversations(state_dir, workspace=None, completed=False):
+    """List conversations, newest update first.
+
+    With `workspace`, list only the conversations of that workspace: the
+    incomplete ones, or the completed ones if `completed` is true.
+    """
+    out = []
+    target_workspace = str(Path(workspace).resolve()) if workspace is not None else None
+    for path in Path(state_dir).expanduser().glob("*/conversation.json"):
+        try:
+            c = Conversation.load(path.parent)
+            wanted = c.data["status"] == "completed" if completed else c.incomplete
+            if target_workspace is None or (wanted and c.data["workspace"] == target_workspace):
+                out.append(c)
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    return sorted(out, key=lambda c: c.data["updated_at"], reverse=True)

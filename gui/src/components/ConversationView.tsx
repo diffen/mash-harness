@@ -1,0 +1,762 @@
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, MessageSquare, Pencil, Send, Square, Trash2, UserPlus } from "lucide-react";
+import { call } from "../lib/backend";
+import { composerText, forgetComposerText, setComposerText } from "../lib/composer";
+import { ledgerItems, type Entry } from "../lib/merge";
+import { atStripEnd, stripEdges, stripStep, type StripEdges } from "../lib/turnStrip";
+import { resolvePendingScroll } from "../lib/taskSearch";
+import { conversationState, useStore, type ConversationView as View } from "../store";
+import { ROLES, type AcceptedLog, type Reopening, type Role, type RoleChoice, type Summary, type WorkerStatus } from "../lib/types";
+
+const IDLE: WorkerStatus = { alive: false, busy: false, pending_request: null };
+import { RequestPanel } from "./RequestPanel";
+import { DeleteTaskDialog } from "./DeleteTaskDialog";
+import { RolePicker } from "./RolePicker";
+import { TaskDescription, type TaskDescriptionHandle } from "./TaskDescription";
+import { Timeline } from "./Timeline";
+import { Button, Field, IconButton, Modal, RoleMark, Toggle, roleName } from "./ui";
+
+// Send one conversation command. `pending` is true until the response
+// arrives, so that the controls cannot send the same command two times.
+function useCommand(id: string) {
+  const setToast = useStore((s) => s.setToast);
+  const [pending, setPending] = useState(false);
+  const busy = useRef(false);
+  const command = async (name: string, params: Record<string, unknown> = {}) => {
+    if (busy.current) return false;
+    busy.current = true;
+    setPending(true);
+    try {
+      await call("conversation.command", { id, name, params });
+      return true;
+    } catch (e) {
+      setToast((e as Error).message);
+      return false;
+    } finally {
+      busy.current = false;
+      setPending(false);
+    }
+  };
+  return [command, pending] as const;
+}
+
+// The task text in the header. A long task shows only 3 lines. Then a
+// button shows the full text, and a second button shows only 3 lines again.
+// Both forms keep the line breaks that the user typed. Thus a task with many
+// short lines also gets the button.
+function TaskTitle({ task }: { task: string }) {
+  const ref = useRef<HTMLHeadingElement>(null);
+  const [expanded, setExpanded] = useState(false);
+  const [clamped, setClamped] = useState(false);
+
+  // Measure only the 3-line form. The full form keeps the last result, so
+  // that the "Show less" button stays visible.
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el || expanded) return;
+    const measure = () => setClamped(el.scrollHeight > el.clientHeight + 1);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [task, expanded]);
+
+  return (
+    <div className="min-w-0 flex-1">
+      <h1
+        ref={ref}
+        // The full form can scroll. Keyboard users can focus it and then scroll it with the arrow keys.
+        tabIndex={expanded ? 0 : undefined}
+        className={`min-w-0 whitespace-pre-wrap break-words text-[19px] font-bold leading-snug ${
+          expanded ? "max-h-[40vh] overflow-y-auto" : "line-clamp-3"
+        }`}
+      >
+        {task.trim()}
+      </h1>
+      {clamped && (
+        <button className="mt-1 flex items-center gap-1 text-[12px] text-faint hover:text-muted" onClick={() => setExpanded(!expanded)} aria-expanded={expanded}>
+          {expanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+          {expanded ? "Show less" : "Show more"}
+        </button>
+      )}
+    </div>
+  );
+}
+
+// An arrow at one side of the turn strip. Only the round button takes
+// clicks; the fade lets clicks through to the pills below it.
+function StripArrow({ side, onClick }: { side: "before" | "after"; onClick: () => void }) {
+  const before = side === "before";
+  const label = before ? "Show earlier turns" : "Show later turns";
+  return (
+    <div
+      className={`pointer-events-none absolute bottom-1 top-0 flex w-14 items-center ${
+        before ? "left-0 justify-start bg-linear-to-r" : "right-0 justify-end bg-linear-to-l"
+      } from-panel from-40% to-transparent`}
+    >
+      <button
+        // Keyboard users reach each pill with Tab, and a focused pill scrolls into view.
+        tabIndex={-1}
+        aria-label={label}
+        title={label}
+        onClick={onClick}
+        className="pointer-events-auto flex h-6 w-6 items-center justify-center rounded-full border border-line bg-panel text-muted shadow-sm hover:bg-sunk hover:text-ink"
+      >
+        {before ? <ChevronLeft size={14} /> : <ChevronRight size={14} />}
+      </button>
+    </div>
+  );
+}
+
+// The turn strip (GUI-9a): accepted turns and user follow-ups in sequence, then
+// the turn in progress or the next role. The strip stays one line and follows
+// its end, so that the newest item is visible, until the user scrolls it away
+// from the end.
+function Ledger({
+  summary,
+  logs,
+  entries,
+  reopenings,
+  busy,
+  waiting,
+}: {
+  summary: Summary;
+  logs: AcceptedLog[];
+  entries: Entry[];
+  reopenings: Reopening[];
+  busy: boolean;
+  waiting: boolean;
+}) {
+  const strip = useRef<HTMLOListElement>(null);
+  const following = useRef(true);
+  const [edges, setEdges] = useState<StripEdges>({ before: false, after: false });
+
+  const blockers = new Map<number, boolean | null>();
+  for (const log of logs) {
+    if (log.role !== "reviewer") continue;
+    const first = log.text.split("\n", 1)[0].trim();
+    blockers.set(log.turn_number, first === "Blockers: Yes" ? true : first === "Blockers: No" ? false : null);
+  }
+  const items = ledgerItems(summary, entries, reopenings);
+  const empty = items.length === 0;
+
+  const sync = useCallback(() => {
+    const el = strip.current;
+    if (!el) return;
+    // When the last item is visible, the strip follows its end again. This
+    // also applies when a wider window or a narrower item makes all items fit:
+    // such a change sends no scroll event, but the user can see the end.
+    if (atStripEnd(el.scrollLeft, el.scrollWidth, el.clientWidth)) following.current = true;
+    if (following.current) el.scrollLeft = el.scrollWidth;
+    const now = stripEdges(el.scrollLeft, el.scrollWidth, el.clientWidth);
+    setEdges((old) => (old.before === now.before && old.after === now.after ? old : now));
+  }, []);
+
+  // Each render can add an item or change its width. Run before paint, so
+  // that the strip does not show a frame at the old position.
+  useLayoutEffect(sync);
+
+  // A change of the window width changes the visible part of the strip.
+  useEffect(() => {
+    const el = strip.current;
+    if (!el) return;
+    const observer = new ResizeObserver(sync);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [empty, sync]);
+
+  if (empty) return null;
+  const jumpTo = (targetId: string) => document.getElementById(targetId)?.scrollIntoView({ behavior: "smooth", block: "start" });
+  const step = (direction: -1 | 1) => {
+    const el = strip.current;
+    if (!el) return;
+    const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    el.scrollBy({ left: direction * stripStep(el.clientWidth), behavior: reduce ? "auto" : "smooth" });
+  };
+
+  return (
+    <div
+      className="relative"
+      // On the outer strip, so that a wheel movement over an arrow button also
+      // scrolls the strip. The header does not scroll vertically, so a vertical
+      // wheel movement scrolls the strip horizontally.
+      onWheel={(e) => {
+        const el = strip.current;
+        if (el && Math.abs(e.deltaY) > Math.abs(e.deltaX) && el.scrollWidth > el.clientWidth) el.scrollLeft += e.deltaY;
+      }}
+    >
+      <ol
+        ref={strip}
+        // The scroll padding keeps a focused pill clear of the arrow buttons.
+        className="flex scroll-px-14 items-center gap-0 overflow-x-auto pb-1"
+        aria-label="Turns"
+        onScroll={(e) => {
+          const el = e.currentTarget;
+          following.current = atStripEnd(el.scrollLeft, el.scrollWidth, el.clientWidth);
+          const now = stripEdges(el.scrollLeft, el.scrollWidth, el.clientWidth);
+          setEdges((old) => (old.before === now.before && old.after === now.after ? old : now));
+        }}
+      >
+        {items.map((item, i) => {
+          const connector = i > 0 && <span className="h-px w-4 bg-line" aria-hidden />;
+          if (item.kind === "accepted") {
+            const b = blockers.get(item.turn_number);
+            return (
+              <li key={`turn-${item.turn_number}`} className={`role-${item.role} flex shrink-0 items-center`}>
+                {connector}
+                <button
+                  onClick={() => jumpTo(`turn-${item.turn_number}`)}
+                  title={`Turn ${item.turn_number}: ${roleName(item.role)}${item.role === "reviewer" ? (b ? ", blockers" : b === false ? ", no blockers" : "") : ""}`}
+                  className="flex h-8 items-center gap-1.5 rounded-full bg-(--role) pl-2.5 pr-3 text-[12px] font-bold text-(--on-role)"
+                >
+                  <span className="font-mono">{item.turn_number}</span>
+                  <span>{item.role === "implementer" ? "Impl" : "Review"}</span>
+                  {item.role === "reviewer" && b === true && <span className="ml-0.5 rounded-full bg-white px-1.5 text-[11px] text-block">Blockers</span>}
+                  {item.role === "reviewer" && b === false && <Check size={13} strokeWidth={3} />}
+                </button>
+              </li>
+            );
+          }
+          if (item.kind === "followup") {
+            const preview = item.text.replace(/\s+/g, " ").trim();
+            const title = preview ? `Follow-up ${item.number}: ${preview.length > 80 ? preview.slice(0, 79).trimEnd() + "…" : preview}` : `Follow-up ${item.number}`;
+            return (
+              <li key={`followup-${item.number}`} className="flex shrink-0 items-center">
+                {connector}
+                <button
+                  onClick={() => jumpTo(`followup-${item.number}`)}
+                  title={title}
+                  className="flex h-8 items-center gap-1.5 rounded-full border border-user/50 bg-user-soft pl-2.5 pr-3 text-[12px] font-bold text-user hover:bg-user hover:text-(--on-role)"
+                >
+                  <MessageSquare size={12} aria-hidden />
+                  <span>Follow-up</span>
+                </button>
+              </li>
+            );
+          }
+          if (item.kind === "live") {
+            return (
+              <li key={`live-${item.turn_number}`} className={`role-${item.role} flex shrink-0 items-center`}>
+                {connector}
+                <button
+                  onClick={() => jumpTo(`turn-${item.turn_number}`)}
+                  className={`flex h-8 items-center gap-1.5 rounded-full border-2 border-dashed border-(--role) px-3 text-[12px] font-bold text-(--role) ${waiting ? "pulse-wait" : ""}`}
+                >
+                  <span className="font-mono">{item.turn_number}</span>
+                  <span>{busy ? (waiting ? "Waiting for you" : "Working") : summary.status === "interrupted" ? "Stopped" : "Not accepted"}</span>
+                </button>
+              </li>
+            );
+          }
+          return (
+            <li key={`next-${item.role}`} className={`role-${item.role} flex shrink-0 items-center`}>
+              {connector}
+              <span className="flex h-8 items-center rounded-full border border-dashed border-line px-3 text-[12px] text-faint">Next: {roleName(item.role)}</span>
+            </li>
+          );
+        })}
+      </ol>
+      {edges.before && <StripArrow side="before" onClick={() => step(-1)} />}
+      {edges.after && <StripArrow side="after" onClick={() => step(1)} />}
+    </div>
+  );
+}
+
+function RoleChip({ role, choice, editable, onEdit }: { role: Role; choice: RoleChoice; editable: boolean; onEdit: () => void }) {
+  return (
+    <div className={`role-${role} flex min-w-0 items-center gap-2 rounded-md bg-(--role-soft) px-2.5 py-1`}>
+      <RoleMark role={role} className="text-[13px]" />
+      <span className="truncate text-[13px]">
+        {choice.provider}
+        <span className="text-muted"> / {choice.model || "default model"}</span>
+        {choice.effort && <span className="text-muted"> / {choice.effort}</span>}
+      </span>
+      {editable && (
+        <IconButton label={`Change the ${role}`} className="h-6 w-6" onClick={onEdit}>
+          <Pencil size={13} />
+        </IconButton>
+      )}
+    </div>
+  );
+}
+
+function ChangeRole({ view, role, onClose }: { view: View; role: Role; onClose: () => void }) {
+  const [choice, setChoice] = useState<RoleChoice>(view.summary.roles[role] ?? { provider: null, model: null, effort: null });
+  const [command, pending] = useCommand(view.summary.id);
+  return (
+    <Modal open onOpenChange={(v) => !v && onClose()} title={`Change the ${role}`} wide>
+      <p className="mb-3 text-[13px] text-muted">
+        {view.summary.chat
+          ? "The next message starts a new provider session. It gets the saved messages and replies of this chat. Private session context does not transfer."
+          : `The next ${role} turn starts a new provider session. It gets the task, the accepted logs, and your instructions. Private session context does not transfer.`}
+      </p>
+      <RolePicker role={role} value={choice} onChange={setChoice} workspace={view.summary.workspace} />
+      <div className="mt-4 flex justify-end gap-2">
+        <Button onClick={onClose}>Cancel</Button>
+        <Button
+          variant="primary"
+          disabled={!choice.provider || pending}
+          onClick={async () => {
+            if (await command("set_role", { role, choice })) onClose();
+          }}
+        >
+          Save {role}
+        </Button>
+      </div>
+    </Modal>
+  );
+}
+
+// A completed task can continue with follow-up instructions (`/reopen TEXT`).
+// Both roles get the instructions. The implementer starts. The follow-up gets
+// its own number of reviews; the default is the saved review limit for new tasks.
+function ContinueBar({ summary }: { summary: Summary }) {
+  const [command, pending] = useCommand(summary.id);
+  const defaultReviews = useStore((s) => s.defaults?.max_reviews) ?? summary.max_reviews ?? 7;
+  const [text, setText] = useState("");
+  const [reviews, setReviews] = useState<number | null>(null);
+  const count = reviews ?? defaultReviews;
+  const valid = text.trim() !== "" && Number.isInteger(count) && count > 0;
+  const approved = summary.completion_reason === "reviewer_approved";
+
+  const submit = async () => {
+    if (!valid || pending) return;
+    if (await command("reopen", { text, reviews: count })) {
+      setText("");
+      setReviews(null);
+    }
+  };
+
+  return (
+    <div className="border-t border-line bg-panel">
+      <div className="mx-auto flex max-w-[900px] flex-col gap-2 px-8 py-3">
+        <span className={`text-[13px] ${approved ? "text-pass" : "text-wait"}`}>
+          {approved ? "Completed. The reviewer reported no blocking issue." : "Completed. You accepted the result with blockers."}
+        </span>
+        <TaskDescription
+          workspace={summary.workspace}
+          value={text}
+          onChange={setText}
+          onStart={submit}
+          readOnly={pending}
+          label="Follow-up instructions"
+          placeholder="To continue this task, enter follow-up instructions. For example: Address the non-blocking feedback. Type @ to find a project file."
+          variant="compact"
+          autoFocus={false}
+        />
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="role-implementer">
+            <Button variant="role" disabled={!valid || pending} onClick={submit} title="Both roles get the instructions. The implementer starts.">
+              Continue task
+            </Button>
+          </span>
+          <label className="flex items-center gap-1.5 text-[13px] text-muted">
+            More reviews
+            <input
+              type="number"
+              min={1}
+              className="w-16 rounded border border-line bg-panel px-1.5 py-0.5 text-ink"
+              value={Number.isFinite(count) ? count : ""}
+              onChange={(e) => setReviews(e.target.value === "" ? NaN : Number(e.target.value))}
+            />
+          </label>
+          <span className="text-[12px] text-faint">Accepted reviews so far: {summary.review_count}.</span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// The bottom of a chat: the message box. Enter sends, Shift-Enter adds a new line.
+// While a turn runs, the user can type the next message, but Send is Stop.
+function ChatComposer({ summary }: { summary: Summary }) {
+  const worker = useStore((s) => s.workers[summary.id]) || IDLE;
+  const setToast = useStore((s) => s.setToast);
+  const [command, pending] = useCommand(summary.id);
+  const [text, setTextState] = useState(() => composerText(summary.id));
+  const setText = (value: string) => {
+    setComposerText(summary.id, value);
+    setTextState(value);
+  };
+  const busy = worker.busy;
+  const canSend = !!text.trim() && !busy && !pending;
+  const send = async () => {
+    if (!canSend) return;
+    if (await command("message", { text })) setText("");
+  };
+  return (
+    <div className="role-implementer border-t border-line bg-panel">
+      <div className="mx-auto flex max-w-[900px] flex-col gap-2 px-8 py-3">
+        <TaskDescription
+          key={summary.id}
+          workspace={summary.workspace}
+          value={text}
+          onChange={setText}
+          onStart={send}
+          label="Message"
+          placeholder="Send a message to the implementer. Type @ to find a project file."
+          enterSends
+          variant="compact"
+        />
+        <div className="flex flex-wrap items-center gap-3">
+          {busy ? (
+            <>
+              <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-(--role) border-t-transparent" aria-hidden />
+              <span className="text-[13px] text-muted">The implementer is working.</span>
+              <Button className="ml-auto" onClick={() => call("conversation.interrupt", { id: summary.id }).catch((e) => setToast(e.message))}>
+                <Square size={12} fill="currentColor" /> Stop
+              </Button>
+            </>
+          ) : (
+            <>
+              <span className="text-[12px] text-faint">Enter sends. Shift-Enter adds a new line.</span>
+              <Button variant="role" className="ml-auto" disabled={!canSend} onClick={send}>
+                <Send size={13} /> Send
+              </Button>
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// Add a reviewer to a chat. The chat becomes a normal task: the implementer
+// writes an implementation log of the chat result, then the reviewer checks it.
+function AddReviewer({ summary, onClose }: { summary: Summary; onClose: () => void }) {
+  const defaults = useStore((s) => s.defaults);
+  // The saved reviewer default, or the implementer settings when no default has a provider.
+  const preset = defaults?.roles.reviewer;
+  const [choice, setChoice] = useState<RoleChoice>(preset?.provider ? preset : summary.roles.implementer);
+  const [reviews, setReviews] = useState<number>(defaults?.max_reviews ?? 7);
+  const [text, setText] = useState("");
+  const [command, pending] = useCommand(summary.id);
+  const instructions = useRef<TaskDescriptionHandle>(null);
+  const valid = !!choice.provider && Number.isInteger(reviews) && reviews > 0;
+  const submit = async () => {
+    if (!valid || pending) return;
+    if (await command("add_reviewer", { choice, reviews, text })) onClose();
+  };
+  return (
+    <Modal
+      open
+      onOpenChange={(v) => !v && onClose()}
+      onEscapeKeyDown={(e) => {
+        if (instructions.current?.dismissMention()) e.preventDefault();
+      }}
+      title="Add a reviewer"
+      wide
+    >
+      <p className="mb-3 text-[13px] text-muted">
+        The implementer writes an implementation log of the chat result. Then the reviewer checks it. After this, the conversation is a task, and you cannot send chat messages.
+      </p>
+      <div className="flex flex-col gap-3">
+        <RolePicker role="reviewer" value={choice} onChange={setChoice} workspace={summary.workspace}>
+          <button
+            type="button"
+            className="text-[13px] text-muted hover:text-ink"
+            onClick={() => setChoice({ ...summary.roles.implementer })}
+          >
+            Use the implementer settings for the reviewer
+          </button>
+        </RolePicker>
+        <Field label="Review limit">
+          <input
+            type="number"
+            min={1}
+            step={1}
+            className="w-24 rounded-md border border-line bg-panel px-2 py-1.5"
+            value={Number.isFinite(reviews) ? reviews : ""}
+            onChange={(e) => setReviews(e.target.value === "" ? NaN : Math.trunc(Number(e.target.value)))}
+          />
+        </Field>
+        <TaskDescription
+          ref={instructions}
+          workspace={summary.workspace}
+          value={text}
+          onChange={setText}
+          onStart={submit}
+          readOnly={pending}
+          label="Review instructions (optional)"
+          placeholder="For example: Check that the fix does not change the protocol. Type @ to find a project file."
+          variant="field"
+          autoFocus={false}
+        />
+      </div>
+      <div className="mt-4 flex justify-end gap-2">
+        <Button onClick={onClose}>Cancel</Button>
+        <Button variant="primary" disabled={!valid || pending} onClick={submit}>
+          Add reviewer and start
+        </Button>
+      </div>
+    </Modal>
+  );
+}
+
+function ActionBar({ view }: { view: View }) {
+  const { summary } = view;
+  const worker = useStore((s) => s.workers[summary.id]) || IDLE;
+  const [command, pending] = useCommand(summary.id);
+  const [text, setText] = useState("");
+  const [confirmAbort, setConfirmAbort] = useState(false);
+  const setToast = useStore((s) => s.setToast);
+  const next = summary.next_role ?? "implementer";
+
+  if (worker.busy) {
+    const role = summary.current_role ?? next;
+    return (
+      <div className={`role-${role} border-t border-line bg-panel`}>
+        <div className="mx-auto flex max-w-[900px] items-center gap-3 px-8 py-3">
+          <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-(--role) border-t-transparent" aria-hidden />
+          <span className="text-[13px]">
+            <span className="font-bold text-(--role)">{roleName(role)}</span> is working on turn {summary.turn_number}.
+          </span>
+          <Button className="ml-auto" onClick={() => call("conversation.interrupt", { id: summary.id }).catch((e) => setToast(e.message))}>
+            <Square size={12} fill="currentColor" /> Stop turn
+          </Button>
+        </div>
+      </div>
+    );
+  }
+
+  if (summary.status === "completed") return <ContinueBar summary={summary} />;
+
+  if (!summary.incomplete) {
+    return (
+      <div className="border-t border-line bg-panel">
+        <div className="mx-auto flex max-w-[900px] items-center gap-3 px-8 py-3 text-[13px]">
+          <span className="text-muted">You aborted this task.</span>
+        </div>
+      </div>
+    );
+  }
+
+  const run = async (role: Role) => {
+    if (await command("run", { role, text })) setText("");
+  };
+
+  return (
+    <div className="border-t border-line bg-panel">
+      <div className="mx-auto flex max-w-[900px] flex-col gap-2 px-8 py-3">
+        <TaskDescription
+          workspace={summary.workspace}
+          value={text}
+          onChange={setText}
+          onStart={() => {
+            if (!pending) run(next);
+          }}
+          readOnly={pending}
+          label="Instructions for the next turn"
+          placeholder={`Optional instructions for the next turn. The ${next} is next. Type @ to find a project file.`}
+          variant="compact"
+          autoFocus={false}
+        />
+        <div className="flex flex-wrap items-center gap-2">
+          {[next, next === "implementer" ? "reviewer" : "implementer"].map((role, i) => (
+            <span key={role} className={`role-${role}`}>
+              <Button variant={i === 0 ? "role" : "quiet"} disabled={pending} onClick={() => run(role as Role)}>
+                {summary.turn_number === 0 ? "Start" : "Run"} {role}
+              </Button>
+            </span>
+          ))}
+          <Button
+            disabled={!text.trim() || pending}
+            title="Save the text as a note for the next turn of each role. No turn starts."
+            onClick={async () => {
+              if (await command("clarify", { text })) setText("");
+            }}
+          >
+            Save note for both roles
+          </Button>
+          <Button className="ml-auto" disabled={pending} onClick={() => setConfirmAbort(true)}>
+            Abort task
+          </Button>
+        </div>
+      </div>
+      <Modal open={confirmAbort} onOpenChange={setConfirmAbort} title="Abort this task?">
+        <p className="mb-4 text-[13px] text-muted">Mash stops both agent sessions and marks the task as aborted. Workspace changes and logs stay. You cannot resume an aborted task.</p>
+        <div className="flex justify-end gap-2">
+          <Button onClick={() => setConfirmAbort(false)}>Keep task</Button>
+          <Button
+            variant="danger"
+            onClick={async () => {
+              setConfirmAbort(false);
+              await command("abort");
+            }}
+          >
+            Abort task
+          </Button>
+        </div>
+      </Modal>
+    </div>
+  );
+}
+
+export function ConversationView({ id }: { id: string }) {
+  const view = useStore((s) => s.views[id]);
+  const worker = useStore((s) => s.workers[id]) || IDLE;
+  const summaryFromList = useStore((s) => Object.values(s.conversations).flat().find((c) => c.id === id));
+  const pendingScroll = useStore((s) => (s.pendingScroll?.conversation === id ? s.pendingScroll : null));
+  const clearPendingScroll = useStore((s) => s.clearPendingScroll);
+  const setToast = useStore((s) => s.setToast);
+  const [editRole, setEditRole] = useState<Role | null>(null);
+  const [addReviewer, setAddReviewer] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [editLimit, setEditLimit] = useState(false);
+  const [limit, setLimit] = useState(0);
+  const scroller = useRef<HTMLDivElement>(null);
+  const pinned = useRef(!pendingScroll);
+  const [command, pending] = useCommand(id);
+
+  useLayoutEffect(() => {
+    const el = scroller.current;
+    if (el && pinned.current) el.scrollTop = el.scrollHeight;
+  }, [view?.entries]);
+
+  // Keep the newest activity visible when a prompt panel opens or closes.
+  useEffect(() => {
+    const el = scroller.current;
+    if (!el) return;
+    const observer = new ResizeObserver(() => {
+      if (pinned.current) el.scrollTop = el.scrollHeight;
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [view != null]);
+
+  useEffect(() => {
+    pinned.current = useStore.getState().pendingScroll?.conversation !== id;
+  }, [id]);
+
+  useEffect(() => {
+    if (!pendingScroll || !view?.loaded) return;
+    const target = document.getElementById(pendingScroll.targetId);
+    const action = resolvePendingScroll(!!target, pendingScroll.settled);
+    if (action === "wait") return;
+    if (action === "scroll" && target) {
+      pinned.current = false;
+      const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      target.scrollIntoView({ behavior: reduce ? "auto" : "smooth", block: "start" });
+    } else if (action === "clear") {
+      pinned.current = true;
+      const el = scroller.current;
+      if (el) el.scrollTop = el.scrollHeight;
+    }
+    clearPendingScroll(id);
+  }, [
+    id,
+    pendingScroll,
+    view?.loaded,
+    view?.entries.length,
+    view?.logs.length,
+    view?.chat.length,
+    view?.reopenings.length,
+    clearPendingScroll,
+  ]);
+
+  if (!view) {
+    return <div className="flex h-full items-center justify-center text-muted">{summaryFromList ? "Loading the task..." : "The task does not exist."}</div>;
+  }
+
+  const { summary } = view;
+  const request = worker.pending_request;
+  const state = conversationState(summary, worker);
+  const editable = summary.incomplete && !worker.busy && summary.turn_phase !== "finalizing";
+  const chat = summary.chat;
+  // A chat that got a reviewer has no composer.
+  if (!chat) forgetComposerText(id);
+
+  return (
+    <div className="flex h-full min-w-0 flex-col">
+      <header className="border-b border-line bg-panel">
+        <div className="mx-auto flex max-w-[900px] flex-col gap-3 px-8 pb-3 pt-5">
+          <div className="flex items-start gap-3">
+            <TaskTitle task={summary.task} />
+            <IconButton label={chat ? "Delete chat" : "Delete task"} onClick={() => setConfirmDelete(true)} disabled={worker.busy}>
+              <Trash2 size={15} />
+            </IconButton>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {ROLES.map((role) => {
+              const choice = summary.roles[role];
+              return choice && <RoleChip key={role} role={role} choice={choice} editable={editable} onEdit={() => setEditRole(role)} />;
+            })}
+            <span className="mx-1 h-4 w-px bg-line" aria-hidden />
+            <Toggle checked={summary.yolo} label="Yolo" disabled={!summary.incomplete || worker.busy || pending} onChange={(v) => command("yolo", { enabled: v })} />
+            <span className="mx-1 h-4 w-px bg-line" aria-hidden />
+            {chat ? (
+              <span className="role-reviewer">
+                <Button
+                  disabled={!editable || summary.chat_turn_count === 0}
+                  title="The implementer writes an implementation log of the chat result. Then a reviewer checks it."
+                  onClick={() => setAddReviewer(true)}
+                >
+                  <UserPlus size={13} /> Add reviewer
+                </Button>
+              </span>
+            ) : editLimit ? (
+              <form
+                className="flex items-center gap-1 text-[13px]"
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  if (await command("max_reviews", { value: limit })) setEditLimit(false);
+                }}
+              >
+                <label htmlFor="limit">Review limit</label>
+                <input id="limit" type="number" min={(summary.max_reviews ?? 0) + 1} autoFocus className="w-16 rounded border border-line bg-panel px-1.5 py-0.5" value={limit} onChange={(e) => setLimit(Number(e.target.value))} />
+                <Button type="submit" variant="primary" className="px-2 py-0.5" disabled={pending}>
+                  Save
+                </Button>
+                <Button type="button" className="px-2 py-0.5" onClick={() => setEditLimit(false)}>
+                  Cancel
+                </Button>
+              </form>
+            ) : (
+              <button
+                className="text-[13px] text-muted enabled:hover:text-ink"
+                disabled={!editable}
+                title={editable ? "Increase the review limit" : undefined}
+                onClick={() => {
+                  setLimit((summary.max_reviews ?? 0) + 1);
+                  setEditLimit(true);
+                }}
+              >
+                Reviews {summary.review_count} of {summary.max_reviews}
+              </button>
+            )}
+          </div>
+          {!chat && <Ledger summary={summary} logs={view.logs} entries={view.entries} reopenings={view.reopenings} busy={worker.busy} waiting={state === "waiting"} />}
+        </div>
+      </header>
+
+      <div
+        ref={scroller}
+        className="min-h-0 flex-1 overflow-y-auto"
+        onScroll={(e) => {
+          const el = e.currentTarget;
+          pinned.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+        }}
+      >
+        <div className="mx-auto max-w-[900px] px-8 py-6">
+          {view.entries.length === 0 && view.logs.length === 0 && view.chat.length === 0 && view.reopenings.length === 0 ? (
+            <p className="text-muted">{chat ? "The chat starts..." : "No agent activity is saved for this task."}</p>
+          ) : (
+            <Timeline entries={view.entries} logs={view.logs} chat={view.chat} conversions={view.conversions} reopenings={view.reopenings} chatOutcomes={view.chatOutcomes} summary={summary} busy={worker.busy} />
+          )}
+        </div>
+      </div>
+
+      {request && worker.alive ? (
+        <RequestPanel conversation={id} request={request} onStop={worker.busy ? () => call("conversation.interrupt", { id }).catch((e) => setToast(e.message)) : undefined} />
+      ) : chat ? (
+        <ChatComposer summary={summary} />
+      ) : (
+        <ActionBar view={view} />
+      )}
+
+      {editRole && <ChangeRole view={view} role={editRole} onClose={() => setEditRole(null)} />}
+      {addReviewer && <AddReviewer summary={summary} onClose={() => setAddReviewer(false)} />}
+      {confirmDelete && <DeleteTaskDialog summary={summary} onClose={() => setConfirmDelete(false)} />}
+    </div>
+  );
+}

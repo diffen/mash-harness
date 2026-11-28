@@ -1,0 +1,337 @@
+// New task drafts. A project can have many drafts. Drafts are only a GUI
+// setting. The CLI does not use them. No runtime imports, so `npm test` can run
+// it in Node.
+
+import type { Defaults, Role, RoleChoice, Roles } from "./types";
+
+const ROLE_NAMES: readonly Role[] = ["implementer", "reviewer"];
+export const DRAFTS_KEY = "mash.drafts";
+const VERSION = 2;
+
+// A draft keeps only the values that the user changed. The other values follow
+// the saved defaults.
+export interface Draft {
+  project: string; // The project path.
+  task?: string; // Absent when empty.
+  roles?: Partial<Roles>; // Only the roles that the user changed. A reviewer of null: no reviewer (a chat).
+  max_reviews?: number;
+  yolo?: boolean;
+  debug?: boolean;
+  created_at: string; // ISO time. The sidebar shows the newest draft first.
+  updated_at: string; // ISO time. Used for diagnostics.
+}
+
+export type Drafts = Record<string, Draft>; // by draft ID
+
+export type DraftPatch = Partial<Omit<Draft, "project" | "created_at" | "updated_at">>;
+
+// The fields that are not form values.
+const META_KEYS = new Set(["project", "created_at", "updated_at"]);
+
+// A new draft ID. The draft exists only after the first change in its form.
+export function newDraftId(now: () => number = Date.now, random: () => number = Math.random): string {
+  return `d${now().toString(36)}${random().toString(36).slice(2, 10)}`;
+}
+
+// The open view. With `conversation: null` and `view: "search"`, the search
+// screen is open for `project`. Otherwise, with `conversation: null`, the new
+// task form is open for the draft `draft`. The draft exists only after the
+// first change in the form.
+export type Selection =
+  | { project: string; conversation: string; draft?: undefined; view?: undefined }
+  | { project: string; conversation: null; draft?: string; view?: undefined }
+  | { project: string; conversation: null; view: "search"; draft?: undefined }
+  | null;
+
+// A blank new task form in a project.
+export function newTaskSelection(project: string, id: string = newDraftId()): Selection {
+  return { project, conversation: null, draft: id };
+}
+
+// The Search tasks screen in a project.
+export function searchTasksSelection(project: string): Selection {
+  return { project, conversation: null, view: "search" };
+}
+
+// A form needs a draft ID. Give a new one to a form selection without it.
+export function withDraftId(selection: Selection, id: () => string = newDraftId): Selection {
+  if (!selection || selection.conversation || selection.draft || selection.view === "search") return selection;
+  return newTaskSelection(selection.project, id());
+}
+
+// Read the saved selection (localStorage "mash.selection"). A form selection
+// from version 1 has no draft ID. It opens the draft that version 1 kept for
+// the project (see parseDrafts).
+export function parseSelection(text: string | null | undefined, id: () => string = newDraftId): Selection {
+  let value: unknown;
+  try {
+    value = JSON.parse(text || "null");
+  } catch {
+    return null;
+  }
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const v = value as Record<string, unknown>;
+  if (typeof v.project !== "string" || !v.project) return null;
+  const conversation = typeof v.conversation === "string" && v.conversation ? v.conversation : null;
+  if (conversation) return { project: v.project, conversation };
+  if (v.view === "search") return searchTasksSelection(v.project);
+  const draft = typeof v.draft === "string" && v.draft ? v.draft : `v1:${v.project}`;
+  return withDraftId({ project: v.project, conversation: null, draft }, id);
+}
+
+export interface FormValues {
+  task: string;
+  roles: Roles;
+  max_reviews: number;
+  yolo: boolean;
+  debug: boolean;
+}
+
+const EMPTY_ROLE: RoleChoice = { provider: null, model: null, effort: null };
+
+// The values that the form shows: the saved defaults, then the overrides.
+export function formValues(defaults: Defaults | null | undefined, draft: Draft | undefined): FormValues {
+  const roles: Roles = {
+    implementer: draft?.roles?.implementer ?? defaults?.roles?.implementer ?? EMPTY_ROLE,
+    // null is a choice (no reviewer). Only undefined follows the defaults.
+    reviewer: draft?.roles?.reviewer !== undefined ? draft.roles.reviewer : defaults?.roles && defaults.roles.reviewer !== undefined ? defaults.roles.reviewer : EMPTY_ROLE,
+  };
+  return {
+    task: draft?.task ?? "",
+    roles,
+    max_reviews: draft?.max_reviews ?? defaults?.max_reviews ?? 7,
+    yolo: draft?.yolo ?? defaults?.yolo ?? false,
+    debug: draft?.debug ?? false,
+  };
+}
+
+// A review limit that a draft can keep: a whole number, 0 or more. The form
+// shows 0 when the user clears the field. Only a limit of 1 or more can start.
+export function isReviewLimit(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+// The review limit from the text of the number field. A fraction becomes the
+// whole number below it, and text that is not a number becomes 0.
+export function reviewLimitFromInput(text: string): number {
+  const value = Math.trunc(Number(text));
+  return isReviewLimit(value) ? value : 0;
+}
+
+// True when the form starts a chat: a conversation without a reviewer.
+export function isChat(values: Pick<FormValues, "roles">): boolean {
+  return values.roles.reviewer === null;
+}
+
+// True when the form values can start a task or a chat. A chat has no review limit.
+export function canStart(values: FormValues): boolean {
+  const reviewer = values.roles.reviewer;
+  return !!values.task.trim()
+    && !!values.roles.implementer.provider
+    && (reviewer === null || (!!reviewer.provider && isReviewLimit(values.max_reviews) && values.max_reviews > 0));
+}
+
+// Apply a change. A new draft gets `project` and `now` as its creation time.
+// Remove the empty fields and an invalid review limit. Return undefined when no
+// form value stays.
+export function editDraft(draft: Draft | undefined, patch: DraftPatch, now: string, project: string): Draft | undefined {
+  const next: Draft = { ...draft, project: draft?.project ?? project, created_at: draft?.created_at ?? now, updated_at: now };
+  if ("task" in patch) next.task = patch.task;
+  if (patch.roles) next.roles = { ...draft?.roles, ...patch.roles };
+  if ("max_reviews" in patch) next.max_reviews = patch.max_reviews;
+  if ("yolo" in patch) next.yolo = patch.yolo;
+  if ("debug" in patch) next.debug = patch.debug;
+  if (!next.task) delete next.task;
+  if (next.roles) {
+    for (const role of ROLE_NAMES) if (next.roles[role] === undefined) delete next.roles[role];
+    if (!Object.keys(next.roles).length) delete next.roles;
+  }
+  // The same rule as parseDrafts, so that a reload shows the same value.
+  if (!isReviewLimit(next.max_reviews)) delete next.max_reviews;
+  for (const key of ["yolo", "debug"] as const) if (next[key] === undefined) delete next[key];
+  return isBlank(next) ? undefined : next;
+}
+
+// True when the draft has task text that can start a task.
+export function hasTaskText(draft: Draft | undefined): boolean {
+  return !!draft?.task?.trim();
+}
+
+// True when the draft has no value. Then the form does not show "Discard draft".
+export function isBlank(draft: Draft | undefined): boolean {
+  if (!draft) return true;
+  return Object.keys(draft).every((key) => META_KEYS.has(key));
+}
+
+// The drafts of a project that the sidebar shows, newest first. Each draft
+// shows, also a draft with only changed settings, so that the user can open it
+// again. (A stored draft always has a form value: see editDraft and readDraft.)
+export function projectDrafts(drafts: Drafts, project: string): [string, Draft][] {
+  return Object.entries(drafts)
+    .filter(([, d]) => d.project === project && !isBlank(d))
+    .sort(([a, x], [b, y]) => (x.created_at < y.created_at ? 1 : x.created_at > y.created_at ? -1 : a < b ? -1 : 1));
+}
+
+// The name of a draft in the sidebar and in messages.
+export function draftLabel(draft: Draft | undefined): string {
+  return draftTitle(draft?.task) || "No task text";
+}
+
+function choiceText(choice: RoleChoice): string {
+  return [choice.provider ?? "no provider", choice.model ?? "default model", choice.effort ? `${choice.effort} effort` : null].filter(Boolean).join(" ");
+}
+
+// The settings that the draft changed, for the tooltip of its row.
+export function draftSettings(draft: Draft | undefined): string[] {
+  const out: string[] = [];
+  for (const role of ROLE_NAMES) {
+    const choice = draft?.roles?.[role];
+    if (choice) out.push(`${role === "implementer" ? "Implementer" : "Reviewer"}: ${choiceText(choice)}`);
+    else if (choice === null) out.push("Reviewer: none (chat)");
+  }
+  if (draft?.max_reviews !== undefined) out.push(`Review limit: ${draft.max_reviews}`);
+  if (draft?.yolo !== undefined) out.push(`Yolo: ${draft.yolo ? "on" : "off"}`);
+  if (draft?.debug !== undefined) out.push(`Debug display: ${draft.debug ? "on" : "off"}`);
+  return out;
+}
+
+// The first non-empty line, with spaces collapsed.
+export function draftTitle(task: string | undefined): string {
+  for (const line of (task ?? "").split(/\r?\n/)) {
+    const text = line.replace(/\s+/g, " ").trim();
+    if (text) return text;
+  }
+  return "";
+}
+
+// Cut a text to `max` characters, with an ellipsis.
+export function clip(text: string, max: number): string {
+  return text.length > max ? text.slice(0, Math.max(0, max - 1)).trimEnd() + "…" : text;
+}
+
+function isRoleChoice(value: unknown): value is RoleChoice {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const v = value as Record<string, unknown>;
+  return (["provider", "model", "effort"] as const).every((k) => v[k] === null || typeof v[k] === "string");
+}
+
+function readDraft(value: unknown, project: unknown): Draft | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  if (typeof project !== "string" || !project) return undefined;
+  const v = value as Record<string, unknown>;
+  const updated = typeof v.updated_at === "string" ? v.updated_at : "";
+  const draft: Draft = { project, created_at: typeof v.created_at === "string" ? v.created_at : updated, updated_at: updated };
+  if (typeof v.task === "string" && v.task) draft.task = v.task;
+  if (v.roles && typeof v.roles === "object" && !Array.isArray(v.roles)) {
+    const roles: Partial<Roles> = {};
+    for (const role of ROLE_NAMES) {
+      const choice = (v.roles as Record<string, unknown>)[role];
+      if (isRoleChoice(choice)) roles[role] = { provider: choice.provider, model: choice.model, effort: choice.effort };
+      else if (role === "reviewer" && choice === null) roles.reviewer = null;
+    }
+    if (Object.keys(roles).length) draft.roles = roles;
+  }
+  if (isReviewLimit(v.max_reviews)) draft.max_reviews = v.max_reviews;
+  if (typeof v.yolo === "boolean") draft.yolo = v.yolo;
+  if (typeof v.debug === "boolean") draft.debug = v.debug;
+  return isBlank(draft) ? undefined : draft;
+}
+
+// Read the stored JSON. Drop the invalid drafts and fields. Return {} for bad
+// JSON or an unknown version. Version 1 had one draft for each project, by
+// project path. Each such draft gets the ID "v1:<project path>".
+export function parseDrafts(text: string | null | undefined): Drafts {
+  if (!text) return {};
+  let data: unknown;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    return {};
+  }
+  if (!data || typeof data !== "object" || Array.isArray(data)) return {};
+  const { version, drafts } = data as { version?: unknown; drafts?: unknown };
+  if ((version !== 1 && version !== VERSION) || !drafts || typeof drafts !== "object" || Array.isArray(drafts)) return {};
+  const out: Drafts = {};
+  for (const [key, value] of Object.entries(drafts)) {
+    if (!key) continue;
+    const draft = version === 1 ? readDraft(value, key) : readDraft(value, (value as { project?: unknown } | null)?.project);
+    if (draft) out[version === 1 ? `v1:${key}` : key] = draft;
+  }
+  return out;
+}
+
+export function serializeDrafts(drafts: Drafts): string {
+  return JSON.stringify({ version: VERSION, drafts });
+}
+
+export interface StorageLike {
+  setItem(key: string, value: string): void;
+}
+
+export type SaveResult = { ok: true } | { ok: false; error: string };
+
+// Write all drafts. Never throw.
+export function saveDrafts(storage: StorageLike, drafts: Drafts): SaveResult {
+  try {
+    storage.setItem(DRAFTS_KEY, serializeDrafts(drafts));
+    return { ok: true };
+  } catch (e) {
+    const error = e instanceof Error ? `${e.name}: ${e.message}` : String(e);
+    return { ok: false, error };
+  }
+}
+
+export type Unsaved = Record<string, string>; // project path, by draft ID
+
+export interface DraftChange {
+  id: string;
+  project: string;
+}
+
+// The drafts with changes that are not saved, after one write. A failed write
+// adds `change` (null: a retry with no new change). A discarded draft stays in
+// the record with its project, so that the project can show "Discard not
+// saved". A successful write saves all drafts, so the result is empty.
+// `started` and `ended` tell when the failure condition starts and ends, for
+// the app log.
+export function nextUnsaved(unsaved: Unsaved, change: DraftChange | null, result: SaveResult): { unsaved: Unsaved; started: boolean; ended: boolean } {
+  const before = Object.keys(unsaved).length > 0;
+  if (result.ok) return { unsaved: {}, started: false, ended: before };
+  const next = change === null || unsaved[change.id] ? unsaved : { ...unsaved, [change.id]: change.project };
+  const after = Object.keys(next).length > 0;
+  return { unsaved: next, started: !before && after, ended: false };
+}
+
+export interface UndoTarget {
+  id: string;
+}
+
+// True when Undo can put back the discarded draft: no draft has its ID now. A
+// new draft in the same form (the same ID) must not be replaced.
+export function canRestore(drafts: Drafts, undo: UndoTarget | null | undefined): boolean {
+  return !!undo && !drafts[undo.id];
+}
+
+// ISO times from Python can have microseconds. Use milliseconds.
+export function timeOf(iso: string): number {
+  return Date.parse(iso.replace(/(\.\d{3})\d+/, "$1"));
+}
+
+export interface StartCandidate {
+  id: string;
+  workspace: string;
+  task: string;
+  created_at: string;
+}
+
+// After an unknown start result: the tasks in that project with the same
+// trimmed task text, created at or after the start request, newest first. A
+// match is only a help to find the task. It does not prove that the draft
+// started, so no caller removes a draft because of a match.
+export function findPossibleStarts<T extends StartCandidate>(conversations: readonly T[], project: string, task: string, requestedAt: string): T[] {
+  const text = task.trim();
+  const since = timeOf(requestedAt);
+  return conversations
+    .filter((c) => c.workspace === project && c.task.trim() === text && timeOf(c.created_at) >= since)
+    .sort((a, b) => timeOf(b.created_at) - timeOf(a.created_at));
+}

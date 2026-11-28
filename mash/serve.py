@@ -1,0 +1,936 @@
+"""JSON-RPC backend for the desktop GUI.
+
+The GUI starts `mash serve` and sends JSON-RPC 2.0 requests, one per line, on
+stdin. Mash writes responses and notifications, one per line, on stdout. Each
+open conversation runs in its own worker process (see gui_worker.py).
+See PROTOCOL.md for the methods and events.
+"""
+import contextlib
+import fcntl
+import itertools
+import json
+import os
+import subprocess
+import sys
+import threading
+import traceback
+from pathlib import Path
+
+from . import __version__
+from .config import config_path, positive, probe, read_config, save_defaults, settings
+from .file_search import find_files
+from .task_search import ALL_SOURCES, DEFAULT_LIMIT, DEFAULT_SOURCES, MAX_LIMIT, search_project_tasks
+from .state import Conversation, atomic_write, list_conversations
+from .gui_worker import JOURNAL, gui_providers, read_gui_settings, summary
+from .output import Output, run_and_exit
+from .ui import safe_text
+from .usage import provider_usage
+
+PROTOCOL_VERSION = 2
+# Commands of a chat (a conversation without a reviewer). See PROTOCOL.md 4.2.2.
+CHAT_COMMANDS = {"message", "add_reviewer", "set_role", "yolo"}
+
+
+class RpcError(Exception):
+    pass
+
+
+def projects_path():
+    return config_path().parent / "gui.json"
+
+
+def preferences_path():
+    """GUI preferences. The CLI does not read this file.
+
+    The file is separate from gui.json, so that an older `mash serve` that
+    rewrites gui.json cannot remove the preferences.
+    """
+    return config_path().parent / "gui-preferences.json"
+
+
+def package_root():
+    """Return the sys.path entry that contains the mash package (a directory or a zip file)."""
+    return str(Path(__file__).resolve().parent.parent)
+
+
+class WorkerProxy:
+    def __init__(self, server, workspace, conversation=None, debug=False, completed=False):
+        self.server = server
+        self.workspace = workspace
+        self.conversation_id = conversation
+        self.debug = debug
+        # The status fields change in the reader thread and are read by request
+        # threads. `lock` keeps them and their version consistent.
+        self.lock = threading.Lock()
+        self.busy = False
+        self.alive = True
+        self.closing = False
+        self.pending_request = None
+        self.version = server.next_version()
+        # Commands that were sent and that the worker has not completed.
+        self.outstanding = set()
+        self.next_command = 0
+        self.state = None
+        self.created = threading.Event()
+        self.finished = threading.Event()
+        # Set after the worker process stopped and the server removed it.
+        self.stopped = threading.Event()
+        # A worker exits by itself after a command leaves its conversation
+        # complete. A worker for `reopen` waits for its first command.
+        self.exits_when_complete = not completed
+        self.errors = []
+        self.held = []
+        self.send_lock = threading.Lock()
+        # -P: do not put the current directory on sys.path. The worker must run
+        # the mash package of this server, not code from the project folder.
+        args = [sys.executable, "-P", "-m", "mash", "worker", "--workspace", workspace,
+                "--state-dir", str(server.state_dir)]
+        if conversation:
+            args += ["--conversation", conversation]
+        if completed:
+            args.append("--completed")
+        if debug:
+            args.append("--debug")
+        env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, [package_root(), os.environ.get("PYTHONPATH")]))}
+        # Start from the state directory, not from the project folder. Each
+        # provider gets the project folder as an explicit working directory.
+        server.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                     text=True, encoding="utf-8", errors="replace", bufsize=1,
+                                     start_new_session=True, env=env, cwd=str(server.state_dir))
+        server.log(f"Worker {self.proc.pid} started for {conversation or 'a new conversation'}.")
+        threading.Thread(target=self._read, daemon=True).start()
+        threading.Thread(target=self._read_stderr, daemon=True).start()
+
+    def send(self, msg):
+        with self.send_lock:
+            if not self.alive:
+                raise RpcError("The conversation worker is not running.")
+            try:
+                self.proc.stdin.write(json.dumps(msg, ensure_ascii=False) + "\n")
+                self.proc.stdin.flush()
+            except (BrokenPipeError, OSError) as exc:
+                raise RpcError("The conversation worker is not running.") from exc
+
+    def command(self, name, params=None):
+        """Send one command. Refuse it while an earlier command waits or runs.
+
+        The worker runs commands one after another. Without this check, a second
+        command could wait in the worker queue and start after a stop.
+        """
+        with self.lock:
+            if self.closing:
+                raise RpcError("The conversation worker is stopping. Try again after it stops.")
+            if self.outstanding:
+                raise RpcError("Wait for the current turn to end, or stop it.")
+            self.next_command += 1
+            command_id = self.next_command
+            self.outstanding.add(command_id)
+        try:
+            self.send({"type": "command", "id": command_id, "name": name, "params": params or {}})
+        except RpcError:
+            with self.lock:
+                self.outstanding.discard(command_id)
+            raise
+
+    def interrupt(self):
+        """Stop each command that this proxy sent, as Ctrl-C does.
+
+        The worker does not start a command that still waits, and sends
+        SIGINT to itself for a command that runs. This also stops a command
+        that the worker has not reported as busy.
+        """
+        with self.lock:
+            upto = self.next_command
+        if not self.alive:
+            return
+        try:
+            self.send({"type": "interrupt", "upto": upto})
+        except RpcError:
+            pass
+
+    def close(self):
+        """Refuse new commands now, stop the active command, and stop the worker in the background."""
+        with self.lock:
+            self.closing = True
+        self.interrupt()
+        threading.Thread(target=self.shutdown, daemon=True).start()
+
+    def snapshot(self):
+        with self.lock:
+            return {"alive": self.alive, "busy": self.busy, "pending_request": self.pending_request,
+                    "version": self.version}
+
+    def _update(self, **fields):
+        """Change status fields and give the new status a larger version."""
+        with self.lock:
+            for key, value in fields.items():
+                setattr(self, key, value)
+            self.version = self.server.next_version()
+
+    def _forward(self, event):
+        if self.conversation_id is None:
+            self.held.append(event)
+        else:
+            self.server.notify("event", {"conversation": self.conversation_id, "event": event})
+
+    def _status(self):
+        if self.conversation_id is not None:
+            self.server.notify("worker", {"conversation": self.conversation_id, **self.snapshot()})
+
+    def _read(self):
+        for line in self.proc.stdout:
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            kind = msg.get("type")
+            if kind == "event":
+                event = msg.get("event") or {}
+                if event.get("type") == "request":
+                    self._update(pending_request=event)
+                elif event.get("type") == "request_closed":
+                    self._update(pending_request=None)
+                elif event.get("type") == "error":
+                    self.errors.append(event.get("text", ""))
+                self._forward(event)
+                if event.get("type") in {"request", "request_closed"}:
+                    self._status()
+            elif kind == "created":
+                self.conversation_id = msg["id"]
+                self.server.register(self)
+                for event in self.held:
+                    self._forward(event)
+                self.held = []
+                self.created.set()
+                self._status()
+            elif kind == "state":
+                self.state = msg.get("conversation")
+                if self.conversation_id:
+                    self.server.notify("conversation", self.state)
+            elif kind == "busy":
+                busy = bool(msg.get("value"))
+                if busy:
+                    self._update(busy=True)
+                else:
+                    # No request can wait after the command ends.
+                    self._update(busy=False, pending_request=None)
+                if not busy:
+                    self.finished.set()
+                self._status()
+            elif kind == "done":
+                with self.lock:
+                    self.outstanding.discard(msg.get("id"))
+                    self.exits_when_complete = True
+        self._update(alive=False, busy=False, pending_request=None)
+        with self.lock:
+            self.outstanding.clear()
+        code = self.proc.wait()
+        how = "normally" if code == 0 else f"with signal {-code}" if code < 0 else f"with exit code {code}"
+        self.server.log(f"Worker {self.proc.pid} ({self.conversation_id or 'no conversation'}) stopped {how}.")
+        self.finished.set()
+        self.server.unregister(self)
+        self.stopped.set()
+        self._status()
+
+    def _read_stderr(self):
+        for line in self.proc.stderr:
+            self.server.log(f"worker {self.conversation_id or self.proc.pid}: {line.rstrip()}")
+
+    def shutdown(self, timeout=15):
+        with self.lock:
+            self.closing = True
+        try:
+            self.send({"type": "command", "name": "shutdown"})
+            self.proc.stdin.close()
+        except (RpcError, OSError):
+            pass
+        try:
+            self.proc.wait(timeout)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+
+
+class Server:
+    def __init__(self, state_dir, stdin=None, stdout=None):
+        self.state_dir = Path(state_dir).expanduser().resolve()
+        self.stdin = stdin or sys.stdin
+        self.output = Output(stdout or sys.stdout)
+        self.workers = {}
+        self.workers_lock = threading.Lock()
+        self.versions = itertools.count(1)
+        self.versions_lock = threading.Lock()
+        # Methods run on separate threads. See projects_locked().
+        self.projects_lock = threading.Lock()
+
+    @contextlib.contextmanager
+    def projects_locked(self):
+        """Serialize reads and changes of gui.json in this process and in other processes.
+
+        Other `mash serve` processes, for example with another state directory,
+        use the same gui.json. atomic_write() replaces gui.json, so the file lock
+        is on a separate lock file. Do not nest this context.
+        """
+        with self.projects_lock:
+            path = projects_path().with_name("gui.json.lock")
+            path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                yield
+            finally:
+                # Closing the descriptor releases the file lock.
+                os.close(fd)
+
+    def next_version(self):
+        """Return a number that is larger than all earlier worker status versions."""
+        with self.versions_lock:
+            return next(self.versions)
+
+    # Output
+
+    def write(self, msg):
+        self.output.write({"jsonrpc": "2.0", **msg})
+
+    def notify(self, method, params):
+        self.write({"method": method, "params": params})
+
+    def log(self, text):
+        print(safe_text(text), file=sys.stderr, flush=True)
+
+    # Workers
+
+    def register(self, worker):
+        with self.workers_lock:
+            self.workers[worker.conversation_id] = worker
+
+    def unregister(self, worker):
+        with self.workers_lock:
+            if self.workers.get(worker.conversation_id) is worker:
+                del self.workers[worker.conversation_id]
+
+    def worker(self, conversation_id, start=True, completed=False):
+        # Find and start the worker in one critical section. Two requests at
+        # the same time must not start two workers for one conversation.
+        # `completed` starts a worker for a completed conversation, for `reopen`.
+        with self.workers_lock:
+            worker = self.workers.get(conversation_id)
+            if worker and worker.alive:
+                if start and worker.closing:
+                    raise RpcError("The conversation worker is stopping. Try again after it stops.")
+                return worker
+            if not start:
+                return None
+            c = self.load(conversation_id)
+            if completed and c.data["status"] != "completed":
+                raise RpcError("Only a completed conversation can continue." if not c.incomplete
+                               else "This conversation is not complete. Run a role to continue it.")
+            if not completed and not c.incomplete:
+                raise RpcError("This conversation is complete. Continue it, or start a new task.")
+            debug = bool(read_gui_settings(c.directory).get("debug"))
+            worker = WorkerProxy(self, c.data["workspace"], conversation_id, debug=debug, completed=completed)
+            self.workers[conversation_id] = worker
+            return worker
+
+    def load(self, conversation_id):
+        if not isinstance(conversation_id, str) or not conversation_id or "/" in conversation_id or conversation_id.startswith("."):
+            raise RpcError("Invalid conversation identifier.")
+        directory = self.state_dir / conversation_id
+        if directory.parent != self.state_dir or directory.is_symlink() or not directory.is_dir():
+            raise RpcError("The conversation does not exist.")
+        return Conversation.load(directory)
+
+    # Projects
+
+    def read_projects(self):
+        path = projects_path()
+        if path.exists():
+            data = json.loads(path.read_text(encoding="utf-8"))
+            projects = data.get("projects", []) if isinstance(data, dict) else []
+            return [p for p in projects if isinstance(p, dict) and isinstance(p.get("path"), str)]
+        # First start: list the workspaces that already have conversations.
+        seen = []
+        for c in list_conversations(self.state_dir):
+            if c.data["workspace"] not in seen and Path(c.data["workspace"]).is_dir():
+                seen.append(c.data["workspace"])
+        projects = [{"path": p} for p in seen]
+        self.write_projects(projects)
+        return projects
+
+    def write_projects(self, projects):
+        path = projects_path()
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        atomic_write(path, (json.dumps({"projects": projects}, indent=2) + "\n").encode())
+
+    # Methods
+
+    def m_hello(self, params):
+        return {"protocol": PROTOCOL_VERSION, "version": __version__, "state_dir": str(self.state_dir),
+                "config_path": str(config_path()), "providers": list(gui_providers()), "home": str(Path.home()),
+                "features": {"chat": True}}
+
+    def read_preferences(self):
+        """Return the GUI preferences. A missing or damaged file gives the defaults."""
+        path = preferences_path()
+        try:
+            data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        except (OSError, ValueError) as exc:
+            self.log(f"Cannot read {path}: {exc}. Mash uses the default preferences.")
+            data = {}
+        return data if isinstance(data, dict) else {}
+
+    FILE_LINK_HANDLERS = ("finder", "copy", "vscode", "cursor", "zed", "windsurf", "sublime")
+
+    def m_defaults_get(self, params):
+        from .cli import parser
+        d = settings(parser().parse_args(["--state-dir", str(self.state_dir)]), read_config())
+        preferences = self.read_preferences()
+        # The GUI review limit is a GUI preference. Without it, the app uses
+        # the limit of the configuration file, as the terminal command does.
+        limit = preferences.get("max_reviews")
+        if type(limit) is not int or limit <= 0:
+            limit = d["max_reviews"]
+        # Configuration cannot turn yolo on (FR-6.15). The GUI preference only
+        # sets the first value of the yolo choice in the new task form.
+        yolo = preferences.get("yolo") is True
+        chime = preferences.get("completion_chime")
+        if not isinstance(chime, bool):
+            chime = True
+        input_chime = preferences.get("input_chime")
+        if not isinstance(input_chime, bool):
+            input_chime = True
+        file_link_handler = preferences.get("file_link_handler")
+        if not isinstance(file_link_handler, str) or file_link_handler not in self.FILE_LINK_HANDLERS:
+            file_link_handler = "finder"
+        raw_sources = preferences.get("search_sources")
+        if isinstance(raw_sources, list) and raw_sources and all(isinstance(s, str) and s in ALL_SOURCES for s in raw_sources):
+            search_sources = [s for s in ALL_SOURCES if s in raw_sources]
+        else:
+            search_sources = list(DEFAULT_SOURCES)
+        search_include_hidden = preferences.get("search_include_hidden")
+        if not isinstance(search_include_hidden, bool):
+            search_include_hidden = True
+        return {"roles": d["roles"], "max_reviews": limit, "yolo": yolo, "completion_chime": chime,
+                "input_chime": input_chime, "file_link_handler": file_link_handler,
+                "search_sources": search_sources, "search_include_hidden": search_include_hidden}
+
+    def m_defaults_save(self, params):
+        roles = None
+        if "roles" in params:
+            given = params.get("roles")
+            given = given if isinstance(given, dict) else {}
+            roles = {}
+            for role in ("implementer", "reviewer"):
+                choice = given.get(role)
+                if role == "reviewer" and role in given and choice is None:
+                    # No reviewer: new conversations are chats.
+                    roles[role] = None
+                    continue
+                choice = choice if isinstance(choice, dict) else {}
+                if choice.get("provider") not in gui_providers():
+                    raise RpcError(f"Select a provider for the {role}.")
+                for key in ("model", "effort"):
+                    if choice.get(key) is not None and not isinstance(choice.get(key), str):
+                        raise RpcError(f"Invalid {role} {key}.")
+                roles[role] = {key: choice.get(key) or None for key in ("provider", "model", "effort")}
+        preferences = {}
+        if "max_reviews" in params:
+            limit = params["max_reviews"]
+            if type(limit) is not int or limit <= 0:
+                raise RpcError("The review limit must be a positive integer.")
+            preferences["max_reviews"] = limit
+        if "yolo" in params:
+            if not isinstance(params["yolo"], bool):
+                raise RpcError("The yolo value must be true or false.")
+            preferences["yolo"] = params["yolo"]
+        if "completion_chime" in params:
+            if not isinstance(params["completion_chime"], bool):
+                raise RpcError("The completion chime value must be true or false.")
+            preferences["completion_chime"] = params["completion_chime"]
+        if "input_chime" in params:
+            if not isinstance(params["input_chime"], bool):
+                raise RpcError("The input chime value must be true or false.")
+            preferences["input_chime"] = params["input_chime"]
+        if "file_link_handler" in params:
+            handler = params["file_link_handler"]
+            if not isinstance(handler, str) or handler not in self.FILE_LINK_HANDLERS:
+                allowed = ", ".join(self.FILE_LINK_HANDLERS)
+                raise RpcError(f"The file link handler must be one of: {allowed}.")
+            preferences["file_link_handler"] = handler
+        if "search_sources" in params:
+            raw_sources = params["search_sources"]
+            if not isinstance(raw_sources, list) or not all(isinstance(s, str) for s in raw_sources):
+                raise RpcError("The search sources must be a list of source names.")
+            unknown = [s for s in raw_sources if s not in ALL_SOURCES]
+            if unknown:
+                raise RpcError(f"Unknown search source: {unknown[0]}.")
+            canonical = [s for s in ALL_SOURCES if s in raw_sources]
+            if not canonical:
+                raise RpcError("Select at least one default search source.")
+            preferences["search_sources"] = canonical
+        if "search_include_hidden" in params:
+            if not isinstance(params["search_include_hidden"], bool):
+                raise RpcError("The search include hidden value must be true or false.")
+            preferences["search_include_hidden"] = params["search_include_hidden"]
+        if roles is None and not preferences:
+            raise RpcError(
+                "Give roles, max_reviews, yolo, completion_chime, input_chime, file_link_handler, "
+                "search_sources, or search_include_hidden."
+            )
+        # All values are valid before the first write. The two files cannot
+        # change in one atomic operation, so write the configuration first.
+        if roles is not None:
+            save_defaults(roles)
+        if preferences:
+            with self.projects_locked():
+                saved = self.read_preferences()
+                saved.update(preferences)
+                path = preferences_path()
+                path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                atomic_write(path, (json.dumps(saved, indent=2) + "\n").encode())
+        return {"path": str(config_path()), "preferences_path": str(preferences_path())}
+
+    def m_providers_probe(self, params):
+        results = {}
+
+        def check(provider):
+            results[provider] = probe(provider)
+
+        providers = gui_providers()
+        threads = [threading.Thread(target=check, args=(p,)) for p in providers]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        return [results[p] for p in providers]
+
+    def m_providers_usage(self, params):
+        allowed = gui_providers()
+        requested = params.get("providers")
+        if requested is None:
+            providers = list(allowed)
+        else:
+            if not isinstance(requested, list) or not all(isinstance(p, str) for p in requested):
+                raise RpcError("The providers parameter must be a list of provider names.")
+            unknown = [p for p in requested if p not in allowed]
+            if unknown:
+                raise RpcError(f"Unknown provider: {unknown[0]}.")
+            providers = list(dict.fromkeys(requested))
+        if not providers:
+            return []
+        results = {}
+        self.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+        def check(provider):
+            results[provider] = provider_usage(provider, cwd=self.state_dir)
+
+        if len(providers) == 1:
+            check(providers[0])
+        else:
+            threads = [threading.Thread(target=check, args=(p,)) for p in providers]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        return [results[p] for p in providers]
+
+    def m_models_list(self, params):
+        from .models import discover_models
+        provider, workspace = params.get("provider"), self.workspace_param(params)
+        if provider not in gui_providers():
+            raise RpcError("Unknown provider.")
+        if provider == "test":
+            return {"default": None, "choices": [], "efforts": {}, "error": None}
+        try:
+            catalog = discover_models(provider, Path(workspace))
+        except (OSError, ValueError) as exc:
+            return {"default": None, "choices": [], "efforts": {}, "error": str(exc)}
+        return {"default": catalog.default, "error": None,
+                "choices": [{"value": value, "label": catalog.label(value, name)} for value, name in catalog.choices],
+                "efforts": {model: self.efforts(o) for model, o in catalog.efforts.items()},
+                "resolved": catalog.resolved}
+
+    @staticmethod
+    def efforts(options):
+        return {"levels": list(options.levels) if options.levels is not None else None,
+                "default": options.default, "reason": options.reason}
+
+    def m_models_efforts(self, params):
+        from .models import discover_efforts
+        provider, workspace = params.get("provider"), self.workspace_param(params)
+        if provider not in gui_providers():
+            raise RpcError("Unknown provider.")
+        try:
+            return self.efforts(discover_efforts(provider, Path(workspace), params.get("model") or None))
+        except (OSError, ValueError) as exc:
+            return {"levels": None, "default": None, "reason": f"Cannot read effort choices: {exc}"}
+
+    @staticmethod
+    def workspace_param(params):
+        workspace = params.get("workspace")
+        if not isinstance(workspace, str) or not workspace or not Path(workspace).expanduser().is_dir():
+            raise RpcError("The project folder does not exist.")
+        return str(Path(workspace).expanduser().resolve())
+
+    def _project_ids(self, project, field):
+        """Return the project conversation identifiers in `field` for this state directory."""
+        # Hidden and favorite tasks are only GUI list settings. The CLI does not
+        # use them. All state directories share gui.json, so each state
+        # directory has its own list.
+        mapping = project.get(field)
+        ids = mapping.get(str(self.state_dir)) if isinstance(mapping, dict) else None
+        return [i for i in ids if isinstance(i, str)] if isinstance(ids, list) else []
+
+    def _set_project_ids(self, project, field, ids):
+        mapping = project.get(field)
+        mapping = dict(mapping) if isinstance(mapping, dict) else {}
+        if ids:
+            mapping[str(self.state_dir)] = ids
+        else:
+            mapping.pop(str(self.state_dir), None)
+        if mapping:
+            project[field] = mapping
+        else:
+            project.pop(field, None)
+
+    def hidden_ids(self, project):
+        """Return the hidden conversations of a project for this state directory."""
+        return self._project_ids(project, "hidden")
+
+    def set_hidden_ids(self, project, ids):
+        self._set_project_ids(project, "hidden", ids)
+
+    def favorite_ids(self, project):
+        """Return the favorite conversations of a project for this state directory."""
+        return self._project_ids(project, "favorites")
+
+    def set_favorite_ids(self, project, ids):
+        self._set_project_ids(project, "favorites", ids)
+
+    def describe_project(self, project):
+        path = project["path"]
+        return {"path": path, "name": Path(path).name or path, "exists": Path(path).is_dir(),
+                "hidden": self.hidden_ids(project), "favorites": self.favorite_ids(project)}
+
+    def m_projects_list(self, params):
+        with self.projects_locked():
+            return [self.describe_project(p) for p in self.read_projects()]
+
+    def m_projects_add(self, params):
+        path = self.workspace_param({"workspace": params.get("path")})
+        if self.state_dir == Path(path) or Path(path) in self.state_dir.parents:
+            raise RpcError("The project folder cannot contain the mash state directory.")
+        with self.projects_locked():
+            projects = self.read_projects()
+            project = next((p for p in projects if p["path"] == path), None)
+            if project is None:
+                project = {"path": path}
+                projects.append(project)
+                self.write_projects(projects)
+            return self.describe_project(project)
+
+    def m_projects_remove(self, params):
+        with self.projects_locked():
+            projects = [p for p in self.read_projects() if p["path"] != params.get("path")]
+            self.write_projects(projects)
+        return {}
+
+    def _update_project_flag(self, params, field, param_key, type_error):
+        enabled = params.get(param_key)
+        if not isinstance(enabled, bool):
+            raise RpcError(type_error)
+        conversation_id = params.get("id")
+        if enabled:
+            c = self.load(conversation_id)
+            if c.data["workspace"] != params.get("path"):
+                raise RpcError("The task is not in this project.")
+        elif not isinstance(conversation_id, str):
+            raise RpcError("Invalid conversation identifier.")
+        with self.projects_locked():
+            projects = self.read_projects()
+            project = next((p for p in projects if p["path"] == params.get("path")), None)
+            if project is None:
+                raise RpcError("The project is not in the list.")
+            # Forget the identifiers of conversations that do not exist now in this
+            # state directory. The lists of other state directories do not change.
+            ids = [i for i in self._project_ids(project, field)
+                   if i != conversation_id and "/" not in i and (self.state_dir / i).is_dir()]
+            if enabled:
+                ids.append(conversation_id)
+            self._set_project_ids(project, field, ids)
+            self.write_projects(projects)
+            return self.describe_project(project)
+
+    def m_projects_hide(self, params):
+        return self._update_project_flag(params, "hidden", "hidden", "The hidden value must be true or false.")
+
+    def m_projects_favorite(self, params):
+        return self._update_project_flag(params, "favorites", "favorite", "The favorite value must be true or false.")
+
+    def forget_project_conversation(self, conversation_id):
+        with self.projects_locked():
+            if not projects_path().exists():
+                return
+            projects = self.read_projects()
+            changed = False
+            for project in projects:
+                for field in ("hidden", "favorites"):
+                    ids = self._project_ids(project, field)
+                    if conversation_id in ids:
+                        self._set_project_ids(project, field, [i for i in ids if i != conversation_id])
+                        changed = True
+            if changed:
+                self.write_projects(projects)
+
+    def m_projects_search_files(self, params):
+        workspace = Path(self.workspace_param(params))
+        query = params.get("query")
+        if not isinstance(query, str):
+            raise RpcError("The file search query must be text.")
+        return find_files(workspace, query, self.state_dir)
+
+    def _project_hidden_set(self, workspace):
+        """Read hidden conversation identifiers for one project without modifying gui.json."""
+        with self.projects_locked():
+            path = projects_path()
+            if not path.exists():
+                return set()
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return set()
+            projects = data.get("projects", []) if isinstance(data, dict) else []
+            for project in projects:
+                if isinstance(project, dict) and project.get("path") == workspace:
+                    return set(self.hidden_ids(project))
+            return set()
+
+    def m_projects_search_tasks(self, params):
+        workspace = self.workspace_param(params)
+        query = params.get("query")
+        if not isinstance(query, str):
+            raise RpcError("The search query must be text.")
+        raw_sources = params.get("sources")
+        if raw_sources is None:
+            sources = list(DEFAULT_SOURCES)
+        else:
+            if not isinstance(raw_sources, list) or not all(isinstance(s, str) for s in raw_sources):
+                raise RpcError("The sources parameter must be a list of source names.")
+            unknown = [s for s in raw_sources if s not in ALL_SOURCES]
+            if unknown:
+                raise RpcError(f"Unknown search source: {unknown[0]}.")
+            sources = list(dict.fromkeys(raw_sources))
+        include_hidden = params.get("include_hidden", True)
+        if not isinstance(include_hidden, bool):
+            raise RpcError("The include_hidden value must be true or false.")
+        limit = params.get("limit", DEFAULT_LIMIT)
+        if type(limit) is not int or limit <= 0:
+            raise RpcError("The limit must be a positive integer.")
+        limit = min(limit, MAX_LIMIT)
+        hidden_ids = self._project_hidden_set(workspace)
+        return search_project_tasks(
+            self.state_dir,
+            workspace,
+            query,
+            sources=sources,
+            hidden_ids=hidden_ids,
+            include_hidden=include_hidden,
+            limit=limit,
+            describe=self.describe,
+        )
+
+    def m_conversations_list(self, params):
+        workspace = params.get("workspace")
+        if workspace:
+            workspace = str(Path(workspace).expanduser().resolve())
+        out = []
+        for c in list_conversations(self.state_dir):
+            if workspace and c.data["workspace"] != workspace:
+                continue
+            out.append(self.describe(c))
+        return out
+
+    def describe(self, c):
+        data = summary(c)
+        # Take the version first. A worker that starts after this point sends
+        # notifications with larger versions, so the client keeps those.
+        version = self.next_version()
+        worker = self.worker(c.data["id"], start=False)
+        data["worker"] = worker.snapshot() if worker else {"alive": False, "busy": False, "pending_request": None,
+                                                            "version": version}
+        return data
+
+    def m_conversation_get(self, params):
+        c = self.load(params.get("id"))
+        data = self.describe(c)
+        events = []
+        journal = c.directory / JOURNAL
+        if journal.exists():
+            with journal.open(encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    try:
+                        events.append(json.loads(line))
+                    except ValueError:
+                        continue
+        logs = []
+        for turn in c.data["accepted_turns"]:
+            path = c.log_path(turn["turn_number"], turn["role"])
+            try:
+                text = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                text = ""
+            logs.append({"turn_number": turn["turn_number"], "role": turn["role"],
+                         "path": str(c.exchange_log_path(turn["turn_number"], turn["role"])), "text": safe_text(text)})
+        chat = []
+        for record in c.chat_records():
+            chat.append({key: safe_text(record[key]) if isinstance(record[key], str) else record[key]
+                         for key in ("number", "message", "reply", "outcome", "started_at", "ended_at")})
+        reopenings = [
+            {**record, "text": safe_text(record["text"])} if isinstance(record.get("text"), str) else dict(record)
+            for record in c.data.get("reopenings", [])
+        ]
+        data.update(events=events, logs=logs, user_instructions=c.data.get("user_instructions", []),
+                    ask_user_history=c.data.get("ask_user_history", []), chat_turns=chat,
+                    conversions=c.data.get("conversions", []), reopenings=reopenings)
+        return data
+
+    def m_conversation_delete(self, params):
+        c = self.load(params.get("id"))
+        if self.worker(c.data["id"], start=False):
+            raise RpcError("Close the conversation before you delete it.")
+        c.delete()
+        try:
+            self.forget_project_conversation(c.data["id"])
+        except (OSError, ValueError) as exc:
+            # The deletion is complete. A stale project list entry has no effect.
+            self.log(f"Cannot remove the deleted conversation from the project lists: {exc}")
+        return {}
+
+    def m_conversation_start(self, params):
+        workspace = self.workspace_param(params)
+        worker = WorkerProxy(self, workspace, debug=bool(params.get("debug")))
+        worker.command("start", {"task": params.get("task"), "settings": params.get("settings") or {}})
+        # Wait until the conversation exists, or until the start fails.
+        while not worker.created.wait(0.1):
+            if worker.finished.is_set() and not worker.created.is_set():
+                worker.shutdown()
+                raise RpcError("\n".join(worker.errors) or "The conversation did not start.")
+        return {"id": worker.conversation_id}
+
+    def m_conversation_command(self, params):
+        name = params.get("name")
+        if name not in {"run", "yolo", "max_reviews", "clarify", "abort", "set_role", "reopen"} | CHAT_COMMANDS:
+            raise RpcError("Unknown conversation command.")
+        values = params.get("params") or {}
+        existing = self.worker(params.get("id"), start=False)
+        if existing is not None and existing.closing:
+            raise RpcError("The conversation worker is stopping. Try again after it stops.")
+        # Check the mode before a worker starts. The worker checks it again.
+        chat = self.load(params.get("id")).chat
+        if chat and name not in CHAT_COMMANDS:
+            raise RpcError("This conversation is a chat. Send a message, or add a reviewer.")
+        if not chat and name in {"message", "add_reviewer"}:
+            raise RpcError("This conversation is not a chat. Run a role to continue it.")
+        if name == "message" and not str(values.get("text") or "").strip():
+            raise RpcError("Enter a message.")
+        if name == "add_reviewer":
+            positive(values.get("reviews"))
+            choice = values.get("choice")
+            if not isinstance(choice, dict) or choice.get("provider") not in gui_providers():
+                raise RpcError("Select a known provider for the reviewer.")
+        if name == "set_role" and chat and values.get("role") != "implementer":
+            raise RpcError("A chat has no reviewer. Add a reviewer instead.")
+        if name == "max_reviews":
+            positive(values.get("value"))
+        if name == "reopen":
+            positive(values.get("reviews"))
+            if not str(values.get("text") or "").strip():
+                raise RpcError("Enter the follow-up instructions.")
+            worker = self.reopen_worker(params.get("id"))
+        else:
+            worker = self.worker(params.get("id"))
+        # The worker refuses all commands, also `abort`, while a command runs.
+        # Use conversation.interrupt to stop a turn first.
+        worker.command(name, params.get("params") or {})
+        return {}
+
+    def reopen_worker(self, conversation_id):
+        """Return a worker that can reopen a completed conversation.
+
+        A worker exits by itself after its conversation is complete. Wait for
+        that exit, then start a new worker for the completed conversation.
+        """
+        old = self.worker(conversation_id, start=False)
+        if old is not None:
+            with old.lock:
+                exits = old.exits_when_complete
+            # The state arrives before the worker completes its command.
+            if exits and (old.state or {}).get("status") == "completed" and not old.stopped.wait(15):
+                raise RpcError("The conversation worker is stopping. Try again after it stops.")
+        return self.worker(conversation_id, completed=True)
+
+    def m_conversation_interrupt(self, params):
+        worker = self.worker(params.get("id"), start=False)
+        if worker:
+            worker.interrupt()
+        return {}
+
+    def m_conversation_answer(self, params):
+        worker = self.worker(params.get("id"), start=False)
+        if not worker:
+            raise RpcError("The conversation worker is not running.")
+        worker.send({"type": "answer", "request_id": params.get("request_id"), "value": params.get("value") or {}})
+        return {}
+
+    def m_conversation_close(self, params):
+        worker = self.worker(params.get("id"), start=False)
+        if worker:
+            worker.close()
+        return {}
+
+    def dispatch(self, msg):
+        rid = msg.get("id")
+        method = str(msg.get("method") or "")
+        handler = getattr(self, "m_" + method.replace(".", "_"), None)
+        try:
+            if handler is None:
+                raise RpcError(f"Unknown method: {method}")
+            result = handler(msg.get("params") or {})
+            if rid is not None:
+                self.write({"id": rid, "result": result})
+        except Exception as exc:
+            if not isinstance(exc, (RpcError, OSError, ValueError, RuntimeError, KeyError, TypeError)):
+                self.log(f"Unexpected error in {method}:\n{traceback.format_exc().rstrip()}")
+            if rid is not None:
+                self.write({"id": rid, "error": {"code": -32000, "message": safe_text(str(exc)) or type(exc).__name__}})
+
+    def serve(self):
+        self.log(f"mash serve {__version__} started (Python {sys.version.split()[0]}, pid {os.getpid()}, "
+                 f"state {self.state_dir}).")
+        for line in self.stdin:
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(msg, dict):
+                continue
+            if msg.get("method") == "shutdown":
+                break
+            # Requests can take time (provider checks, model lists). Run each one separately.
+            threading.Thread(target=self.dispatch, args=(msg,), daemon=True).start()
+        with self.workers_lock:
+            workers = list(self.workers.values())
+        for worker in workers:
+            worker.interrupt()
+        threads = [threading.Thread(target=w.shutdown) for w in workers]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.log("mash serve stopped.")
+        return 0
+
+
+def main(state_dir):
+    server = Server(state_dir)
+    run_and_exit(server.serve, server.output)

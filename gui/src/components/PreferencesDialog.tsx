@@ -1,0 +1,332 @@
+import { useEffect, useState } from "react";
+import { Play } from "lucide-react";
+import { useStore } from "../store";
+import { playCompletionChime, playInputChime } from "../lib/chime";
+import { reviewLimitFromInput } from "../lib/drafts";
+import { FILE_LINK_HANDLERS, fileLinkHandlerLabel } from "../lib/links";
+import { preferenceChanges } from "../lib/preferences";
+import { ALL_SEARCH_SOURCES, DEFAULT_SEARCH_SOURCES, SEARCH_SOURCES, sameSources, toggleSearchSource } from "../lib/taskSearch";
+import { ROLES, type Defaults, type FileLinkHandler, type Role } from "../lib/types";
+import { RolePicker } from "./RolePicker";
+import { Button, Field, Modal, Select, Toggle } from "./ui";
+
+export const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.userAgent);
+export const PREFERENCES_SHORTCUT = IS_MAC ? "Command-Comma" : "Control-Comma";
+
+const DEFAULT_ROLE_LABELS: Record<Role, string> = {
+  implementer: "Default Implementer",
+  reviewer: "Default Reviewer",
+};
+
+// Edit > Preferences: the defaults for new tasks, editor links, and search
+// screens. A draft keeps the values that the user changed in it, and follows
+// the defaults for the other values.
+export function PreferencesDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (v: boolean) => void }) {
+  const defaults = useStore((s) => s.defaults);
+  const home = useStore((s) => s.home);
+  const project = useStore((s) => s.selection?.project ?? s.projects[0]?.path ?? null);
+  const savePreferences = useStore((s) => s.savePreferences);
+  const setToast = useStore((s) => s.setToast);
+  const [form, setForm] = useState<Defaults | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  // Each opening starts from the saved defaults.
+  useEffect(() => {
+    if (!open) return;
+    setForm(defaults);
+    setError(null);
+    // Only `open`: do not reset the form when the defaults change while the
+    // dialog is open.
+  }, [open]);
+
+  // The defaults can arrive after the dialog opened.
+  useEffect(() => {
+    if (open && !form && defaults) setForm(defaults);
+  }, [open, form, defaults]);
+
+  // The model lists of a provider can depend on the folder. Use the open project.
+  const workspace = project ?? home;
+  const result = form && defaults ? preferenceChanges(defaults, form) : null;
+  const changed = !!result && Object.keys(result.changes).length > 0;
+
+  const save = async () => {
+    if (!result || result.error || !changed) return;
+    setSaving(true);
+    setError(null);
+    try {
+      await savePreferences(result.changes);
+      onOpenChange(false);
+      const hasTaskDefaults = "roles" in result.changes || "max_reviews" in result.changes || "yolo" in result.changes;
+      const hasSearchDefaults = "search_sources" in result.changes || "search_include_hidden" in result.changes;
+      setToast(
+        hasTaskDefaults && hasSearchDefaults
+          ? "Preferences saved. New tasks and search screens use them."
+          : hasTaskDefaults
+            ? "Preferences saved. New tasks use them."
+            : hasSearchDefaults
+              ? "Preferences saved. New search screens use them."
+              : "Preferences saved.",
+      );
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <Modal open={open} onOpenChange={(v) => !saving && onOpenChange(v)} title="Preferences" wide>
+      {!form || !workspace ? (
+        <p className="text-muted">Mash shows the preferences when the backend runs.</p>
+      ) : (
+        <form
+          className="flex flex-col gap-6"
+          onSubmit={(e) => {
+            e.preventDefault();
+            save();
+          }}
+        >
+          <section aria-labelledby="pref-task-heading" className="flex flex-col gap-3">
+            <div className="flex flex-col gap-0.5">
+              <h3 id="pref-task-heading" className="text-[14px] font-bold text-ink">
+                Task preferences
+              </h3>
+              <p className="text-[12px] text-muted">
+                New tasks start with these values. A draft keeps the values that you changed in it. With reviewer None, new conversations are chats.
+              </p>
+            </div>
+
+            <div className="flex flex-col gap-3">
+              {ROLES.map((role) => (
+                <RolePicker
+                  key={role}
+                  role={role}
+                  label={DEFAULT_ROLE_LABELS[role]}
+                  value={form.roles[role]}
+                  workspace={workspace}
+                  disabled={saving}
+                  onChange={(v) => setForm({ ...form, roles: { ...form.roles, [role]: v } })}
+                  onNone={role === "reviewer" ? () => setForm({ ...form, roles: { ...form.roles, reviewer: null } }) : undefined}
+                >
+                  {role === "reviewer" && (
+                    <button
+                      type="button"
+                      className="text-[13px] text-muted enabled:hover:text-ink disabled:opacity-50"
+                      onClick={() => setForm({ ...form, roles: { ...form.roles, reviewer: { ...form.roles.implementer } } })}
+                      disabled={!form.roles.implementer.provider}
+                    >
+                      Use the default implementer settings for the default reviewer
+                    </button>
+                  )}
+                </RolePicker>
+              ))}
+            </div>
+
+            <div className="flex flex-wrap items-end gap-6 rounded-lg border border-line bg-panel p-3">
+              <Field label="Default review limit">
+                <input
+                  type="number"
+                  min={1}
+                  step={1}
+                  className="w-24 rounded-md border border-line bg-panel px-2 py-1.5 disabled:opacity-50"
+                  value={form.max_reviews}
+                  disabled={saving}
+                  onChange={(e) => setForm({ ...form, max_reviews: reviewLimitFromInput(e.target.value) })}
+                />
+              </Field>
+              <div className="flex flex-col gap-1 pb-1.5">
+                <Toggle
+                  checked={form.yolo}
+                  disabled={saving}
+                  onChange={(v) => setForm({ ...form, yolo: v })}
+                  label="Approve tool actions automatically by default (yolo)"
+                />
+                {form.yolo && (
+                  <span className="text-[12px] text-wait">
+                    New tasks start with yolo on. Both agents can then run tools without your approval. Questions still need your answer.
+                  </span>
+                )}
+              </div>
+            </div>
+
+            <div className="flex flex-col gap-2.5 rounded-lg border border-line bg-panel p-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <label className="inline-flex cursor-pointer select-none items-center gap-2 text-[13px]">
+                  <input
+                    type="checkbox"
+                    className="h-4 w-4 rounded border-line accent-impl disabled:opacity-50"
+                    checked={form.completion_chime}
+                    disabled={saving}
+                    onChange={(e) => setForm({ ...form, completion_chime: e.target.checked })}
+                  />
+                  <span>Play a chime when a task is complete</span>
+                </label>
+                <Button
+                  type="button"
+                  className="px-2.5 py-1 text-[12px]"
+                  disabled={saving}
+                  aria-label="Play the task completion chime"
+                  title="Play the task completion chime"
+                  onClick={() => void playCompletionChime()}
+                >
+                  <Play size={11} fill="currentColor" aria-hidden />
+                  Play
+                </Button>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <label className="inline-flex cursor-pointer select-none items-center gap-2 text-[13px]">
+                  <input
+                    type="checkbox"
+                    className="h-4 w-4 rounded border-line accent-impl disabled:opacity-50"
+                    checked={form.input_chime}
+                    disabled={saving}
+                    onChange={(e) => setForm({ ...form, input_chime: e.target.checked })}
+                  />
+                  <span>Play a chime when user input is required</span>
+                </label>
+                <Button
+                  type="button"
+                  className="px-2.5 py-1 text-[12px]"
+                  disabled={saving}
+                  aria-label="Play the user input chime"
+                  title="Play the user input chime"
+                  onClick={() => void playInputChime()}
+                >
+                  <Play size={11} fill="currentColor" aria-hidden />
+                  Play
+                </Button>
+              </div>
+            </div>
+          </section>
+
+          <section aria-labelledby="pref-editor-heading" className="flex flex-col gap-3 border-t border-line pt-5">
+            <div className="flex flex-col gap-0.5">
+              <h3 id="pref-editor-heading" className="text-[14px] font-bold text-ink">
+                Editor preferences
+              </h3>
+              <p className="text-[12px] text-muted">
+                Select how local file links in Markdown open.
+              </p>
+            </div>
+
+            <div className="flex flex-col gap-2.5 rounded-lg border border-line bg-panel p-3">
+              <Field
+                label="Local file links"
+                hint={
+                  IS_MAC
+                    ? "Used when you click a local file link in Markdown. Folders, app bundles, and unavailable editors fall back to Show in Finder. Web links open in your browser."
+                    : "Used when you click a local file link in Markdown. Folders and unavailable editors fall back to Show in file manager. Web links open in your browser."
+                }
+              >
+                <Select
+                  className="max-w-xs"
+                  value={form.file_link_handler}
+                  disabled={saving}
+                  onChange={(e) => setForm({ ...form, file_link_handler: e.target.value as FileLinkHandler })}
+                >
+                  {FILE_LINK_HANDLERS.map((value) => (
+                    <option key={value} value={value}>
+                      {fileLinkHandlerLabel(value, IS_MAC)}
+                    </option>
+                  ))}
+                </Select>
+              </Field>
+            </div>
+          </section>
+
+          <section aria-labelledby="pref-search-heading" className="flex flex-col gap-3 border-t border-line pt-5">
+            <div className="flex flex-col gap-0.5">
+              <h3 id="pref-search-heading" className="text-[14px] font-bold text-ink">
+                Search preferences
+              </h3>
+              <p className="text-[12px] text-muted">
+                New Search tasks screens start with these checkboxes selected.
+              </p>
+            </div>
+
+            <div className="flex flex-col gap-3 rounded-lg border border-line bg-panel p-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[12px] font-medium text-muted">Default search sources</span>
+                <div className="flex items-center gap-3 text-[12px]">
+                  <button
+                    type="button"
+                    disabled={saving || sameSources(form.search_sources, DEFAULT_SEARCH_SOURCES)}
+                    onClick={() => setForm({ ...form, search_sources: [...DEFAULT_SEARCH_SOURCES] })}
+                    className="text-muted enabled:hover:text-ink disabled:opacity-40"
+                  >
+                    Recommended
+                  </button>
+                  <button
+                    type="button"
+                    disabled={saving || sameSources(form.search_sources, ALL_SEARCH_SOURCES)}
+                    onClick={() => setForm({ ...form, search_sources: [...ALL_SEARCH_SOURCES] })}
+                    className="text-muted enabled:hover:text-ink disabled:opacity-40"
+                  >
+                    All
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-x-5 gap-y-2 sm:grid-cols-2 lg:grid-cols-3">
+                {SEARCH_SOURCES.map((meta) => {
+                  const checked = form.search_sources.includes(meta.id);
+                  return (
+                    <label
+                      key={meta.id}
+                      title={meta.description}
+                      className="inline-flex cursor-pointer select-none items-center gap-2 text-[13px] text-ink"
+                    >
+                      <input
+                        type="checkbox"
+                        className="h-4 w-4 rounded border-line accent-impl disabled:opacity-50"
+                        checked={checked}
+                        disabled={saving}
+                        onChange={(e) =>
+                          setForm({
+                            ...form,
+                            search_sources: toggleSearchSource(form.search_sources, meta.id, e.target.checked),
+                          })
+                        }
+                      />
+                      <span>{meta.label}</span>
+                    </label>
+                  );
+                })}
+              </div>
+
+              <div className="border-t border-line pt-2.5">
+                <label className="inline-flex cursor-pointer select-none items-center gap-2 text-[13px] text-ink">
+                  <input
+                    type="checkbox"
+                    className="h-4 w-4 rounded border-line accent-impl disabled:opacity-50"
+                    checked={form.search_include_hidden}
+                    disabled={saving}
+                    onChange={(e) => setForm({ ...form, search_include_hidden: e.target.checked })}
+                  />
+                  <span>Include hidden tasks</span>
+                </label>
+              </div>
+            </div>
+          </section>
+
+          <p className="text-[12px] text-faint">
+            Mash saves the default roles in ~/.mash/config.toml, as /save-defaults does. The mash terminal command also uses them. The review limit, the yolo choice, the chimes, the local file link setting, and the search preferences apply only to this app.
+          </p>
+
+          <div className="sticky -bottom-5 -mx-5 -mb-5 flex flex-col gap-2 border-t border-line bg-panel px-5 py-3">
+            {(error || result?.error) && <p className="whitespace-pre-wrap rounded-md bg-block-soft px-3 py-2 text-[13px] text-block">{error ?? result?.error}</p>}
+            <div className="flex justify-end gap-2">
+              <Button type="button" disabled={saving} onClick={() => onOpenChange(false)}>
+                Cancel
+              </Button>
+              <Button type="submit" variant="primary" disabled={saving || !changed || !!result?.error}>
+                {saving ? "Saving..." : "Save"}
+              </Button>
+            </div>
+          </div>
+        </form>
+      )}
+    </Modal>
+  );
+}

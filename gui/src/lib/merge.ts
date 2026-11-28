@@ -1,0 +1,401 @@
+// Pure functions that merge backend data into the view state.
+// This module has no runtime imports, so `npm test` can run it in Node.
+
+import type { AcceptedLog, ChatOutcome, ChatTurn, MashEvent, Reopening, Role, Summary, WorkerStatus } from "./types";
+
+// One timeline entry. A stream entry stays open while text chunks arrive.
+export type Entry = MashEvent & { key: number; open?: boolean };
+export type TurnEntry = Extract<Entry, { type: "turn" }>;
+export type LogEntry = Extract<Entry, { type: "log" }>;
+export type MessageEntry = Extract<Entry, { type: "message" }>;
+export type ReopenEntry = Extract<Entry, { type: "reopen" }>;
+
+export interface Group {
+  turn: TurnEntry | null;
+  // Set for a follow-up section that continued a completed conversation.
+  reopen?: ReopenEntry | null;
+  entries: Entry[];
+  // True for the last section of each turn number: the accepted or active
+  // attempt. Only this section gets the `turn-N` ledger target. Chat turns
+  // have their own numbers and never get the target.
+  anchor?: boolean;
+  // True for the last section of each chat turn number, for `chat-turn-N` scroll targets.
+  chatAnchor?: boolean;
+  // For a chat turn: the saved record, or null when mash has not saved it yet.
+  chat?: ChatTurn | null;
+}
+
+// Negative keys for entries that the GUI makes. They do not conflict with the
+// keys of live and saved events, or with the keys of restored logs.
+const CHAT_KEY_BASE = -1_000_000;
+const REOPEN_KEY_BASE = -2_000_000;
+
+function isChatGroup(group: Group): boolean {
+  return !!group.turn?.chat;
+}
+
+// Add the saved chat turns. The canonical `chat` files are the record of a
+// chat: the GUI journal is missing for a chat that the terminal ran, and can
+// miss the end of a turn when a worker stopped suddenly.
+function addChatTurns(groups: Group[], chat: ChatTurn[]) {
+  const records = new Map(chat.map((t) => [t.number, t]));
+  const seen = new Set<number>();
+  for (const group of groups) {
+    if (!group.turn?.chat) continue;
+    const number = group.turn.number;
+    seen.add(number);
+    const record = records.get(number) ?? null;
+    group.chat = record;
+    if (!record) continue;
+    const base = CHAT_KEY_BASE - number * 4;
+    if (!group.entries.some((e) => e.type === "message")) {
+      group.entries.unshift({ type: "message", number, text: record.message, key: base - 1 });
+    }
+    // A worker that stopped during the turn has no saved final block. Show the saved reply.
+    const replied = group.entries.some((e) => e.type === "stream" && e.kind === "Agent");
+    if (!replied && record.outcome !== null && record.reply) {
+      group.entries.push({ type: "stream", role: "implementer", kind: "Agent", text: record.reply, final: true, key: base - 2 });
+    }
+  }
+  for (const record of [...chat].sort((a, b) => a.number - b.number)) {
+    if (seen.has(record.number)) continue;
+    const base = CHAT_KEY_BASE - record.number * 4;
+    const turn: TurnEntry = { type: "turn", role: "implementer", provider: "", model: null, number: record.number, record: "", restored: true, chat: true, key: base - 3 };
+    const entries: Entry[] = [{ type: "message", number: record.number, text: record.message, key: base - 1 }];
+    if (record.reply) entries.push({ type: "stream", role: "implementer", kind: "Agent", text: record.reply, final: true, key: base - 2 });
+    // Chat turns come before the review turns and follow-ups, in number order.
+    let at = groups.findIndex((g, i) => i > 0 && (g.reopen != null || (g.turn !== null && (!g.turn.chat || g.turn.number > record.number))));
+    if (at < 0) at = groups.length;
+    groups.splice(at, 0, { turn, entries, chat: record });
+  }
+}
+
+// Remove the two legacy `note` entries that earlier mash versions wrote when
+// continuing a completed conversation, so that restored follow-ups are not
+// shown twice or bundled into the previous turn.
+function stripLegacyReopenNotes(group: Group | undefined, text: string) {
+  if (!group) return;
+  for (let i = 0; i < group.entries.length - 1; i++) {
+    const first = group.entries[i];
+    const second = group.entries[i + 1];
+    if (
+      first.type === "note" &&
+      first.text.startsWith("Continued conversation ") &&
+      first.text.endsWith("Follow-up instructions for both roles:") &&
+      second.type === "note" &&
+      second.text === text
+    ) {
+      group.entries.splice(i, 2);
+      return;
+    }
+  }
+}
+
+// Add saved follow-ups that the GUI journal does not have: a conversation
+// continued from the terminal, or a journal from an earlier mash version.
+function addReopenings(groups: Group[], reopenings: Reopening[]) {
+  const shown = new Map<number, Group>();
+  for (const group of groups) {
+    if (group.reopen) shown.set(group.reopen.number, group);
+  }
+  reopenings.forEach((record, idx) => {
+    const number = idx + 1;
+    const existing = shown.get(number);
+    if (existing?.reopen) {
+      if (existing.reopen.text !== record.text) {
+        existing.reopen = { ...existing.reopen, text: record.text };
+      }
+      return;
+    }
+    const reopen: ReopenEntry = {
+      type: "reopen",
+      number,
+      turn_number: record.turn_number,
+      text: record.text,
+      restored: true,
+      key: REOPEN_KEY_BASE - number,
+    };
+    let at = groups.findIndex(
+      (g, i) =>
+        i > 0 &&
+        ((g.turn !== null && !g.turn.chat && g.turn.number > record.turn_number) ||
+          (g.reopen != null &&
+            (g.reopen.turn_number > record.turn_number || (g.reopen.turn_number === record.turn_number && g.reopen.number > number)))),
+    );
+    if (at < 0) at = groups.length;
+    if (at > 0) stripLegacyReopenNotes(groups[at - 1], record.text);
+    groups.splice(at, 0, { turn: null, reopen, entries: [] });
+  });
+}
+
+let keySeq = 1;
+
+export function applyEvent(entries: Entry[], event: MashEvent): Entry[] {
+  const last = entries[entries.length - 1];
+  const closeLast = () => (last?.open ? [...entries.slice(0, -1), { ...last, open: false }] : entries);
+  if (event.type === "stream") {
+    const same = last && last.type === "stream" && last.open && last.role === event.role && last.kind === event.kind;
+    if (event.final) {
+      // The complete block replaces the live chunks of the same block.
+      if (same) return [...entries.slice(0, -1), { ...last, text: event.text, open: false }];
+      return [...closeLast(), { ...event, key: keySeq++, open: false }];
+    }
+    if (same) return [...entries.slice(0, -1), { ...last, text: last.text + event.text }];
+    return [...closeLast(), { ...event, key: keySeq++, open: true }];
+  }
+  if (event.type === "stream_end") return closeLast();
+  return [...closeLast(), { ...event, key: keySeq++ }];
+}
+
+// Return the turn number in an exchange log path, for example turn-003-review-log.md.
+export function turnOfPath(path: string): number | null {
+  const match = /turn-(\d+)-(?:implementation|review)-log\.md$/.exec(path);
+  return match ? Number(match[1]) : null;
+}
+
+/**
+ * Group the timeline entries by turn. Add each accepted log that the saved
+ * timeline does not show.
+ *
+ * The canonical accepted logs are the record. The GUI journal can be missing
+ * (a conversation that the terminal ran) or incomplete (a worker that stopped
+ * before it saved the `log` event). A log card always shows the canonical text.
+ */
+export function timelineGroups(entries: Entry[], logs: AcceptedLog[], chat: ChatTurn[] = [], reopenings: Reopening[] = []): Group[] {
+  const canonical = new Map(logs.map((log) => [`${log.turn_number}:${log.role}`, log]));
+  const groups: Group[] = [{ turn: null, entries: [] }];
+  for (const entry of entries) {
+    if (entry.type === "turn") groups.push({ turn: entry, entries: [] });
+    else if (entry.type === "reopen") groups.push({ turn: null, reopen: entry, entries: [] });
+    else groups[groups.length - 1].entries.push(entry);
+  }
+  addChatTurns(groups, chat);
+  const shown = new Set<string>();
+  for (const group of groups) {
+    if (isChatGroup(group)) continue;
+    group.entries = group.entries.map((entry) => {
+      if (entry.type !== "log") return entry;
+      const number = turnOfPath(entry.path) ?? group.turn?.number;
+      if (number == null) return entry;
+      const key = `${number}:${entry.role}`;
+      shown.add(key);
+      const log = canonical.get(key);
+      return log && log.text !== entry.text ? { ...entry, text: log.text } : entry;
+    });
+  }
+  for (const log of [...logs].sort((a, b) => a.turn_number - b.turn_number)) {
+    if (shown.has(`${log.turn_number}:${log.role}`)) continue;
+    // Negative keys do not conflict with the keys of live and saved events.
+    const base = -(log.turn_number * 4 + (log.role === "reviewer" ? 2 : 0));
+    const entry: LogEntry = { type: "log", role: log.role, path: log.path, text: log.text, key: base - 1 };
+    let index = -1;
+    for (let i = groups.length - 1; i > 0; i--) {
+      if (groups[i].turn?.number === log.turn_number && !isChatGroup(groups[i])) {
+        index = i;
+        break;
+      }
+    }
+    if (index > 0) {
+      groups[index].entries.push(entry);
+      continue;
+    }
+    const turn: TurnEntry = { type: "turn", role: log.role, provider: "", model: null, number: log.turn_number, record: "", restored: true, key: base - 2 };
+    let at = groups.findIndex(
+      (g, i) =>
+        i > 0 &&
+        ((g.turn !== null && !g.turn.chat && g.turn.number > log.turn_number) ||
+          (g.reopen != null && g.reopen.turn_number >= log.turn_number)),
+    );
+    if (at < 0) at = groups.length;
+    groups.splice(at, 0, { turn, entries: [entry] });
+  }
+  addReopenings(groups, reopenings);
+  const result = groups.filter((g) => g.turn || g.reopen || g.entries.length);
+  const anchored = new Set<number>();
+  const chatAnchored = new Set<number>();
+  for (let i = result.length - 1; i >= 0; i--) {
+    const number = result[i].turn?.number;
+    if (number == null) continue;
+    if (isChatGroup(result[i])) {
+      if (chatAnchored.has(number)) continue;
+      chatAnchored.add(number);
+      result[i].chatAnchor = true;
+      continue;
+    }
+    if (anchored.has(number)) continue;
+    anchored.add(number);
+    result[i].anchor = true;
+  }
+  return result;
+}
+
+export interface FollowUpItem {
+  number: number;
+  turn_number: number;
+  text: string;
+}
+
+// Merge saved reopenings with live `reopen` events, in follow-up order.
+export function followUps(entries: Entry[], reopenings: Reopening[] = []): FollowUpItem[] {
+  const merged = new Map<number, FollowUpItem>();
+  reopenings.forEach((record, idx) => {
+    merged.set(idx + 1, { number: idx + 1, turn_number: record.turn_number, text: record.text });
+  });
+  for (const entry of entries) {
+    if (entry.type !== "reopen") continue;
+    if (!merged.has(entry.number)) {
+      merged.set(entry.number, { number: entry.number, turn_number: entry.turn_number, text: entry.text });
+    }
+  }
+  return [...merged.values()].sort((a, b) => a.number - b.number);
+}
+
+export type LedgerItem =
+  | { kind: "accepted"; turn_number: number; role: Role }
+  | { kind: "followup"; number: number; turn_number: number; text: string }
+  | { kind: "live"; turn_number: number; role: Role }
+  | { kind: "next"; role: Role };
+
+type LedgerSummary = Pick<Summary, "accepted_turns" | "turn_number" | "turn_phase" | "current_role" | "next_role" | "incomplete">;
+
+// Ordered pills for the turn strip: accepted turns and follow-ups in sequence,
+// followed by the active turn or the next role.
+export function ledgerItems(summary: LedgerSummary, entries: Entry[] = [], reopenings: Reopening[] = []): LedgerItem[] {
+  const accepted = [...summary.accepted_turns].sort((a, b) => a.turn_number - b.turn_number);
+  const acceptedNumbers = new Set(accepted.map((t) => t.turn_number));
+  const pending = followUps(entries, reopenings);
+  let cursor = 0;
+  const items: LedgerItem[] = [];
+  for (const turn of accepted) {
+    while (cursor < pending.length && pending[cursor].turn_number < turn.turn_number) {
+      items.push({ kind: "followup", ...pending[cursor++] });
+    }
+    items.push({ kind: "accepted", turn_number: turn.turn_number, role: turn.role });
+    while (cursor < pending.length && pending[cursor].turn_number === turn.turn_number) {
+      items.push({ kind: "followup", ...pending[cursor++] });
+    }
+  }
+  while (cursor < pending.length) {
+    items.push({ kind: "followup", ...pending[cursor++] });
+  }
+  const live = summary.turn_phase === "running" && summary.current_role && !acceptedNumbers.has(summary.turn_number);
+  if (live && summary.current_role) {
+    items.push({ kind: "live", turn_number: summary.turn_number, role: summary.current_role });
+  } else if (summary.incomplete && summary.next_role) {
+    items.push({ kind: "next", role: summary.next_role });
+  }
+  return items;
+}
+
+/**
+ * Keep the newer worker status. Each status from `mash serve` has a version.
+ * A `conversation.get` response can arrive after a newer `worker` notification.
+ */
+export function newerWorker(current: WorkerStatus | undefined, incoming: WorkerStatus): WorkerStatus {
+  if (current && current.version != null && incoming.version != null && incoming.version < current.version) return current;
+  return incoming;
+}
+
+/**
+ * Merge two lists of accepted logs by turn and role. A `conversation.get`
+ * response can be older than a live `log` event, so keep the logs of both
+ * lists. When both lists have a log, use the text of `incoming` (the
+ * canonical text from the response).
+ */
+export function mergeLogs(current: AcceptedLog[], incoming: AcceptedLog[]): AcceptedLog[] {
+  const merged = new Map<string, AcceptedLog>();
+  for (const log of current) merged.set(`${log.turn_number}:${log.role}`, log);
+  for (const log of incoming) merged.set(`${log.turn_number}:${log.role}`, log);
+  return [...merged.values()].sort((a, b) => a.turn_number - b.turn_number || (a.role === b.role ? 0 : a.role === "implementer" ? -1 : 1));
+}
+
+// Return the accepted logs in a list of `log` events. Mash sends a `log`
+// event only after it accepts the log, with the canonical text.
+export function logsFromEvents(events: MashEvent[]): AcceptedLog[] {
+  const logs: AcceptedLog[] = [];
+  for (const event of events) {
+    if (event.type !== "log") continue;
+    const number = turnOfPath(event.path);
+    if (number != null) logs.push({ turn_number: number, role: event.role, path: event.path, text: event.text });
+  }
+  return logs;
+}
+
+/**
+ * The accepted logs after a `conversation.get` response.
+ *
+ * The response reads the conversation state before the journal. A log can be
+ * accepted between the two reads, so the saved `events` can have a log that
+ * `logs` does not have. A live event can also be newer than the response.
+ * Thus merge all four sources by turn and role. The response `logs` text wins.
+ */
+export function loadedLogs(open: AcceptedLog[], saved: MashEvent[], live: MashEvent[], response: AcceptedLog[]): AcceptedLog[] {
+  return mergeLogs(mergeLogs(open, logsFromEvents([...saved, ...live])), response);
+}
+
+// Keep the newer saved conversation state. `updated_at` is an ISO time in UTC.
+export function newerSummary<T extends { updated_at: string }>(current: T | undefined, incoming: T): T {
+  return current && current.updated_at > incoming.updated_at ? current : incoming;
+}
+
+// One part of a chat turn view: an entry that stays visible, or a group of
+// consecutive entries that the view collapses (tool calls, tool output,
+// reasoning, and mash notes).
+export type ChatPart = { kind: "actions"; entries: Entry[] } | { kind: "entry"; entry: Entry };
+
+// Split the entries of a chat turn. `message` is the user message. `reply` is
+// the canonical saved reply when available, or the Agent text assembled from
+// the entries with one empty line between two blocks.
+export function chatParts(entries: Entry[], record?: ChatTurn | null): { message: string | null; parts: ChatPart[]; reply: string } {
+  let message: string | null = null;
+  const parts: ChatPart[] = [];
+  const replies: string[] = [];
+  for (const entry of entries) {
+    if (entry.type === "message") {
+      message ??= entry.text;
+      continue;
+    }
+    const agent = entry.type === "stream" && entry.kind === "Agent";
+    if (agent) replies.push(entry.text.replace(/^\n+|\n+$/g, ""));
+    if (agent || entry.type === "error" || entry.type === "request" || entry.type === "answered" || entry.type === "log") {
+      parts.push({ kind: "entry", entry });
+      continue;
+    }
+    const last = parts[parts.length - 1];
+    if (last?.kind === "actions") last.entries.push(entry);
+    else parts.push({ kind: "actions", entries: [entry] });
+  }
+  const assembled = replies.filter((r) => r.trim()).join("\n\n");
+  return { message, parts, reply: record?.reply || assembled };
+}
+
+// The outcomes of chat turns that ended while a view was open, by chat turn
+// number. The saved records of the view are older than these turns.
+export type ChatOutcomes = Record<number, ChatOutcome>;
+
+type ChatSummary = Pick<Summary, "chat" | "chat_turn_count" | "last_chat_outcome">;
+
+// Record the outcome of the latest chat turn from a new conversation summary.
+// Return the same object when nothing changes.
+export function recordChatOutcome(outcomes: ChatOutcomes, summary: ChatSummary): ChatOutcomes {
+  const number = summary.chat_turn_count;
+  const outcome = summary.last_chat_outcome;
+  if (!number || !outcome || outcomes[number] === outcome) return outcomes;
+  return { ...outcomes, [number]: outcome };
+}
+
+// The state of one chat turn in the view. `unknown`: the turn has no outcome
+// and does not run, so its process stopped (recovery marks it interrupted).
+export function chatTurnState(
+  number: number,
+  record: ChatTurn | null | undefined,
+  outcomes: ChatOutcomes,
+  summary: ChatSummary | undefined,
+  busy: boolean,
+): { running: boolean; outcome: ChatOutcome | "unknown" | null } {
+  const latest = !!summary && number === summary.chat_turn_count;
+  const running = latest && busy && !!summary?.chat;
+  // The summary is the newest source, then the outcomes seen live, then the saved record.
+  const outcome = (latest ? summary?.last_chat_outcome : null) ?? outcomes[number] ?? record?.outcome ?? null;
+  return { running, outcome: outcome ?? (running ? null : "unknown") };
+}

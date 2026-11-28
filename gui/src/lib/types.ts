@@ -1,0 +1,251 @@
+export type Role = "implementer" | "reviewer";
+export const ROLES: Role[] = ["implementer", "reviewer"];
+
+export interface RoleChoice {
+  provider: string | null;
+  model: string | null;
+  effort: string | null;
+}
+
+export type Status = "in_progress" | "interrupted" | "completed" | "aborted";
+
+// A chat is a conversation without a reviewer. Each chat turn ends with one outcome.
+export type ChatOutcome = "replied" | "interrupted" | "failed";
+
+// The role choices. `reviewer: null` means no reviewer: the conversation is a chat.
+export interface Roles {
+  implementer: RoleChoice;
+  reviewer: RoleChoice | null;
+}
+
+export interface WorkerStatus {
+  alive: boolean;
+  busy: boolean;
+  pending_request: RequestEvent | null;
+  // Larger is newer. A client keeps the status with the largest version.
+  version?: number;
+}
+
+export interface Summary {
+  id: string;
+  task: string;
+  workspace: string;
+  status: Status;
+  next_role: Role | null;
+  turn_number: number;
+  turn_phase: string | null;
+  current_role: Role | null;
+  roles: Roles;
+  yolo: boolean;
+  // null for a chat: a chat has no review limit.
+  max_reviews: number | null;
+  accepted_turns: { turn_number: number; role: Role }[];
+  completion_reason: string | null;
+  pending_review_limit_decision: boolean;
+  created_at: string;
+  updated_at: string;
+  incomplete: boolean;
+  review_count: number;
+  blockers: boolean | null;
+  directory: string;
+  // True while the conversation has no reviewer.
+  chat: boolean;
+  // True for a conversation that started as a chat, also after a reviewer was added.
+  chat_origin: boolean;
+  chat_turn_count: number;
+  chat_running: boolean;
+  last_chat_outcome: ChatOutcome | null;
+  worker?: WorkerStatus;
+}
+
+// One saved chat turn. `reply` is null when mash saved no reply file.
+export interface ChatTurn {
+  number: number;
+  message: string;
+  reply: string | null;
+  outcome: ChatOutcome | null;
+  started_at: string;
+  ended_at: string | null;
+}
+
+// The record of the reviewer addition of a chat.
+export interface Conversion {
+  time: string;
+  chat_turns: number;
+  text: string;
+  reviewer: RoleChoice;
+}
+
+// One saved follow-up that continued a completed conversation (`/reopen`).
+export interface Reopening {
+  time: string;
+  turn_number: number;
+  completion_reason: string | null;
+  review_count: number;
+  max_reviews: number;
+  text: string;
+}
+
+export interface AcceptedLog {
+  turn_number: number;
+  role: Role;
+  path: string;
+  text: string;
+}
+
+export interface Detail extends Summary {
+  events: MashEvent[];
+  logs: AcceptedLog[];
+  user_instructions: { role: string; text: string }[];
+  ask_user_history: { role: Role; questions: { question: string }[]; answers: unknown[] }[];
+  chat_turns: ChatTurn[];
+  conversions: Conversion[];
+  reopenings?: Reopening[];
+}
+
+export interface QuestionItem {
+  header: string;
+  text: string;
+  options: string[];
+  multi: boolean;
+  other: boolean;
+  hints: string[];
+  value: string;
+  error: string | null;
+}
+
+interface RequestBase {
+  type: "request";
+  id: number;
+}
+export type RequestEvent = RequestBase &
+  (
+    | { kind: "ask"; prompt: string }
+    | { kind: "choose"; prompt: string; choices: string[]; cancel: boolean }
+    | { kind: "permission"; role: Role; provider: string; lines: string[]; choices: string[] }
+    | { kind: "questions"; role: Role; provider: string; form: boolean; message: string; items: QuestionItem[] }
+  );
+
+export type MashEvent = { seq?: number } & (
+  | { type: "note"; text: string }
+  | { type: "error"; text: string }
+  | { type: "activity"; role: Role; text: string }
+  | { type: "stream"; role: Role; kind: "Agent" | "Reasoning" | "Tool output" | string; text: string; final?: boolean }
+  | { type: "stream_end" }
+  // `restored` is set only by the GUI, for a turn that has an accepted log but no saved timeline.
+  // `chat` is true for a chat turn. Chat turns have their own numbers.
+  | { type: "turn"; role: Role; provider: string; model: string | null; number: number; record: string; restored?: boolean; chat?: boolean }
+  // The user message of a chat turn.
+  | { type: "message"; number: number; text: string }
+  // Follow-up instructions that continued a completed conversation.
+  // `restored` is set only by the GUI, from saved `reopenings` when the journal has no `reopen` event.
+  | { type: "reopen"; number: number; turn_number: number; text: string; reviews?: number; max_reviews?: number; restored?: boolean }
+  | { type: "log"; role: Role; path: string; text: string }
+  | RequestEvent
+  | { type: "request_closed"; id: number; cancelled: boolean }
+  | { type: "answered"; text: string }
+  | { type: "debug"; text: string }
+);
+
+export interface Project {
+  path: string;
+  name: string;
+  exists: boolean;
+  // Identifiers of tasks that the sidebar hides. Only the GUI uses this.
+  hidden: string[];
+  // Identifiers of favorite tasks in the sidebar. Only the GUI uses this.
+  favorites: string[];
+}
+
+export interface ProbeResult {
+  provider: string;
+  command: string;
+  available: boolean;
+  relay: boolean;
+  detail: string;
+}
+
+export type UsageStatus = "ok" | "empty" | "unsupported" | "unavailable" | "error";
+
+export interface UsageWindow {
+  label: string;
+  used_percent: number;
+  resets_at: number | null;
+  resets_text: string | null;
+}
+
+export interface ProviderUsage {
+  provider: string;
+  status: UsageStatus;
+  plan: string | null;
+  windows: UsageWindow[];
+  detail: string | null;
+  checked_at: string;
+}
+
+export interface EffortOptions {
+  levels: string[] | null;
+  default: string | null;
+  reason: string;
+}
+
+export interface Catalog {
+  default: string | null;
+  choices: { value: string; label: string }[];
+  efforts: Record<string, EffortOptions>;
+  resolved?: Record<string, string>;
+  error: string | null;
+}
+
+export type FileLinkHandler = "finder" | "vscode" | "cursor" | "zed" | "windsurf" | "sublime" | "copy";
+
+export interface Defaults {
+  roles: Roles;
+  max_reviews: number;
+  yolo: boolean;
+  completion_chime: boolean;
+  input_chime: boolean;
+  file_link_handler: FileLinkHandler;
+  search_sources: SearchSource[];
+  search_include_hidden: boolean;
+}
+
+export type SearchSource =
+  | "task"
+  | "follow_ups"
+  | "agent_responses"
+  | "implementer_logs"
+  | "reviewer_logs"
+  | "questions_answers"
+  | "reasoning";
+
+export interface SearchSnippet {
+  source: SearchSource;
+  label: string;
+  turn_number: number | null;
+  anchor: string | null;
+  text: string;
+  highlights: [number, number][];
+  count: number;
+}
+
+export interface TaskSearchHit {
+  summary: Summary;
+  hidden: boolean;
+  score: number;
+  total_matches: number;
+  matched_sources: SearchSource[];
+  matches: SearchSnippet[];
+}
+
+export interface TaskSearchResponse {
+  query: string;
+  terms: string[];
+  sources: SearchSource[];
+  include_hidden: boolean;
+  total_conversations: number;
+  hidden_excluded: number;
+  total_results: number;
+  truncated: boolean;
+  results: TaskSearchHit[];
+}

@@ -1,0 +1,81 @@
+// Provider picker options. No runtime imports, so `npm test` can run it in Node.
+//
+// Installed providers stay selectable even when permission relay requires an
+// update (FR-2.4c, AC-40b, GUI-4). Task startup still blocks work until support
+// is available.
+
+import type { ProbeResult, ProviderUsage, UsageWindow } from "./types";
+
+export interface ProviderOption {
+  value: string;
+  label: string;
+  disabled: boolean;
+}
+
+export function providerOption(p: ProbeResult): ProviderOption {
+  const suffix = !p.available ? " (not installed)" : !p.relay ? " (update required)" : "";
+  return {
+    value: p.provider,
+    label: `${p.provider}${suffix}`,
+    disabled: !p.available,
+  };
+}
+
+export function providerHint(providers: readonly ProbeResult[], selected: string | null): string | undefined {
+  if (!selected) return undefined;
+  const match = providers.find((p) => p.provider === selected);
+  if (match && match.available && !match.relay) return match.detail;
+  return undefined;
+}
+
+export type UsageTone = "normal" | "warn" | "high";
+
+export function clampPercent(usedPercent: number): number {
+  if (!Number.isFinite(usedPercent)) return 0;
+  return Math.max(0, Math.min(100, usedPercent));
+}
+
+export function formatPercent(usedPercent: number): string {
+  if (!Number.isFinite(usedPercent)) return "0%";
+  const rounded = Math.round(usedPercent * 10) / 10;
+  return `${Number.isInteger(rounded) ? rounded.toFixed(0) : rounded.toFixed(1)}%`;
+}
+
+export function usageTone(usedPercent: number): UsageTone {
+  if (!Number.isFinite(usedPercent) || usedPercent < 75) return "normal";
+  if (usedPercent < 90) return "warn";
+  return "high";
+}
+
+export function formatReset(window: UsageWindow, nowMs: number = Date.now()): string | null {
+  if (typeof window.resets_at === "number" && Number.isFinite(window.resets_at)) {
+    const diffMs = window.resets_at * 1000 - nowMs;
+    if (diffMs <= 0) return "resets soon";
+    const totalMins = Math.ceil(diffMs / 60_000);
+    if (totalMins < 60) return `resets in ${totalMins}m`;
+    const hours = Math.floor(totalMins / 60);
+    const mins = totalMins % 60;
+    if (hours < 24) return mins > 0 ? `resets in ${hours}h ${mins}m` : `resets in ${hours}h`;
+    const days = Math.floor(hours / 24);
+    const remHours = hours % 24;
+    return remHours > 0 ? `resets in ${days}d ${remHours}h` : `resets in ${days}d`;
+  }
+  const text = window.resets_text?.trim();
+  return text ? text : null;
+}
+
+export function usageFallbackText(usage: ProviderUsage): string {
+  if (usage.detail?.trim()) return usage.detail.trim();
+  switch (usage.status) {
+    case "empty":
+      return "No usage data yet for this window.";
+    case "unsupported":
+      return "Usage is not available through the CLI.";
+    case "unavailable":
+      return "Command not found.";
+    case "error":
+      return "Cannot read usage.";
+    default:
+      return "No usage data returned.";
+  }
+}

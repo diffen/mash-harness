@@ -1,0 +1,446 @@
+"""Read provider subscription usage summaries without a model turn."""
+from __future__ import annotations
+
+import datetime
+import json
+import math
+import re
+import shutil
+import subprocess
+import time
+from pathlib import Path
+from typing import Any
+
+from . import __version__
+from .protocol import CLAUDE_CONTROL_TYPES, claude_control_parts, send_claude_control_error
+from .transport import JsonRpc, spawn
+from .ui import safe_text
+
+_CLAUDE_USAGE_LINE = re.compile(
+    r"^(?P<label>[^:\n]+?):\s+(?P<pct>\d+(?:\.\d+)?)%\s+used(?:\s*[·•\-]\s*(?P<reset>.+))?$",
+    re.IGNORECASE,
+)
+_CLAUDE_BREAKDOWN_HEADING = "what's contributing"
+_CODEX_PLAN_LABELS = {
+    "free": "Free",
+    "plus": "Plus",
+    "pro": "Pro",
+    "team": "Team",
+    "business": "Business",
+    "enterprise": "Enterprise",
+    "edu": "Edu",
+}
+
+
+def _now_iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _clean_text(value: Any, limit: int = 240) -> str | None:
+    if not isinstance(value, str):
+        return None
+    text = safe_text(value).strip()
+    if not text:
+        return None
+    if len(text) > limit:
+        text = text[: limit - 1].rstrip() + "…"
+    return text
+
+
+def _clean_number(value: Any) -> int | float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if not math.isfinite(value):
+        return None
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    return round(value, 1) if isinstance(value, float) else value
+
+
+def _epoch_seconds(value: Any, *, milliseconds: bool = False) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if not math.isfinite(value) or value <= 0:
+        return None
+    if milliseconds or value > 10_000_000_000:
+        return int(value // 1000)
+    return int(value)
+
+
+def _window_label(minutes: Any, fallback: str) -> str:
+    if isinstance(minutes, bool) or not isinstance(minutes, int) or minutes <= 0:
+        return fallback
+    if minutes == 10080:
+        return "Weekly"
+    if minutes % 1440 == 0:
+        days = minutes // 1440
+        return "Daily" if days == 1 else f"{days}-day window"
+    if minutes % 60 == 0:
+        hours = minutes // 60
+        return f"{hours}-hour window"
+    return f"{minutes}-minute window"
+
+
+def _make_window(label: str, used_percent: int | float, resets_at: int | None = None,
+                 resets_text: str | None = None) -> dict[str, Any]:
+    return {
+        "label": _clean_text(label, 80) or "Window",
+        "used_percent": used_percent,
+        "resets_at": resets_at,
+        "resets_text": _clean_text(resets_text, 120),
+    }
+
+
+def _record(provider: str, status: str, *, plan: str | None = None,
+            windows: list[dict[str, Any]] | None = None,
+            detail: str | None = None) -> dict[str, Any]:
+    return {
+        "provider": provider,
+        "status": status,
+        "plan": _clean_text(plan, 80),
+        "windows": windows or [],
+        "detail": _clean_text(detail, 240),
+        "checked_at": _now_iso(),
+    }
+
+
+def _parse_claude_usage(text: str, *, plan: str | None = None,
+                        is_error: bool = False) -> dict[str, Any]:
+    """Parse the text returned by Claude Code's built-in /usage command."""
+    cleaned = safe_text(text or "")
+    lines = [line.strip() for line in cleaned.splitlines()]
+    windows: list[dict[str, Any]] = []
+    extra_notes: list[str] = []
+    meaningful: list[str] = []
+    for line in lines:
+        if not line:
+            continue
+        if line.lower().startswith(_CLAUDE_BREAKDOWN_HEADING):
+            break
+        meaningful.append(line)
+        match = _CLAUDE_USAGE_LINE.match(line)
+        if match:
+            pct_raw = float(match.group("pct"))
+            pct = _clean_number(pct_raw)
+            if pct is not None:
+                windows.append(_make_window(
+                    match.group("label").strip(),
+                    pct,
+                    resets_text=match.group("reset"),
+                ))
+            continue
+        if line.lower().startswith("extra usage:"):
+            extra_notes.append(line)
+    if is_error:
+        detail = meaningful[0] if meaningful else "Claude Code returned a usage error."
+        return _record("claude", "error", plan=plan, detail=detail)
+    if windows:
+        detail = " · ".join(extra_notes) if extra_notes else None
+        return _record("claude", "ok", plan=plan, windows=windows, detail=detail)
+    lowered = "\n".join(meaningful).lower()
+    if any(word in lowered for word in ("failed", "error", "unable", "sign in", "log in", "not logged in")):
+        detail = meaningful[0] if meaningful else "Cannot read Claude usage."
+        return _record("claude", "error", plan=plan, detail=detail)
+    non_header = [
+        line for line in meaningful
+        if not line.lower().startswith("you are currently using your subscription")
+    ]
+    if non_header:
+        return _record("claude", "ok" if extra_notes else "empty", plan=plan, detail=non_header[0])
+    return _record("claude", "empty", plan=plan, detail="No usage data returned.")
+
+
+def _format_credits(balance: Any) -> str | None:
+    if isinstance(balance, bool) or balance is None:
+        return None
+    try:
+        amount = float(balance)
+    except (TypeError, ValueError):
+        return _clean_text(str(balance), 40)
+    if not math.isfinite(amount):
+        return None
+    return f"{amount:.2f}"
+
+
+def _format_codex_plan(plan_type: Any) -> str | None:
+    if not isinstance(plan_type, str) or not plan_type.strip():
+        return None
+    key = plan_type.strip().lower()
+    return _CODEX_PLAN_LABELS.get(key, plan_type.strip().title())
+
+
+def _codex_windows_from_bucket(bucket: dict[str, Any], prefix: str = "") -> list[dict[str, Any]]:
+    windows: list[dict[str, Any]] = []
+    for key, fallback in (("primary", "Primary window"), ("secondary", "Secondary window")):
+        item = bucket.get(key)
+        if not isinstance(item, dict):
+            continue
+        pct = _clean_number(item.get("usedPercent"))
+        if pct is None:
+            continue
+        label = _window_label(item.get("windowDurationMins"), fallback)
+        if prefix:
+            label = f"{prefix} · {label}"
+        windows.append(_make_window(label, pct, resets_at=_epoch_seconds(item.get("resetsAt"))))
+    return windows
+
+
+def _parse_codex_usage(result: Any) -> dict[str, Any]:
+    """Parse the result of Codex app-server account/rateLimits/read."""
+    if not isinstance(result, dict):
+        return _record("codex", "error", detail="Codex returned an invalid usage reply.")
+    primary_bucket = result.get("rateLimits")
+    if not isinstance(primary_bucket, dict):
+        primary_bucket = {}
+    plan = _format_codex_plan(primary_bucket.get("planType"))
+    windows = _codex_windows_from_bucket(primary_bucket)
+    primary_id = primary_bucket.get("limitId")
+    by_id = result.get("rateLimitsByLimitId")
+    if isinstance(by_id, dict):
+        for limit_id, bucket in by_id.items():
+            if not isinstance(bucket, dict):
+                continue
+            if primary_bucket and (limit_id == primary_id or bucket.get("limitId") == primary_id):
+                continue
+            if not plan:
+                plan = _format_codex_plan(bucket.get("planType"))
+            bucket_name = _clean_text(bucket.get("limitName"), 40) or (
+                _clean_text(str(limit_id), 40) if primary_bucket else ""
+            )
+            windows.extend(_codex_windows_from_bucket(bucket, prefix=bucket_name or ""))
+    notes: list[str] = []
+    if result.get("ordinaryUsageAllowed") is False or primary_bucket.get("rateLimitReachedType"):
+        notes.append("Rate limit reached.")
+    if primary_bucket.get("spendControlReached"):
+        notes.append("Spend limit reached.")
+    credits = primary_bucket.get("credits")
+    if isinstance(credits, dict):
+        if credits.get("unlimited"):
+            notes.append("Unlimited credits")
+        elif credits.get("hasCredits") and credits.get("balance") is not None:
+            formatted = _format_credits(credits.get("balance"))
+            if formatted:
+                notes.append(f"Credits: {formatted}")
+    detail = " · ".join(notes) if notes else None
+    if windows or detail or plan:
+        return _record("codex", "ok", plan=plan, windows=windows, detail=detail)
+    return _record("codex", "empty", detail="No usage data returned.")
+
+
+def _muse_window(data: Any, fallback: str) -> dict[str, Any] | None:
+    if not isinstance(data, dict):
+        return None
+    pct = _clean_number(data.get("usedPercent") if "usedPercent" in data else data.get("used_percent"))
+    if pct is None:
+        return None
+    mins = data.get("windowDurationMins") if "windowDurationMins" in data else data.get("window_duration_mins")
+    resets_at = None
+    for key, is_ms in (("resetsAtMs", True), ("resets_at_ms", True), ("resetsAt", False), ("resets_at", False)):
+        if key in data and data.get(key) is not None:
+            resets_at = _epoch_seconds(data.get(key), milliseconds=is_ms)
+            break
+    return _make_window(_window_label(mins, fallback), pct, resets_at=resets_at)
+
+
+def _parse_muse_usage(data: Any) -> dict[str, Any]:
+    """Parse the JSON object from `muse usage --json`."""
+    if not isinstance(data, dict):
+        return _record("muse", "error", detail="Muse returned an invalid usage reply.")
+    allowance = data.get("allowance")
+    if allowance is None and isinstance(data.get("usage"), dict):
+        allowance = data.get("usage")
+    if isinstance(allowance, dict):
+        plan = _clean_text(allowance.get("tier") or allowance.get("plan"), 80)
+        windows: list[dict[str, Any]] = []
+        current = _muse_window(allowance.get("window") or allowance.get("primary"), "Current window")
+        if current:
+            windows.append(current)
+        weekly = _muse_window(allowance.get("weekly") or allowance.get("secondary"), "Weekly")
+        if weekly:
+            windows.append(weekly)
+        if windows or plan:
+            return _record("muse", "ok", plan=plan, windows=windows)
+        return _record("muse", "empty", detail="No usage data returned.")
+    reason = str(data.get("reason") or "").strip().lower()
+    hint = _clean_text(data.get("hint"), 200)
+    if reason in {"server_sent_no_usage", "no_usage"}:
+        return _record("muse", "empty", detail="No usage data yet for this window.")
+    if reason in {"not_logged_in", "unauthenticated", "no_credentials", "auth_required"}:
+        return _record("muse", "error", detail=hint or "Not signed in.")
+    if reason in {"unsupported", "not_supported", "api_key"}:
+        return _record("muse", "unsupported", detail=hint or "Subscription usage is not available for this account.")
+    if hint:
+        return _record("muse", "empty", detail=hint[0].upper() + hint[1:])
+    return _record("muse", "empty", detail="No usage data available.")
+
+
+def _fetch_claude_usage(command: str, timeout: float, cwd: Path) -> dict[str, Any]:
+    args = [
+        command,
+        "-p",
+        "--no-session-persistence",
+        "--strict-mcp-config",
+        "--mcp-config", '{"mcpServers":{}}',
+        "--input-format", "stream-json",
+        "--output-format", "stream-json",
+        "--verbose",
+    ]
+    proc = spawn(args, cwd=cwd)
+    rpc = JsonRpc(proc)
+    deadline = time.monotonic() + timeout
+
+    def read_until(matches):
+        while time.monotonic() < deadline:
+            remaining = max(0.01, deadline - time.monotonic())
+            msg = rpc.read_message(min(0.25, remaining))
+            if msg is not None:
+                if msg.get("type") in CLAUDE_CONTROL_TYPES:
+                    _, req_rid, req_sub = claude_control_parts(msg)
+                    send_claude_control_error(proc, req_rid, req_sub)
+                    continue
+                if matches(msg):
+                    return msg
+            if proc.poll() is not None and proc.stdout_q.empty():
+                stderr = " ".join(line.strip() for line in proc.drain_stderr()[-3:] if line.strip())
+                raise RuntimeError(stderr or "Claude stopped before it returned usage.")
+        raise TimeoutError("The Claude usage check timed out.")
+
+    try:
+        proc.send_line({
+            "type": "control_request",
+            "request_id": "mash-usage-init",
+            "request": {"subtype": "initialize"},
+        })
+        init_msg = read_until(
+            lambda m: m.get("type") == "control_response"
+            and (m.get("response") or {}).get("request_id") == "mash-usage-init"
+        )
+        response = init_msg.get("response") or {}
+        if response.get("subtype") != "success":
+            return _record("claude", "error", detail="Claude rejected the usage check.")
+        payload = response.get("response") or {}
+        account = payload.get("account") if isinstance(payload.get("account"), dict) else {}
+        plan = _clean_text(account.get("subscriptionType"), 80)
+        commands = payload.get("commands") if isinstance(payload.get("commands"), list) else []
+        # Verify that /usage is a built-in local command before sending it, so
+        # an older CLI never sends "/usage" to a model turn.
+        has_builtin_usage = any(
+            isinstance(cmd, dict) and cmd.get("name") == "usage" and cmd.get("builtin") is True
+            for cmd in commands
+        )
+        if not has_builtin_usage:
+            return _record(
+                "claude",
+                "unsupported",
+                plan=plan,
+                detail="This Claude Code version does not support non-interactive /usage.",
+            )
+        proc.send_line({
+            "type": "user",
+            "message": {"role": "user", "content": [{"type": "text", "text": "/usage"}]},
+        })
+        synthetic_chunks: list[str] = []
+        while True:
+            msg = read_until(lambda m: m.get("type") in {"assistant", "result"})
+            if msg.get("type") == "assistant":
+                message = msg.get("message") or {}
+                if message.get("model") == "<synthetic>":
+                    for block in message.get("content") or []:
+                        if isinstance(block, dict) and block.get("type") == "text":
+                            synthetic_chunks.append(str(block.get("text") or ""))
+                continue
+            text = msg.get("result") if isinstance(msg.get("result"), str) else ""
+            if not text and synthetic_chunks:
+                text = "\n".join(synthetic_chunks)
+            return _parse_claude_usage(text, plan=plan, is_error=bool(msg.get("is_error")))
+    finally:
+        proc.terminate(cleanup_seconds=0.2)
+
+
+def _fetch_codex_usage(command: str, timeout: float, cwd: Path) -> dict[str, Any]:
+    proc = spawn([command, "app-server", "--listen", "stdio://"], cwd=cwd)
+    rpc = JsonRpc(proc)
+    deadline = time.monotonic() + timeout
+
+    def request(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        rid = rpc.request(method, params, jsonrpc=False)
+        while time.monotonic() < deadline:
+            remaining = max(0.01, deadline - time.monotonic())
+            msg = rpc.read_message(min(0.25, remaining))
+            if msg is not None and msg.get("id") == rid and ("result" in msg or "error" in msg):
+                return msg
+            if proc.poll() is not None and proc.stdout_q.empty():
+                stderr = " ".join(line.strip() for line in proc.drain_stderr()[-3:] if line.strip())
+                raise RuntimeError(stderr or "Codex stopped before it returned usage.")
+        raise TimeoutError("The Codex usage check timed out.")
+
+    try:
+        init = request("initialize", {"clientInfo": {"name": "mash", "version": __version__}})
+        if "error" in init:
+            return _record("codex", "error", detail="Codex rejected initialization.")
+        rpc.notify("initialized", {}, jsonrpc=False)
+        reply = request("account/rateLimits/read", {})
+        if "error" in reply:
+            err = reply.get("error")
+            code = err.get("code") if isinstance(err, dict) else None
+            message = err.get("message") if isinstance(err, dict) else str(err)
+            if code == -32601:
+                return _record("codex", "unsupported", detail="Update Codex to check subscription usage.")
+            return _record("codex", "error", detail=message or "Cannot read Codex usage.")
+        return _parse_codex_usage(reply.get("result"))
+    finally:
+        proc.terminate(cleanup_seconds=0.2)
+
+
+def _fetch_muse_usage(command: str, timeout: float, cwd: Path) -> dict[str, Any]:
+    result = subprocess.run(
+        [command, "usage", "--json"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        cwd=str(cwd),
+        start_new_session=True,
+    )
+    if result.returncode != 0:
+        err = (result.stderr or result.stdout or "").strip()
+        first = err.splitlines()[0] if err else f"Exit {result.returncode}"
+        lowered = err.lower()
+        if "unrecognized subcommand" in lowered or "unknown command" in lowered or "unexpected argument" in lowered:
+            return _record("muse", "unsupported", detail="Update Muse to check subscription usage.")
+        return _record("muse", "error", detail=first)
+    try:
+        data = json.loads(result.stdout)
+    except ValueError:
+        return _record("muse", "error", detail="Muse returned invalid usage JSON.")
+    return _parse_muse_usage(data)
+
+
+def provider_usage(provider: str, timeout: float = 15.0, cwd: Path | None = None) -> dict[str, Any]:
+    """Return a normalized usage status summary for one provider without a model turn."""
+    if provider == "test":
+        return _record(provider, "unsupported", detail="Offline test agent has no subscription usage.")
+    executable = "agy" if provider == "antigravity" else provider
+    command = shutil.which(executable)
+    if not command:
+        return _record(provider, "unavailable", detail="Command not found.")
+    if provider == "grok":
+        return _record(provider, "unsupported", detail="Usage is not available through the CLI yet. Run /usage inside grok.")
+    if provider == "antigravity":
+        return _record(provider, "unsupported", detail="Usage is not available through the CLI or ACP. Run /usage inside agy.")
+    workdir = Path(cwd) if cwd is not None else Path.home()
+    if not workdir.is_dir():
+        workdir = Path.home()
+    try:
+        if provider == "claude":
+            return _fetch_claude_usage(command, timeout, workdir)
+        if provider == "codex":
+            return _fetch_codex_usage(command, timeout, workdir)
+        if provider == "muse":
+            return _fetch_muse_usage(command, timeout, workdir)
+        return _record(provider, "unsupported", detail="Usage is not available for this provider.")
+    except subprocess.TimeoutExpired:
+        return _record(provider, "error", detail="The usage check timed out.")
+    except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
+        return _record(provider, "error", detail=str(exc) or "Cannot read usage.")
