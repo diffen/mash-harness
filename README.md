@@ -2,11 +2,7 @@
   <img src="gui/src-tauri/icons/128x128.png" width="56" height="56" alt="mash icon" />
 </p>
 
-<h1 align="center">mash</h1>
-
-<p align="center">
-  <strong>Pair programming for AI agents</strong>
-</p>
+<h1 align="center">mash: Pair programming for AI agents</h1>
 
 <p align="center">
   Use your subscription: Claude Code · Codex CLI · Grok · Muse · Antigravity<br />
