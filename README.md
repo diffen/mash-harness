@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="gui/src-tauri/icon.svg" width="56" height="56" alt="mash icon" />
+  <img src="gui/src-tauri/icons/128x128.png" width="56" height="56" alt="mash icon" />
 </p>
 
 <h1 align="center">mash</h1>
