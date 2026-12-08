@@ -52,6 +52,14 @@ export interface Summary {
   chat: boolean;
   // True for a conversation that started as a chat, also after a reviewer was added.
   chat_origin: boolean;
+  // True once the conversation has paused its reviewer to enter chat mode.
+  has_task_to_chat?: boolean;
+  // Prior reviewer choice while paused in chat mode.
+  suspended_reviewer?: RoleChoice | null;
+  // Whether each role has a saved provider session identifier on disk.
+  has_saved_session?: { implementer: boolean; reviewer: boolean };
+  // Latest unrecovered saved-session resume error per role, or null.
+  resume_error?: { implementer: string | null; reviewer: string | null };
   chat_turn_count: number;
   chat_running: boolean;
   last_chat_outcome: ChatOutcome | null;
@@ -61,6 +69,7 @@ export interface Summary {
 // One saved chat turn. `reply` is null when mash saved no reply file.
 export interface ChatTurn {
   number: number;
+  after_turn_number?: number;
   message: string;
   reply: string | null;
   outcome: ChatOutcome | null;
@@ -74,6 +83,26 @@ export interface Conversion {
   chat_turns: number;
   text: string;
   reviewer: RoleChoice;
+}
+
+// One saved mode transition between task mode and chat mode (schema 3).
+export interface ModeTransition {
+  number: number;
+  kind: "task_to_chat" | "chat_to_task";
+  time: string;
+  after_turn_number: number;
+  after_chat_turn: number;
+  paused_reviewer?: RoleChoice | null;
+  previous_status?: Status | null;
+  previous_completion_reason?: string | null;
+  previous_turn_phase?: string | null;
+  previous_role?: Role | null;
+  previous_max_reviews?: number | null;
+  reviewer?: RoleChoice | null;
+  resume_planned?: boolean;
+  reviews?: number;
+  max_reviews?: number;
+  text?: string;
 }
 
 // One saved follow-up that continued a completed conversation (`/reopen`).
@@ -93,14 +122,34 @@ export interface AcceptedLog {
   text: string;
 }
 
+export interface AskUserQuestion {
+  id?: string;
+  header?: string;
+  question: string;
+  text?: string;
+  options?: string[];
+  multi_select?: boolean;
+}
+
+export interface AskUserRecord {
+  role: Role;
+  questions: AskUserQuestion[];
+  answers: unknown[];
+  turn_number?: number | null;
+  chat_turn_number?: number | null;
+  time?: string;
+  request_id?: number;
+}
+
 export interface Detail extends Summary {
   events: MashEvent[];
   logs: AcceptedLog[];
   user_instructions: { role: string; text: string }[];
-  ask_user_history: { role: Role; questions: { question: string }[]; answers: unknown[] }[];
+  ask_user_history: AskUserRecord[];
   chat_turns: ChatTurn[];
   conversions: Conversion[];
   reopenings?: Reopening[];
+  mode_transitions?: ModeTransition[];
 }
 
 export interface QuestionItem {
@@ -121,16 +170,16 @@ interface RequestBase {
 export type RequestEvent = RequestBase &
   (
     | { kind: "ask"; prompt: string }
-    | { kind: "choose"; prompt: string; choices: string[]; cancel: boolean }
+    | { kind: "choose"; prompt: string; choices: string[]; cancel: boolean; form_request_id?: number }
     | { kind: "permission"; role: Role; provider: string; lines: string[]; choices: string[] }
-    | { kind: "questions"; role: Role; provider: string; form: boolean; message: string; items: QuestionItem[] }
+    | { kind: "questions"; role: Role; provider: string; form: boolean; message: string; items: QuestionItem[]; form_request_id?: number; retry_of?: number }
   );
 
 export type MashEvent = { seq?: number } & (
-  | { type: "note"; text: string }
+  | { type: "note"; text: string; form_request_id?: number }
   | { type: "error"; text: string }
-  | { type: "activity"; role: Role; text: string }
-  | { type: "stream"; role: Role; kind: "Agent" | "Reasoning" | "Tool output" | string; text: string; final?: boolean }
+  | { type: "activity"; role: Role; text: string; tool_id?: string }
+  | { type: "stream"; role: Role; kind: "Agent" | "Reasoning" | "Tool output" | string; text: string; final?: boolean; tool_id?: string }
   | { type: "stream_end" }
   // `restored` is set only by the GUI, for a turn that has an accepted log but no saved timeline.
   // `chat` is true for a chat turn. Chat turns have their own numbers.
@@ -140,10 +189,25 @@ export type MashEvent = { seq?: number } & (
   // Follow-up instructions that continued a completed conversation.
   // `restored` is set only by the GUI, from saved `reopenings` when the journal has no `reopen` event.
   | { type: "reopen"; number: number; turn_number: number; text: string; reviews?: number; max_reviews?: number; restored?: boolean }
+  // A mode transition between task mode and chat mode (`task_to_chat` or `chat_to_task`).
+  // `restored` is set only by the GUI, from saved `mode_transitions` when the journal has no `mode_change` event.
+  | {
+      type: "mode_change";
+      number: number;
+      kind: "task_to_chat" | "chat_to_task";
+      after_turn_number: number;
+      after_chat_turn: number;
+      previous_status?: Status | null;
+      reviews?: number;
+      max_reviews?: number;
+      resume_planned?: boolean;
+      text?: string;
+      restored?: boolean;
+    }
   | { type: "log"; role: Role; path: string; text: string }
   | RequestEvent
   | { type: "request_closed"; id: number; cancelled: boolean }
-  | { type: "answered"; text: string }
+  | { type: "answered"; text: string; request_id?: number; answers?: string[]; action?: "decline" | "cancel" }
   | { type: "debug"; text: string }
 );
 
@@ -198,6 +262,7 @@ export interface Catalog {
 }
 
 export type FileLinkHandler = "finder" | "vscode" | "cursor" | "zed" | "windsurf" | "sublime" | "copy";
+export type TaskOutputMode = "focused" | "compact" | "verbose";
 
 export interface Defaults {
   roles: Roles;
@@ -206,6 +271,7 @@ export interface Defaults {
   completion_chime: boolean;
   input_chime: boolean;
   file_link_handler: FileLinkHandler;
+  task_output_mode: TaskOutputMode;
   search_sources: SearchSource[];
   search_include_hidden: boolean;
 }

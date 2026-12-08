@@ -7,11 +7,12 @@
 // ~/.mash/gui-preferences.json: only the app uses them. See PROTOCOL.md 4.6.
 
 import { ALL_SEARCH_SOURCES, normalizeSearchSources, sameSources } from "./taskSearch.ts";
-import type { Defaults, FileLinkHandler, Role, RoleChoice, Roles } from "./types";
+import type { Defaults, FileLinkHandler, Role, RoleChoice, Roles, TaskOutputMode } from "./types";
 
 const ROLE_NAMES: readonly Role[] = ["implementer", "reviewer"];
 const KEYS = ["provider", "model", "effort"] as const;
 const FILE_LINK_HANDLERS: readonly FileLinkHandler[] = ["finder", "vscode", "cursor", "zed", "windsurf", "sublime", "copy"];
+const TASK_OUTPUT_MODES: readonly TaskOutputMode[] = ["focused", "compact", "verbose"];
 
 // True when both roles have the same provider, model, and effort. A reviewer
 // of null (no reviewer) is the same only as another null reviewer.
@@ -57,6 +58,10 @@ export function preferenceChanges(saved: Defaults, form: Defaults): PreferenceCh
   if (form.file_link_handler !== saved.file_link_handler) {
     if (FILE_LINK_HANDLERS.includes(form.file_link_handler)) changes.file_link_handler = form.file_link_handler;
     else error ??= "Select a valid action for local file links.";
+  }
+  if (form.task_output_mode !== saved.task_output_mode) {
+    if (TASK_OUTPUT_MODES.includes(form.task_output_mode)) changes.task_output_mode = form.task_output_mode;
+    else error ??= "Select a valid task output mode.";
   }
   const validSources = Array.isArray(form.search_sources) && form.search_sources.every((s) => ALL_SEARCH_SOURCES.includes(s));
   if (!validSources) {

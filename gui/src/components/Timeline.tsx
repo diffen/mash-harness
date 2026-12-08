@@ -1,7 +1,21 @@
-import { useState } from "react";
-import { AlertTriangle, Bug, Check, ChevronDown, ChevronRight, Copy, FileText, MessageSquare, UserPlus, Wrench } from "lucide-react";
-import { chatParts, chatTurnState, timelineGroups, type ChatOutcomes, type Entry, type Group, type LogEntry, type ReopenEntry, type TurnEntry } from "../lib/merge";
-import type { AcceptedLog, ChatTurn, Conversion, Reopening, Role, Summary } from "../lib/types";
+import { memo, useMemo, useRef, useState } from "react";
+import { AlertTriangle, Bug, Check, ChevronDown, ChevronRight, Copy, FileText, MessageCircleQuestion, MessageSquare, UserPlus, Wrench } from "lucide-react";
+import { chatParts, chatTurnState, timelineGroups, type ChatOutcomes, type Entry, type Group, type LogEntry, type ModeChangeEntry, type ReopenEntry, type TurnEntry } from "../lib/merge";
+import {
+  buildReferenceQaHistory,
+  detailsSummaryLabel,
+  formatCompactActionLine,
+  nextOpenedLeafDetailKey,
+  sectionParts,
+  supportsOutputViewToggle,
+  type ActionPart,
+  type DetailItem,
+  type PermissionEntry,
+  type QaEntry,
+  type ReferenceQaHistory,
+  type ReferenceQaItem,
+} from "../lib/timelineView";
+import type { AcceptedLog, AskUserRecord, ChatTurn, Conversion, ModeTransition, Reopening, Role, Summary, TaskOutputMode } from "../lib/types";
 import { Md, RoleMark } from "./ui";
 
 function blockersOf(text: string): boolean | null {
@@ -76,6 +90,69 @@ function Debug({ text }: { text: string }) {
   );
 }
 
+function qaStatusLabel(qa: Pick<QaEntry, "status" | "statusDetail">): string | null {
+  if (qa.status === "answered") return null;
+  if (qa.status === "declined") return "Declined";
+  if (qa.status === "pending") {
+    return qa.statusDetail === "waiting_confirmation" ? "Waiting for confirmation" : "Waiting for your answer";
+  }
+  if (qa.statusDetail === "stopped_confirmation") return "Stopped before confirmation";
+  if (qa.statusDetail === "stopped_answer") return "Stopped before answer";
+  return "Cancelled";
+}
+
+function QaCard({ qa }: { qa: Pick<QaEntry, "role" | "message" | "items" | "combinedAnswer" | "status" | "statusDetail"> }) {
+  const status = qaStatusLabel(qa);
+  const actorLabel = qa.role === "implementer" ? "Implementer asked" : qa.role === "reviewer" ? "Reviewer asked" : "Mash decision";
+  return (
+    <div className={`${qa.role ? `role-${qa.role}` : ""} my-2.5 rounded-lg border border-line bg-panel px-4 py-3`}>
+      <div className="mb-2 flex flex-wrap items-center gap-2 text-[12px]">
+        <MessageCircleQuestion size={14} className={qa.role ? "text-(--role)" : "text-muted"} aria-hidden />
+        <span className={`font-bold ${qa.role ? "text-(--role)" : "text-ink"}`}>{actorLabel}</span>
+        {status && <span className="rounded-full bg-wait-soft px-2 py-0.5 text-[11px] font-medium text-wait">{status}</span>}
+      </div>
+
+      {qa.message && <p className="mb-2 whitespace-pre-wrap text-[13px] text-muted">{qa.message}</p>}
+
+      <div className="divide-y divide-line">
+        {qa.items.map((pair, idx) => (
+          <div key={idx} className={idx === 0 ? "pb-2 last:pb-0" : "py-2 last:pb-0"}>
+            {pair.header && <p className="mb-0.5 text-[11px] font-medium text-muted">{pair.header}</p>}
+            <p className="whitespace-pre-wrap break-words text-[13px] text-ink">{pair.question}</p>
+            {pair.answer !== null && (
+              <div className="mt-1.5 flex items-start gap-2 text-[13px]">
+                <span className="shrink-0 rounded bg-user-soft px-1.5 py-0.5 text-[11px] font-medium text-user">Your answer</span>
+                <span className="min-w-0 whitespace-pre-wrap break-words font-medium text-ink">{pair.answer || "(empty)"}</span>
+              </div>
+            )}
+          </div>
+        ))}
+      </div>
+
+      {qa.combinedAnswer !== null && (
+        <div className="mt-2 flex items-start gap-2 border-t border-line pt-2 text-[13px]">
+          <span className="shrink-0 rounded bg-user-soft px-1.5 py-0.5 text-[11px] font-medium text-user">Your answer</span>
+          <span className="min-w-0 whitespace-pre-wrap break-words font-medium text-ink">{qa.combinedAnswer || "(empty)"}</span>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function PermissionView({ permission }: { permission: PermissionEntry }) {
+  return (
+    <div className="my-1 text-[13px]">
+      <p className="text-wait">Asked you for permission.</p>
+      {permission.answer !== null && (
+        <p className="whitespace-pre-wrap">
+          <span className="text-muted">Your answer: </span>
+          <span className="font-medium">{permission.answer || "(empty)"}</span>
+        </p>
+      )}
+    </div>
+  );
+}
+
 function EntryView({ entry, lastLog, workspace }: { entry: Entry; lastLog: boolean; workspace?: string }) {
   switch (entry.type) {
     case "stream":
@@ -130,39 +207,234 @@ function EntryView({ entry, lastLog, workspace }: { entry: Entry; lastLog: boole
   }
 }
 
-function UserMessage({ text }: { text: string }) {
+function ActionRow({ action, workspace }: { action: ActionPart; workspace?: string }) {
+  const [open, setOpen] = useState(false);
+  const [expandedCmd, setExpandedCmd] = useState(false);
+  const { preview, expandable } = formatCompactActionLine(action.entry.text);
   return (
-    <div className="flex justify-end">
-      <p className="max-w-[80%] whitespace-pre-wrap break-words rounded-2xl rounded-br-md bg-sunk px-4 py-2.5 text-[14px]">{text}</p>
+    <div className="my-0.5">
+      <div className="flex items-start gap-2 text-[13px] text-muted">
+        <Wrench size={13} className="mt-[3px] shrink-0 text-faint" aria-hidden />
+        {expandable ? (
+          <button
+            type="button"
+            className={`min-w-0 flex-1 text-left font-mono text-[12px] hover:text-ink ${
+              expandedCmd ? "whitespace-pre-wrap break-words" : "truncate"
+            }`}
+            onClick={() => setExpandedCmd(!expandedCmd)}
+            aria-expanded={expandedCmd}
+            title={expandedCmd ? "Collapse command" : action.entry.text}
+          >
+            {expandedCmd ? action.entry.text : preview}
+          </button>
+        ) : (
+          <span className="min-w-0 flex-1 truncate font-mono text-[12px]" title={action.entry.text}>
+            {preview}
+          </span>
+        )}
+        {action.hasToolOutput && (
+          <button
+            type="button"
+            className="inline-flex shrink-0 items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] text-faint hover:bg-sunk hover:text-muted"
+            onClick={() => setOpen(!open)}
+            aria-expanded={open}
+          >
+            {open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+            Output
+          </button>
+        )}
+      </div>
+      {open && action.outputs.length > 0 && (
+        <div className="ml-5 mt-1 border-l-2 border-line pl-3">
+          {action.outputs.map((out) => (
+            <EntryView key={out.key} entry={out} lastLog={false} workspace={workspace} />
+          ))}
+        </div>
+      )}
     </div>
   );
 }
 
-// The tool calls, tool output, reasoning, and mash notes between two parts of
-// a chat reply. They are collapsed, as in chat apps. While the turn runs, the
-// last group shows the current action.
-function Actions({ entries, current, workspace }: { entries: Entry[]; current: boolean; workspace?: string }) {
-  const [open, setOpen] = useState(false);
-  const actions = entries.filter((e) => e.type === "activity");
-  const shown = entries.filter((e) => !(e.type === "note" && e.text.startsWith("[mash -> ")));
-  if (!shown.length) return null;
-  const label = actions.length === 1 ? "1 action" : actions.length ? `${actions.length} actions` : "Details";
-  const last = current ? actions[actions.length - 1] : undefined;
+function detailItemKey(item: DetailItem): number {
+  if (item.kind === "action") return item.entry.key;
+  if (item.kind === "permission") return item.permission.key;
+  if (item.kind === "details") return item.entries.length ? detailItemKey(item.entries[0]) : 0;
+  return item.entry.key;
+}
+
+function detailHasActions(entries: DetailItem[]): boolean {
+  return entries.some((item) => {
+    if (item.kind === "action") return true;
+    if (item.kind === "details") return detailHasActions(item.entries);
+    return item.kind === "entry" && item.entry.type === "activity";
+  });
+}
+
+function detailAllNotes(entries: DetailItem[]): boolean {
+  return entries.every((item) => {
+    if (item.kind === "details") return detailAllNotes(item.entries);
+    return item.kind === "entry" && item.entry.type === "note";
+  });
+}
+
+// Nested disclosure for collapsed actions, tool outputs, permissions, debug, or setup details.
+// Focused mode renders the exact Compact sub-rows (including nested `Details` and standalone
+// `Tool output` disclosures) inside this tree.
+function DetailsDisclosure({
+  entries,
+  current,
+  outputMode,
+  labelOverride,
+  initialOpen = false,
+  workspace,
+}: {
+  entries: DetailItem[];
+  current: boolean;
+  outputMode: TaskOutputMode;
+  labelOverride?: string;
+  initialOpen?: boolean;
+  workspace?: string;
+}) {
+  const [open, setOpen] = useState(initialOpen);
+  const openedLeafFirstKey = useRef<number | null>(null);
+  if (!entries.length) return null;
+  const { label, livePreview } = detailsSummaryLabel(entries, current);
+  const shownLabel = labelOverride ?? label;
+  const hasActions = detailHasActions(entries);
+  const allDebug = !labelOverride && shownLabel === "Debug";
+
+  const toggle = () => {
+    const nextOpen = !open;
+    openedLeafFirstKey.current = nextOpenedLeafDetailKey(entries, nextOpen);
+    setOpen(nextOpen);
+  };
+
   return (
     <div className="my-1">
-      <button className="flex max-w-full items-center gap-1 text-[12px] text-faint hover:text-muted" onClick={() => setOpen(!open)} aria-expanded={open}>
+      <button
+        type="button"
+        className="flex max-w-full items-center gap-1 text-[12px] text-faint hover:text-muted"
+        onClick={toggle}
+        aria-expanded={open}
+      >
         {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-        <Wrench size={12} aria-hidden />
-        <span className="shrink-0">{label}</span>
-        {last?.type === "activity" && !open && <span className="truncate font-mono">· {last.text}</span>}
+        {!labelOverride && hasActions && <Wrench size={12} aria-hidden />}
+        {allDebug && <Bug size={12} aria-hidden />}
+        <span className="shrink-0">{shownLabel}</span>
+        {!open && livePreview && <span className="truncate font-mono">· {livePreview}</span>}
       </button>
       {open && (
         <div className="mt-1 border-l-2 border-line pl-3">
-          {shown.map((entry) => (
-            <EntryView key={entry.key} entry={entry} lastLog={false} workspace={workspace} />
-          ))}
+          {entries.map((item) => {
+            const k = detailItemKey(item);
+            if (item.kind === "action") {
+              return <ActionRow key={`${outputMode}-${k}`} action={item} workspace={workspace} />;
+            }
+            if (item.kind === "permission") {
+              return <PermissionView key={k} permission={item.permission} />;
+            }
+            if (item.kind === "details") {
+              return (
+                <DetailsDisclosure
+                  key={`${outputMode}-${k}`}
+                  entries={item.entries}
+                  current={false}
+                  outputMode={outputMode}
+                  initialOpen={openedLeafFirstKey.current !== null && openedLeafFirstKey.current === k}
+                  workspace={workspace}
+                />
+              );
+            }
+            return <EntryView key={k} entry={item.entry} lastLog={false} workspace={workspace} />;
+          })}
         </div>
       )}
+    </div>
+  );
+}
+
+// Shared section renderer used by task turns, follow-ups, mode changes, setup/unturned sections,
+// and chat turns (excluding user messages).
+const SectionEntries = memo(function SectionEntries({
+  entries,
+  outputMode,
+  isSetupSection = false,
+  running = false,
+  sectionEnded = false,
+  activeRequestId,
+  canonicalRequestIds,
+  lastLogKey,
+  turnNumber,
+  chatTurnNumber,
+  anchor,
+  canonicalByQaKey,
+  workspace,
+}: {
+  entries: Entry[];
+  outputMode: TaskOutputMode;
+  isSetupSection?: boolean;
+  running?: boolean;
+  sectionEnded?: boolean;
+  activeRequestId?: number | null;
+  canonicalRequestIds?: ReadonlySet<number>;
+  lastLogKey?: number;
+  turnNumber?: number | null;
+  chatTurnNumber?: number | null;
+  anchor?: string | null;
+  canonicalByQaKey?: Map<number, QaEntry>;
+  workspace?: string;
+}) {
+  const parts = useMemo(
+    () =>
+      sectionParts(entries, {
+        mode: outputMode,
+        isSetupSection,
+        turnNumber,
+        chatTurnNumber,
+        anchor,
+        canonicalRequestIds,
+        sectionEnded,
+        activeRequestId,
+        running,
+      }),
+    [entries, outputMode, isSetupSection, turnNumber, chatTurnNumber, anchor, canonicalRequestIds, sectionEnded, activeRequestId, running],
+  );
+
+  return (
+    <>
+      {parts.map((part, idx) => {
+        if (part.kind === "qa") {
+          const qa = canonicalByQaKey?.get(part.qa.key) ?? part.qa;
+          return <QaCard key={`qa-${qa.key}`} qa={qa} />;
+        }
+        if (part.kind === "action") {
+          return <ActionRow key={`${outputMode}-${part.entry.key}`} action={part} workspace={workspace} />;
+        }
+        if (part.kind === "details") {
+          const firstKey = detailItemKey(part.entries[0]);
+          const isSetupGroup = isSetupSection && detailAllNotes(part.entries);
+          return (
+            <DetailsDisclosure
+              key={`${outputMode}-${firstKey}`}
+              entries={part.entries}
+              current={running && idx === parts.length - 1}
+              outputMode={outputMode}
+              labelOverride={isSetupGroup ? "Session details" : undefined}
+              workspace={workspace}
+            />
+          );
+        }
+        return <EntryView key={part.entry.key} entry={part.entry} lastLog={part.entry.key === lastLogKey} workspace={workspace} />;
+      })}
+      {running && parts.length === 0 && <p className="my-1 text-[13px] text-faint">Working...</p>}
+    </>
+  );
+});
+
+function UserMessage({ text }: { text: string }) {
+  return (
+    <div className="flex justify-end">
+      <p className="max-w-[80%] whitespace-pre-wrap break-words rounded-2xl rounded-br-md bg-sunk px-4 py-2.5 text-[14px]">{text}</p>
     </div>
   );
 }
@@ -188,20 +460,51 @@ function CopyReply({ text }: { text: string }) {
 }
 
 // One chat turn: the user message on the right, then the reply of the agent.
-function ChatTurnView({ group, running, outcome, workspace }: { group: Group; running: boolean; outcome: ChatTurn["outcome"] | "unknown"; workspace?: string }) {
-  const { message, parts, reply } = chatParts(group.entries, group.chat);
+function ChatTurnView({
+  group,
+  running,
+  outcome,
+  outputMode,
+  sectionEnded,
+  activeRequestId,
+  canonicalRequestIds,
+  canonicalByQaKey,
+  workspace,
+}: {
+  group: Group;
+  running: boolean;
+  outcome: ChatTurn["outcome"] | "unknown";
+  outputMode: TaskOutputMode;
+  sectionEnded?: boolean;
+  activeRequestId?: number | null;
+  canonicalRequestIds?: ReadonlySet<number>;
+  canonicalByQaKey?: Map<number, QaEntry>;
+  workspace?: string;
+}) {
+  const { message, reply } = chatParts(group.entries, group.chat);
+  const nonMessageEntries = useMemo(() => group.entries.filter((e) => e.type !== "message"), [group.entries]);
+  const chatNumber = group.turn?.number ?? null;
+  const anchor = group.chatAnchor && chatNumber != null ? `chat-turn-${chatNumber}` : null;
   return (
-    <section id={group.chatAnchor && group.turn ? `chat-turn-${group.turn.number}` : undefined} className="flex scroll-mt-4 flex-col gap-1">
+    <section
+      id={anchor ?? undefined}
+      data-timeline-group={group.turn ? `chat-${group.turn.key}` : undefined}
+      className="flex scroll-mt-4 flex-col gap-1"
+    >
       {message && <UserMessage text={message} />}
       <div className="role-implementer">
-        {parts.map((part, i) =>
-          part.kind === "actions" ? (
-            <Actions key={part.entries[0].key} entries={part.entries} current={running && i === parts.length - 1} workspace={workspace} />
-          ) : (
-            <EntryView key={part.entry.key} entry={part.entry} lastLog={false} workspace={workspace} />
-          ),
-        )}
-        {running && !parts.length && <p className="my-1 text-[13px] text-faint">Working...</p>}
+        <SectionEntries
+          entries={nonMessageEntries}
+          outputMode={outputMode}
+          running={running}
+          sectionEnded={sectionEnded}
+          activeRequestId={activeRequestId}
+          canonicalRequestIds={canonicalRequestIds}
+          chatTurnNumber={chatNumber}
+          anchor={anchor}
+          canonicalByQaKey={canonicalByQaKey}
+          workspace={workspace}
+        />
         {!running && (
           <div className="mt-1 flex items-center gap-3">
             {outcome === "interrupted" || outcome === "unknown" ? (
@@ -232,6 +535,64 @@ function ReviewerAdded({ conversion }: { conversion: Conversion }) {
   );
 }
 
+function ModeChangeDivider({
+  entry,
+  entries,
+  outputMode,
+  running,
+  sectionEnded,
+  activeRequestId,
+  canonicalRequestIds,
+  lastLogKey,
+  canonicalByQaKey,
+  workspace,
+}: {
+  entry: ModeChangeEntry;
+  entries: Entry[];
+  outputMode: TaskOutputMode;
+  running?: boolean;
+  sectionEnded?: boolean;
+  activeRequestId?: number | null;
+  canonicalRequestIds?: ReadonlySet<number>;
+  lastLogKey?: number;
+  canonicalByQaKey?: Map<number, QaEntry>;
+  workspace?: string;
+}) {
+  const paused = entry.kind === "task_to_chat";
+  const reviewMeta = !paused && entry.reviews != null ? `+${entry.reviews} ${entry.reviews === 1 ? "review" : "reviews"}` : null;
+  return (
+    <div data-timeline-group={`mode-${entry.key}`} className="flex flex-col gap-1.5">
+      <div className="flex items-center gap-3 text-[12px] font-medium text-muted">
+        <span className="h-px flex-1 bg-line" aria-hidden />
+        <span className="flex items-center gap-1.5">
+          {paused ? <MessageSquare size={13} aria-hidden /> : <UserPlus size={13} aria-hidden />}
+          <span>{paused ? "Reviewer paused — chatting with Implementer" : "Reviewer reinstated"}</span>
+          {reviewMeta && <span className="rounded-full bg-sunk px-2 py-0.5 font-mono text-[11px]">{reviewMeta}</span>}
+        </span>
+        <span className="h-px flex-1 bg-line" aria-hidden />
+      </div>
+      {!paused && entry.text && <p className="whitespace-pre-wrap text-center text-[13px] text-muted">Follow-up instructions: {entry.text}</p>}
+      {entries.length > 0 && (
+        <div className="mt-1 pl-[19px]">
+          <SectionEntries
+            entries={entries}
+            outputMode={outputMode}
+            running={running}
+            sectionEnded={sectionEnded}
+            activeRequestId={activeRequestId}
+            canonicalRequestIds={canonicalRequestIds}
+            lastLogKey={lastLogKey}
+            turnNumber={entry.after_turn_number}
+            chatTurnNumber={entry.after_chat_turn || null}
+            canonicalByQaKey={canonicalByQaKey}
+            workspace={workspace}
+          />
+        </div>
+      )}
+    </div>
+  );
+}
+
 function TurnHeader({ turn }: { turn: TurnEntry }) {
   return (
     <div className="mb-2 flex flex-wrap items-baseline gap-x-3 gap-y-1">
@@ -251,13 +612,36 @@ function TurnHeader({ turn }: { turn: TurnEntry }) {
 
 // Follow-up instructions that the user sent to continue a completed task.
 // Styled as its own distinct section so that user input stands out from agent turns.
-function FollowUpSection({ reopen, entries, lastLogKey, workspace }: { reopen: ReopenEntry; entries: Entry[]; lastLogKey?: number; workspace?: string }) {
+function FollowUpSection({
+  reopen,
+  entries,
+  outputMode,
+  running,
+  sectionEnded,
+  activeRequestId,
+  canonicalRequestIds,
+  lastLogKey,
+  canonicalByQaKey,
+  workspace,
+}: {
+  reopen: ReopenEntry;
+  entries: Entry[];
+  outputMode: TaskOutputMode;
+  running?: boolean;
+  sectionEnded?: boolean;
+  activeRequestId?: number | null;
+  canonicalRequestIds?: ReadonlySet<number>;
+  lastLogKey?: number;
+  canonicalByQaKey?: Map<number, QaEntry>;
+  workspace?: string;
+}) {
   const meta =
     reopen.reviews != null && reopen.max_reviews != null
       ? `+${reopen.reviews} ${reopen.reviews === 1 ? "review" : "reviews"} · limit ${reopen.max_reviews}`
       : null;
+  const anchor = `followup-${reopen.number}`;
   return (
-    <section id={`followup-${reopen.number}`} className="scroll-mt-4">
+    <section id={anchor} data-timeline-group={`reopen-${reopen.key}`} className="scroll-mt-4">
       <div className="rounded-xl border border-user/30 border-l-[4px] border-l-user bg-user-soft px-5 py-3.5">
         <div className="mb-2 flex flex-wrap items-baseline gap-x-3 gap-y-1">
           <span className="inline-flex items-center gap-1.5 text-[13px] font-bold text-user">
@@ -271,8 +655,54 @@ function FollowUpSection({ reopen, entries, lastLogKey, workspace }: { reopen: R
       </div>
       {entries.length > 0 && (
         <div className="mt-2 pl-[19px]">
-          {entries.map((entry) => (
-            <EntryView key={entry.key} entry={entry} lastLog={entry.key === lastLogKey} workspace={workspace} />
+          <SectionEntries
+            entries={entries}
+            outputMode={outputMode}
+            running={running}
+            sectionEnded={sectionEnded}
+            activeRequestId={activeRequestId}
+            canonicalRequestIds={canonicalRequestIds}
+            lastLogKey={lastLogKey}
+            turnNumber={reopen.turn_number}
+            anchor={anchor}
+            canonicalByQaKey={canonicalByQaKey}
+            workspace={workspace}
+          />
+        </div>
+      )}
+    </section>
+  );
+}
+
+function RestoredQaCard({ items, initiallyOpen }: { items: ReferenceQaItem[]; initiallyOpen: boolean }) {
+  const [open, setOpen] = useState(initiallyOpen);
+  if (!items.length) return null;
+  const allTerminal = items.every((item) => item.source === "terminal");
+  const title = allTerminal ? "Recorded Q&A (from terminal)" : "Additional saved Q&A";
+  const missingTurnPosition = items.some((item) => item.turnNumber === null && item.chatTurnNumber === null);
+  const note = missingTurnPosition
+    ? allTerminal
+      ? "Recorded in terminal. Exact turn position is not saved."
+      : "Exact turn position is not saved."
+    : null;
+  return (
+    <section data-timeline-group="restored-qa" className="rounded-lg border border-line bg-panel">
+      <button
+        type="button"
+        className="flex w-full items-center gap-2 px-3 py-2 text-left"
+        onClick={() => setOpen(!open)}
+        aria-expanded={open}
+      >
+        {open ? <ChevronDown size={15} className="text-faint" /> : <ChevronRight size={15} className="text-faint" />}
+        <MessageCircleQuestion size={15} className="text-user" aria-hidden />
+        <span className="text-[13px] font-bold text-ink">{title}</span>
+        <span className="rounded-full bg-sunk px-2 py-0.5 font-mono text-[11px] text-muted">{items.length}</span>
+      </button>
+      {open && (
+        <div className="border-t border-line px-4 py-3">
+          {note && <p className="mb-2 text-[12px] text-muted">{note}</p>}
+          {items.map((item) => (
+            <QaCard key={item.id} qa={item} />
           ))}
         </div>
       )}
@@ -283,70 +713,154 @@ function FollowUpSection({ reopen, entries, lastLogKey, workspace }: { reopen: R
 export function Timeline({
   entries,
   logs,
+  askUserHistory = [],
+  groups: precomputedGroups,
+  qaHistory: precomputedQaHistory,
+  restoredQa,
   chat = [],
   conversions = [],
   reopenings = [],
+  modeTransitions = [],
   chatOutcomes = {},
   summary,
   busy = false,
+  activeRequestId,
+  outputMode = "focused",
 }: {
   entries: Entry[];
   logs: AcceptedLog[];
+  askUserHistory?: AskUserRecord[];
+  groups?: Group[];
+  qaHistory?: ReferenceQaHistory;
+  restoredQa?: ReferenceQaItem[];
   chat?: ChatTurn[];
   conversions?: Conversion[];
   reopenings?: Reopening[];
+  modeTransitions?: ModeTransition[];
   chatOutcomes?: ChatOutcomes;
   summary?: Summary;
   busy?: boolean;
+  activeRequestId?: number | null;
+  outputMode?: TaskOutputMode;
 }) {
-  const groups = timelineGroups(entries, logs, chat, reopenings);
-  // The divider goes after the last chat turn of a chat that got a reviewer.
-  const lastChat = groups.map((g) => !!g.turn?.chat).lastIndexOf(true);
-  const conversion = summary && !summary.chat ? conversions[conversions.length - 1] : undefined;
+  const groups = useMemo(
+    () => precomputedGroups ?? timelineGroups(entries, logs, chat, reopenings, modeTransitions),
+    [precomputedGroups, entries, logs, chat, reopenings, modeTransitions],
+  );
+  const canonicalRequestIds = useMemo(() => {
+    const ids = new Set<number>();
+    for (const rec of askUserHistory) {
+      if (typeof rec.request_id === "number") ids.add(rec.request_id);
+    }
+    return ids;
+  }, [askUserHistory]);
+  const computedQaHistory = useMemo(() => {
+    if (precomputedQaHistory) return precomputedQaHistory;
+    if (restoredQa) return null;
+    if (!askUserHistory.length) return null;
+    return buildReferenceQaHistory(groups, askUserHistory, chat, modeTransitions, { activeRequestId, running: busy });
+  }, [precomputedQaHistory, restoredQa, groups, askUserHistory, chat, modeTransitions, activeRequestId, busy]);
+  const restoredItems = restoredQa ?? computedQaHistory?.restoredOnly ?? [];
+  const canonicalByQaKey = computedQaHistory?.canonicalByQaKey;
+
+  const initialConversion = conversions[0];
   const chatState = (group: Group) => chatTurnState(group.turn!.number, group.chat, chatOutcomes, summary, busy);
   const lastLogKey = groups
     .flatMap((g) => g.entries)
     .reverse()
     .find((e) => e.type === "log")?.key;
-  const [setupOpen, setSetupOpen] = useState(false);
+  const lastTaskTurnKey = [...groups].reverse().find((g) => g.turn && !g.turn.chat)?.turn?.key;
   const workspace = summary?.workspace;
+  const chatOutputMode: TaskOutputMode = summary && supportsOutputViewToggle(summary) ? outputMode : "focused";
+
   return (
     <div className="flex flex-col gap-6">
-      {groups.map((group, i) =>
-        group.turn?.chat ? (
+      {restoredItems.length > 0 && <RestoredQaCard items={restoredItems} initiallyOpen={entries.length === 0} />}
+      {groups.map((group, i) => {
+        const isLast = i === groups.length - 1;
+        const sectionEnded = !isLast;
+        const sectionActiveRequestId = activeRequestId;
+        return group.turn?.chat ? (
           <div key={group.turn.key} className="flex flex-col gap-6">
-            <ChatTurnView group={group} {...chatState(group)} workspace={workspace} />
-            {i === lastChat && conversion && <ReviewerAdded conversion={conversion} />}
+            <ChatTurnView
+              group={group}
+              {...chatState(group)}
+              outputMode={chatOutputMode}
+              sectionEnded={sectionEnded}
+              activeRequestId={sectionActiveRequestId}
+              canonicalRequestIds={canonicalRequestIds}
+              canonicalByQaKey={canonicalByQaKey}
+              workspace={workspace}
+            />
+            {initialConversion && group.chatAnchor && group.turn.number === initialConversion.chat_turns && <ReviewerAdded conversion={initialConversion} />}
           </div>
+        ) : group.modeChange ? (
+          <ModeChangeDivider
+            key={group.modeChange.key}
+            entry={group.modeChange}
+            entries={group.entries}
+            outputMode={outputMode}
+            running={busy && isLast}
+            sectionEnded={sectionEnded}
+            activeRequestId={sectionActiveRequestId}
+            canonicalRequestIds={canonicalRequestIds}
+            lastLogKey={lastLogKey}
+            canonicalByQaKey={canonicalByQaKey}
+            workspace={workspace}
+          />
         ) : group.reopen ? (
-          <FollowUpSection key={group.reopen.key} reopen={group.reopen} entries={group.entries} lastLogKey={lastLogKey} workspace={workspace} />
+          <FollowUpSection
+            key={group.reopen.key}
+            reopen={group.reopen}
+            entries={group.entries}
+            outputMode={outputMode}
+            running={busy && isLast}
+            sectionEnded={sectionEnded}
+            activeRequestId={sectionActiveRequestId}
+            canonicalRequestIds={canonicalRequestIds}
+            lastLogKey={lastLogKey}
+            canonicalByQaKey={canonicalByQaKey}
+            workspace={workspace}
+          />
         ) : group.turn ? (
-          <section key={group.turn.key} id={group.anchor ? `turn-${group.turn.number}` : undefined} className={`role-${group.turn.role} scroll-mt-4 border-l-[3px] border-(--role) pl-4`}>
+          <section
+            key={group.turn.key}
+            id={group.anchor ? `turn-${group.turn.number}` : undefined}
+            data-timeline-group={`turn-${group.turn.key}`}
+            className={`role-${group.turn.role} scroll-mt-4 border-l-[3px] border-(--role) pl-4`}
+          >
             <TurnHeader turn={group.turn} />
-            {group.entries.map((entry) => (
-              <EntryView key={entry.key} entry={entry} lastLog={entry.key === lastLogKey} workspace={workspace} />
-            ))}
+            <SectionEntries
+              entries={group.entries}
+              outputMode={outputMode}
+              running={busy && !summary?.chat && group.turn.key === lastTaskTurnKey}
+              sectionEnded={sectionEnded}
+              activeRequestId={sectionActiveRequestId}
+              canonicalRequestIds={canonicalRequestIds}
+              lastLogKey={lastLogKey}
+              turnNumber={group.turn.number}
+              anchor={group.anchor ? `turn-${group.turn.number}` : null}
+              canonicalByQaKey={canonicalByQaKey}
+              workspace={workspace}
+            />
           </section>
         ) : (
-          <section key={`pre-${i}`} className="pl-[19px]">
-            {i === 0 ? (
-              <>
-                <button className="flex items-center gap-1 text-[12px] text-faint hover:text-muted" onClick={() => setSetupOpen(!setupOpen)} aria-expanded={setupOpen}>
-                  {setupOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                  Session details
-                </button>
-                {setupOpen && group.entries.map((entry) => <EntryView key={entry.key} entry={entry} lastLog={false} workspace={workspace} />)}
-                {!setupOpen &&
-                  group.entries
-                    .filter((e) => e.type === "error" || e.type === "request" || e.type === "answered")
-                    .map((entry) => <EntryView key={entry.key} entry={entry} lastLog={false} workspace={workspace} />)}
-              </>
-            ) : (
-              group.entries.map((entry) => <EntryView key={entry.key} entry={entry} lastLog={entry.key === lastLogKey} workspace={workspace} />)
-            )}
+          <section key={`pre-${i}`} data-timeline-group={`pre-${i}`} className="pl-[19px]">
+            <SectionEntries
+              entries={group.entries}
+              outputMode={outputMode}
+              isSetupSection={i === 0}
+              running={busy && isLast}
+              sectionEnded={sectionEnded}
+              activeRequestId={sectionActiveRequestId}
+              canonicalRequestIds={canonicalRequestIds}
+              lastLogKey={lastLogKey}
+              canonicalByQaKey={canonicalByQaKey}
+              workspace={workspace}
+            />
           </section>
-        ),
-      )}
+        );
+      })}
     </div>
   );
 }

@@ -28,16 +28,20 @@ HELP = """/roles                   Show current role assignments.
 /resume                  Select an incomplete conversation for this workspace.
 /reopen TEXT             Continue a completed conversation with follow-up instructions.
                          The implementer starts. Both roles get TEXT.
+/chat [TEXT]             Pause the reviewer and chat directly with the implementer.
+                         If TEXT is given, send it as the first chat message.
+/reset-session [ROLE]    Clear a saved provider session and keep the same role settings.
 /yolo                    Approve tool actions without permission questions.
 /yolo off                Restore permission questions.
 /help                    Show these commands.
 Ctrl-C during a turn stops that turn. Ctrl-C at this prompt exits mash.
 
 Chat (a conversation without a reviewer; start mash with --reviewer none,
-or select reviewer "none" with /roles reviewer):
+select reviewer "none" with /roles reviewer, or use /chat on a task):
 TEXT                     Send TEXT to the agent. The prompt is "mash chat>".
-/review [TEXT]           Add a reviewer to this chat. TEXT is the review instructions.
+/review [TEXT]           Add or bring back a reviewer. TEXT is the follow-up instructions.
                          The agent writes an implementation log, then the review loop starts.
+/reset-session           Clear the saved implementer session and start fresh on the next message.
 /clear /new              Leave the chat. It stays saved; use /resume to continue it."""
 
 NO_REVIEWER = "none (chat with the implementer only)"
@@ -115,9 +119,18 @@ class Application:
         mode = "Automatic approval: on (yolo on)" if d['yolo'] else "Permission prompts: on (yolo off)"
         self.ui.show(f"{mode}; review limit: {d['max_reviews'] if d['max_reviews'] is not None else 'none (chat)'}")
         if c and c.chat:
+            suspended = d.get("suspended_reviewer")
+            if suspended:
+                self.ui.show(
+                    f"paused reviewer: {suspended['provider']} / "
+                    f"{suspended.get('model') or 'provider default'} / "
+                    f"effort: {suspended.get('effort') or 'provider default'}"
+                )
             turns = c.data["chat_turns"]
             last = turns[-1]["outcome"] or "running" if turns else "none"
-            self.ui.show(f"Chat: {d['id']}\nChat turns: {len(turns)}; last turn: {last}")
+            extra_task = (f"\nPrior task turns: {d['turn_number']}; accepted reviews: {c.review_count}"
+                          if c.has_task_to_chat else "")
+            self.ui.show(f"Chat: {d['id']}\nChat turns: {len(turns)}; last turn: {last}{extra_task}")
         elif c:
             self.ui.show(f"Conversation: {d['id']}\nStatus: {d['status']}; next role: {d['next_role']}; turn: {d['turn_number']}; phase: {d['turn_phase']}; accepted reviews: {c.review_count}")
 
@@ -207,7 +220,7 @@ class Application:
             selected[role] = choice
         self.apply_roles(selected, role_name)
 
-    def select_role(self, role, available, implementer, old, catalogs, effort_cache, allow_none=False):
+    def select_role(self, role, available, implementer, old, catalogs, effort_cache, allow_none=False, suspended=None):
         """Ask for the provider, model, and effort of one role.
 
         Return the choice, None for no reviewer (only with `allow_none`), or
@@ -216,12 +229,22 @@ class Application:
         providers = available[:]
         if role == "reviewer" and implementer["provider"] in available:
             providers.insert(0, "same as the implementer")
+        restore_label = None
+        if role == "reviewer" and suspended and suspended.get("provider"):
+            restore_label = (
+                f"restore paused reviewer ({suspended['provider']} / "
+                f"{suspended.get('model') or 'provider default'} / "
+                f"effort: {suspended.get('effort') or 'provider default'})"
+            )
+            providers.insert(0, restore_label)
         if allow_none:
             providers.append(NO_REVIEWER)
         index = self.ui.choose(f"Select the {role} provider.",
                                providers, cancel=True)
         if index is None:
             return False
+        if restore_label and providers[index] == restore_label:
+            return copy.deepcopy(suspended)
         if providers[index] == NO_REVIEWER:
             return None
         provider = implementer["provider"] if providers[index] == "same as the implementer" else providers[index]
@@ -339,17 +362,27 @@ class Application:
         self.engine.run_chat(text)
 
     def review_chat(self, text):
-        """`/review [TEXT]`: ask for the reviewer and the number of reviews, then add the reviewer."""
+        """`/review [TEXT]`: ask for the reviewer and the number of reviews, then add or reinstate the reviewer."""
         c = self.current_chat
         available = self.available_providers()
         if not available:
             return
         implementer = c.data["roles"]["implementer"]
-        default = self.defaults["roles"].get("reviewer")
-        choice = self.select_role("reviewer", available, implementer, default, {}, {})
+        suspended = c.data.get("suspended_reviewer")
+        default = suspended or self.defaults["roles"].get("reviewer")
+        choice = self.select_role("reviewer", available, implementer, default, {}, {}, suspended=suspended)
         if not choice:
             self.ui.show("Cancelled. The chat did not change.")
             return
+        if c.has_task_to_chat:
+            transitions = c.data.get("mode_transitions") or []
+            latest_t2c = next((t for t in reversed(transitions) if t.get("kind") == "task_to_chat"), None)
+            phase_turns = len(c.data.get("chat_turns") or []) - (latest_t2c["after_chat_turn"] if latest_t2c else 0)
+            if latest_t2c and latest_t2c.get("previous_status") == "completed" and phase_turns == 0 and not text.strip():
+                text = self.ui.ask("Follow-up instructions (required, empty to cancel): ").strip()
+                if not text:
+                    self.ui.show("Cancelled. The chat did not change.")
+                    return
         while True:
             raw = self.ui.ask(f"Number of reviews (empty for {self.reopen_reviews}): ").strip()
             if not raw:
@@ -360,13 +393,18 @@ class Application:
                 break
             except ValueError as exc:
                 self.ui.show(str(exc))
-        self.add_reviewer(choice, reviews, text)
+        if c.has_task_to_chat:
+            self.reinstate_review(choice, reviews, text)
+        else:
+            self.add_reviewer(choice, reviews, text)
 
     def add_reviewer(self, choice, reviews, text=""):
-        """Make the current chat a normal task, then start the implementer handoff turn."""
+        """Make a pure initial chat a normal task, then start the implementer handoff turn."""
         c = self.current_chat
         if c is None:
             raise ValueError("Only a chat can get a reviewer.")
+        if c.has_task_to_chat or c.data.get("schema_version") != 2:
+            raise ValueError("This chat came from a task. Use reinstate_review to bring back the reviewer.")
         self.check_provider(choice["provider"])
         validate_efforts({"reviewer": choice}, self.workspace)
         c.add_reviewer(choice, reviews, text)
@@ -381,6 +419,86 @@ class Application:
         self.start_initial_hosts()
         self.engine.run("implementer")
         self.sync_settings()
+
+    def reinstate_review(self, choice, reviews, text=""):
+        """Bring back the reviewer on a task-derived chat (or add on an initial chat) and start the implementer."""
+        c = self.current_chat
+        if c is None:
+            raise ValueError("Only a chat can reinstate a reviewer.")
+        if not c.has_task_to_chat and c.data.get("schema_version") == 2:
+            self.add_reviewer(choice, reviews, text)
+            return
+        self.check_provider(choice["provider"])
+        validate_efforts({"reviewer": choice}, self.workspace)
+        transition = self.engine.reinstate_review(choice, reviews, text)
+        self.sync_settings()
+        self.ui.show_mode_change(transition)
+        # Start the implementer handoff directly (TC-24). The reviewer resumes when its turn begins.
+        self.engine.run("implementer")
+        self.sync_settings()
+
+    def enter_chat_command(self, text=""):
+        """`/chat [TEXT]`: pause the reviewer and continue with the implementer in chat mode."""
+        if self.current and self.current.chat:
+            self.ui.show("This conversation is already in chat mode.")
+            return
+        if not (self.current or (self.engine and self.engine.c.data["status"] == "completed")):
+            incomplete = [c for c in list_conversations(self.state_dir, self.workspace, completed=False) if not c.chat]
+            completed = list_conversations(self.state_dir, self.workspace, completed=True)
+            entries = sorted([*incomplete, *completed], key=lambda c: c.data["updated_at"], reverse=True)
+            if not entries:
+                self.ui.show("No task exists for this workspace.")
+                return
+            labels = [f"[{c.data['status']}] {c.data['id']} | {c.data['updated_at']} | {c.data['task']}" for c in entries]
+            index = self.ui.choose("Select a task to continue in chat mode.", labels, cancel=True)
+            if index is None:
+                return
+            chosen = entries[index]
+            self.open_conversation(chosen.directory, completed=(chosen.data["status"] == "completed"))
+        self.enter_chat(text)
+
+    def enter_chat(self, text=""):
+        """Switch the loaded task conversation to single-agent chat mode with the implementer."""
+        c = self.engine.c if self.engine else None
+        if c is None:
+            raise ValueError("No task is selected.")
+        transition = self.engine.enter_chat()
+        self.ui.show_mode_change(transition)
+        self.summary()
+        if text.strip():
+            self.chat_message(text.strip())
+        else:
+            self.ui.show("Enter the next message.")
+
+    def reset_session_command(self, extra=""):
+        """`/reset-session [ROLE]`: clear a saved provider session without changing role settings."""
+        c = self.current
+        if not c:
+            self.ui.show("No active conversation is loaded.")
+            return
+        arg = extra.strip()
+        if c.chat:
+            if arg and arg != "implementer":
+                self.ui.show("A chat has only an implementer session. Use /reset-session implementer.")
+                return
+            role = "implementer"
+        else:
+            if arg not in ("implementer", "reviewer"):
+                self.ui.show("Specify a role: /reset-session implementer or /reset-session reviewer.")
+                return
+            role = arg
+        self.reset_session(role)
+
+    def reset_session(self, role):
+        """Clear the saved provider session for `role` and keep its provider, model, and effort."""
+        c = self.current
+        if not c:
+            raise ValueError("Select a role in an incomplete conversation.")
+        self.engine.reset_session(role)
+        self.ui.show(
+            f"Cleared the saved {role} session. The next {role} turn will start a fresh session "
+            "with the same provider, model, and effort."
+        )
 
     def start_initial_hosts(self):
         # Start both required hosts before task work. Role prompts are sent on their first turn.
@@ -408,14 +526,26 @@ class Application:
     def conversation_settings(self, c, keep_limit=False):
         """Return the new-task settings that come from conversation `c`.
 
-        The total review limit of a continued conversation is the accepted
-        count plus a follow-up allowance. It is not a limit for new tasks, so
-        keep the current one. `/max-reviews N` still sets it directly.
+        The total review limit of a continued or reinstated conversation is the
+        accepted count plus a follow-up allowance. It is not a limit for new
+        tasks, so keep the current one. Pausing a task reviewer to enter chat
+        mode must not clear the default reviewer for new tasks.
         """
-        # A chat has no review limit. Keep the limit for new tasks.
-        keep_limit = keep_limit or bool(c.data.get("reopenings")) or c.data["max_reviews"] is None
-        return {key: copy.deepcopy(self.defaults[key] if keep_limit and key == "max_reviews" else c.data[key])
-                for key in self.defaults}
+        keep_limit = (keep_limit or bool(c.data.get("reopenings"))
+                      or bool(c.data.get("mode_transitions"))
+                      or c.data["max_reviews"] is None)
+        keep_roles = c.task_derived_chat
+        out = {}
+        for key in self.defaults:
+            if keep_limit and key == "max_reviews":
+                out[key] = copy.deepcopy(self.defaults[key])
+            elif keep_roles and key == "roles":
+                roles = copy.deepcopy(self.defaults[key])
+                roles["implementer"] = copy.deepcopy(c.data[key]["implementer"])
+                out[key] = roles
+            else:
+                out[key] = copy.deepcopy(c.data[key])
+        return out
 
     @staticmethod
     def label(c):
@@ -456,7 +586,10 @@ class Application:
             return
         if c.chat:
             # A stopped chat turn gets the outcome `interrupted`. No turn starts.
+            # Task-derived chats also sync accepted workspace exchange logs.
             c.recover()
+            while c.notices:
+                self.ui.show(c.notices.pop(0))
             self.defaults = self.conversation_settings(c)
             self.summary()
             self.show_last_chat_turn(c)
@@ -541,6 +674,9 @@ class Application:
             if command in {"/implementer", "/reviewer", "/clarify", "/reopen"} or (command == "/max-reviews" and extra):
                 self.ui.show(CHAT_ONLY)
                 return
+            if command == "/chat":
+                self.ui.show("This conversation is already in chat mode.")
+                return
             if command == "/abort":
                 self.ui.show("A chat has no abort. Use /clear to leave the chat.")
                 return
@@ -554,8 +690,17 @@ class Application:
             if command == "/review":
                 self.review_chat(extra)
                 return
+            if command == "/reset-session":
+                self.reset_session_command(extra)
+                return
         elif command == "/review":
             self.ui.show("Use /review only in a chat. A chat is a conversation without a reviewer.")
+            return
+        if command == "/chat":
+            self.enter_chat_command(extra)
+            return
+        if command == "/reset-session":
+            self.reset_session_command(extra)
             return
         if command == "/help" and not extra:
             self.ui.show(HELP)
@@ -669,7 +814,7 @@ class Application:
                     elif self.current_chat:
                         self.chat_message(text)
                     elif self.current:
-                        self.ui.show("Use /implementer, /reviewer, /clarify, or /clear.")
+                        self.ui.show("Use /implementer, /reviewer, /clarify, /chat, or /clear.")
                     else:
                         self.start_task(text)
                 except KeyboardInterrupt:

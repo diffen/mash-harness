@@ -1,7 +1,7 @@
 // Pure functions that merge backend data into the view state.
 // This module has no runtime imports, so `npm test` can run it in Node.
 
-import type { AcceptedLog, ChatOutcome, ChatTurn, MashEvent, Reopening, Role, Summary, WorkerStatus } from "./types";
+import type { AcceptedLog, ChatOutcome, ChatTurn, MashEvent, ModeTransition, Reopening, Role, Summary, WorkerStatus } from "./types";
 
 // One timeline entry. A stream entry stays open while text chunks arrive.
 export type Entry = MashEvent & { key: number; open?: boolean };
@@ -9,11 +9,14 @@ export type TurnEntry = Extract<Entry, { type: "turn" }>;
 export type LogEntry = Extract<Entry, { type: "log" }>;
 export type MessageEntry = Extract<Entry, { type: "message" }>;
 export type ReopenEntry = Extract<Entry, { type: "reopen" }>;
+export type ModeChangeEntry = Extract<Entry, { type: "mode_change" }>;
 
 export interface Group {
   turn: TurnEntry | null;
   // Set for a follow-up section that continued a completed conversation.
   reopen?: ReopenEntry | null;
+  // Set for a mode transition divider (`task_to_chat` or `chat_to_task`).
+  modeChange?: ModeChangeEntry | null;
   entries: Entry[];
   // True for the last section of each turn number: the accepted or active
   // attempt. Only this section gets the `turn-N` ledger target. Chat turns
@@ -29,6 +32,7 @@ export interface Group {
 // keys of live and saved events, or with the keys of restored logs.
 const CHAT_KEY_BASE = -1_000_000;
 const REOPEN_KEY_BASE = -2_000_000;
+const MODE_CHANGE_KEY_BASE = -3_000_000;
 
 function isChatGroup(group: Group): boolean {
   return !!group.turn?.chat;
@@ -37,7 +41,7 @@ function isChatGroup(group: Group): boolean {
 // Add the saved chat turns. The canonical `chat` files are the record of a
 // chat: the GUI journal is missing for a chat that the terminal ran, and can
 // miss the end of a turn when a worker stopped suddenly.
-function addChatTurns(groups: Group[], chat: ChatTurn[]) {
+function addChatTurns(groups: Group[], chat: ChatTurn[], chatAfterTurn: (group: Group) => number) {
   const records = new Map(chat.map((t) => [t.number, t]));
   const seen = new Set<number>();
   for (const group of groups) {
@@ -60,13 +64,67 @@ function addChatTurns(groups: Group[], chat: ChatTurn[]) {
   for (const record of [...chat].sort((a, b) => a.number - b.number)) {
     if (seen.has(record.number)) continue;
     const base = CHAT_KEY_BASE - record.number * 4;
+    const after = record.after_turn_number ?? 0;
     const turn: TurnEntry = { type: "turn", role: "implementer", provider: "", model: null, number: record.number, record: "", restored: true, chat: true, key: base - 3 };
     const entries: Entry[] = [{ type: "message", number: record.number, text: record.message, key: base - 1 }];
     if (record.reply) entries.push({ type: "stream", role: "implementer", kind: "Agent", text: record.reply, final: true, key: base - 2 });
-    // Chat turns come before the review turns and follow-ups, in number order.
-    let at = groups.findIndex((g, i) => i > 0 && (g.reopen != null || (g.turn !== null && (!g.turn.chat || g.turn.number > record.number))));
+    // Position restored chat turns chronologically by (after_turn_number, number),
+    // using chatAfterTurn() so live journal chat turns without a saved record yet keep their phase coordinate.
+    let at = groups.findIndex(
+      (g, i) =>
+        i > 0 &&
+        ((g.turn !== null && !g.turn.chat && g.turn.number > after) ||
+          (g.turn !== null &&
+            g.turn.chat &&
+            (chatAfterTurn(g) > after || (chatAfterTurn(g) === after && g.turn.number > record.number))) ||
+          (g.reopen != null && (after === 0 || g.reopen.turn_number > after)) ||
+          (g.modeChange != null &&
+            (g.modeChange.after_turn_number > after || (g.modeChange.after_turn_number === after && g.modeChange.after_chat_turn >= record.number)))),
+    );
     if (at < 0) at = groups.length;
     groups.splice(at, 0, { turn, entries, chat: record });
+  }
+}
+
+// Add saved mode transitions (`task_to_chat` / `chat_to_task`) when the GUI
+// journal does not contain them, for example for terminal-run conversations.
+function addModeTransitions(groups: Group[], modeTransitions: ModeTransition[]) {
+  const shown = new Map<number, Group>();
+  for (const group of groups) {
+    if (group.modeChange) shown.set(group.modeChange.number, group);
+  }
+  for (const mt of [...modeTransitions].sort((a, b) => a.number - b.number)) {
+    const existing = shown.get(mt.number);
+    if (existing?.modeChange) {
+      if (mt.text !== undefined && existing.modeChange.text !== mt.text) {
+        existing.modeChange = { ...existing.modeChange, text: mt.text };
+      }
+      continue;
+    }
+    const modeChange: ModeChangeEntry = {
+      type: "mode_change",
+      number: mt.number,
+      kind: mt.kind,
+      after_turn_number: mt.after_turn_number,
+      after_chat_turn: mt.after_chat_turn,
+      previous_status: mt.previous_status,
+      reviews: mt.reviews,
+      max_reviews: mt.max_reviews,
+      resume_planned: mt.resume_planned,
+      text: mt.text,
+      restored: true,
+      key: MODE_CHANGE_KEY_BASE - mt.number,
+    };
+    let at = groups.findIndex(
+      (g, i) =>
+        i > 0 &&
+        ((g.turn !== null && !g.turn.chat && g.turn.number > mt.after_turn_number) ||
+          (g.turn !== null && g.turn.chat && g.turn.number > mt.after_chat_turn) ||
+          (g.reopen != null && g.reopen.turn_number > mt.after_turn_number) ||
+          (g.modeChange != null && g.modeChange.number > mt.number)),
+    );
+    if (at < 0) at = groups.length;
+    groups.splice(at, 0, { turn: null, modeChange, entries: [] });
   }
 }
 
@@ -93,7 +151,7 @@ function stripLegacyReopenNotes(group: Group | undefined, text: string) {
 
 // Add saved follow-ups that the GUI journal does not have: a conversation
 // continued from the terminal, or a journal from an earlier mash version.
-function addReopenings(groups: Group[], reopenings: Reopening[]) {
+function addReopenings(groups: Group[], reopenings: Reopening[], chatAfterTurn: (group: Group) => number) {
   const shown = new Map<number, Group>();
   for (const group of groups) {
     if (group.reopen) shown.set(group.reopen.number, group);
@@ -119,8 +177,10 @@ function addReopenings(groups: Group[], reopenings: Reopening[]) {
       (g, i) =>
         i > 0 &&
         ((g.turn !== null && !g.turn.chat && g.turn.number > record.turn_number) ||
+          (g.turn !== null && g.turn.chat && chatAfterTurn(g) >= record.turn_number) ||
           (g.reopen != null &&
-            (g.reopen.turn_number > record.turn_number || (g.reopen.turn_number === record.turn_number && g.reopen.number > number)))),
+            (g.reopen.turn_number > record.turn_number || (g.reopen.turn_number === record.turn_number && g.reopen.number > number))) ||
+          (g.modeChange != null && g.modeChange.after_turn_number >= record.turn_number)),
     );
     if (at < 0) at = groups.length;
     if (at > 0) stripLegacyReopenNotes(groups[at - 1], record.text);
@@ -134,7 +194,13 @@ export function applyEvent(entries: Entry[], event: MashEvent): Entry[] {
   const last = entries[entries.length - 1];
   const closeLast = () => (last?.open ? [...entries.slice(0, -1), { ...last, open: false }] : entries);
   if (event.type === "stream") {
-    const same = last && last.type === "stream" && last.open && last.role === event.role && last.kind === event.kind;
+    const same =
+      last &&
+      last.type === "stream" &&
+      last.open &&
+      last.role === event.role &&
+      last.kind === event.kind &&
+      (last.tool_id ?? null) === (event.tool_id ?? null);
     if (event.final) {
       // The complete block replaces the live chunks of the same block.
       if (same) return [...entries.slice(0, -1), { ...last, text: event.text, open: false }];
@@ -161,15 +227,34 @@ export function turnOfPath(path: string): number | null {
  * (a conversation that the terminal ran) or incomplete (a worker that stopped
  * before it saved the `log` event). A log card always shows the canonical text.
  */
-export function timelineGroups(entries: Entry[], logs: AcceptedLog[], chat: ChatTurn[] = [], reopenings: Reopening[] = []): Group[] {
+export function timelineGroups(
+  entries: Entry[],
+  logs: AcceptedLog[],
+  chat: ChatTurn[] = [],
+  reopenings: Reopening[] = [],
+  modeTransitions: ModeTransition[] = [],
+): Group[] {
   const canonical = new Map(logs.map((log) => [`${log.turn_number}:${log.role}`, log]));
+  const chatByNumber = new Map(chat.map((t) => [t.number, t]));
+  const chatAfterTurn = (group: Group): number => {
+    if (group.chat?.after_turn_number != null) return group.chat.after_turn_number;
+    if (group.turn?.chat) {
+      const saved = chatByNumber.get(group.turn.number);
+      if (saved?.after_turn_number != null) return saved.after_turn_number;
+      const prior = [...modeTransitions]
+        .filter((mt) => mt.kind === "task_to_chat" && mt.after_chat_turn < group.turn!.number)
+        .sort((a, b) => b.number - a.number)[0];
+      if (prior) return prior.after_turn_number;
+    }
+    return 0;
+  };
   const groups: Group[] = [{ turn: null, entries: [] }];
   for (const entry of entries) {
     if (entry.type === "turn") groups.push({ turn: entry, entries: [] });
     else if (entry.type === "reopen") groups.push({ turn: null, reopen: entry, entries: [] });
+    else if (entry.type === "mode_change") groups.push({ turn: null, modeChange: entry, entries: [] });
     else groups[groups.length - 1].entries.push(entry);
   }
-  addChatTurns(groups, chat);
   const shown = new Set<string>();
   for (const group of groups) {
     if (isChatGroup(group)) continue;
@@ -204,13 +289,17 @@ export function timelineGroups(entries: Entry[], logs: AcceptedLog[], chat: Chat
       (g, i) =>
         i > 0 &&
         ((g.turn !== null && !g.turn.chat && g.turn.number > log.turn_number) ||
-          (g.reopen != null && g.reopen.turn_number >= log.turn_number)),
+          (g.turn !== null && g.turn.chat && chatAfterTurn(g) >= log.turn_number) ||
+          (g.reopen != null && g.reopen.turn_number >= log.turn_number) ||
+          (g.modeChange != null && g.modeChange.after_turn_number >= log.turn_number)),
     );
     if (at < 0) at = groups.length;
     groups.splice(at, 0, { turn, entries: [entry] });
   }
-  addReopenings(groups, reopenings);
-  const result = groups.filter((g) => g.turn || g.reopen || g.entries.length);
+  addReopenings(groups, reopenings, chatAfterTurn);
+  addModeTransitions(groups, modeTransitions);
+  addChatTurns(groups, chat, chatAfterTurn);
+  const result = groups.filter((g) => g.turn || g.reopen || g.modeChange || g.entries.length);
   const anchored = new Set<number>();
   const chatAnchored = new Set<number>();
   for (let i = result.length - 1; i >= 0; i--) {
@@ -227,6 +316,82 @@ export function timelineGroups(entries: Entry[], logs: AcceptedLog[], chat: Chat
     result[i].anchor = true;
   }
   return result;
+}
+
+function sameOptionalEntry<T extends Entry>(
+  a: T | null | undefined,
+  b: T | null | undefined,
+  sameSynthesized: (x: T, y: T) => boolean,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.key < 0 && b.key < 0 && a.key === b.key && sameSynthesized(a, b);
+}
+
+function sameGroupEntry(a: Entry, b: Entry): boolean {
+  if (a === b) return true;
+  if (a.key >= 0 || b.key >= 0 || a.key !== b.key || a.type !== b.type) return false;
+  if (a.type === "log" && b.type === "log") {
+    return a.role === b.role && a.path === b.path && a.text === b.text;
+  }
+  if (a.type === "message" && b.type === "message") {
+    return a.number === b.number && a.text === b.text;
+  }
+  if (a.type === "stream" && b.type === "stream") {
+    return a.role === b.role && a.kind === b.kind && a.text === b.text && a.final === b.final;
+  }
+  return false;
+}
+
+function sameGroup(a: Group, b: Group): boolean {
+  if (a === b) return true;
+  if (a.anchor !== b.anchor || a.chatAnchor !== b.chatAnchor || a.chat !== b.chat) return false;
+  if (
+    !sameOptionalEntry(
+      a.turn,
+      b.turn,
+      (x, y) => x.role === y.role && x.number === y.number && x.restored === y.restored && x.chat === y.chat,
+    )
+  ) {
+    return false;
+  }
+  if (
+    !sameOptionalEntry(
+      a.reopen,
+      b.reopen,
+      (x, y) => x.number === y.number && x.turn_number === y.turn_number && x.text === y.text,
+    )
+  ) {
+    return false;
+  }
+  if (
+    !sameOptionalEntry(
+      a.modeChange,
+      b.modeChange,
+      (x, y) => x.number === y.number && x.kind === y.kind && x.text === y.text,
+    )
+  ) {
+    return false;
+  }
+  if (a.entries.length !== b.entries.length) return false;
+  for (let i = 0; i < a.entries.length; i++) {
+    if (!sameGroupEntry(a.entries[i], b.entries[i])) return false;
+  }
+  return true;
+}
+
+// Reuse unchanged Group objects (and their entries arrays) from the previous
+// render so memoized completed sections do not recompute during live streaming.
+export function stabilizeGroups(prev: Group[], next: Group[]): Group[] {
+  if (prev.length === 0) return next;
+  let allSame = prev.length === next.length;
+  const stabilized = next.map((group, idx) => {
+    const old = prev[idx];
+    if (old && sameGroup(old, group)) return old;
+    allSame = false;
+    return group;
+  });
+  return allSame ? prev : stabilized;
 }
 
 export interface FollowUpItem {
@@ -398,4 +563,42 @@ export function chatTurnState(
   // The summary is the newest source, then the outcomes seen live, then the saved record.
   const outcome = (latest ? summary?.last_chat_outcome : null) ?? outcomes[number] ?? record?.outcome ?? null;
   return { running, outcome: outcome ?? (running ? null : "unknown") };
+}
+
+// The summary shown in the sidebar, with the live worker state.
+export function conversationState(
+  summary: Pick<Summary, "status" | "blockers" | "chat">,
+  worker: WorkerStatus | undefined,
+): "waiting" | "running" | "blocked" | "done" | "stopped" | "aborted" | "ready" {
+  if (worker?.pending_request) return "waiting";
+  if (worker?.busy) return "running";
+  if (summary.status === "completed") return "done";
+  if (summary.status === "aborted") return "aborted";
+  if (summary.status === "interrupted") return "stopped";
+  if (!summary.chat && summary.blockers) return "blocked";
+  return "ready";
+}
+
+// Whether the header Add/Bring back reviewer button is enabled in chat mode (TC-30).
+export function canReinstateOrAddReviewer(summary: Pick<Summary, "has_task_to_chat" | "chat_turn_count">, editable: boolean): boolean {
+  return editable && (!!summary.has_task_to_chat || summary.chat_turn_count > 0);
+}
+
+// Whether follow-up instructions are required when reinstating the reviewer (TC-22, TC-32).
+export function reinstateInstructionsRequired(
+  summary: Pick<Summary, "has_task_to_chat" | "chat_turn_count">,
+  modeTransitions: ModeTransition[],
+): boolean {
+  if (!summary.has_task_to_chat) return false;
+  const latest = [...modeTransitions].reverse().find((t) => t.kind === "task_to_chat");
+  if (!latest) return false;
+  return latest.previous_status === "completed" && summary.chat_turn_count - latest.after_chat_turn === 0;
+}
+
+// Roles with an active saved-session resume failure eligible for `reset_session` (TC-20, TC-31).
+export function resumeRecoveryRoles(
+  summary: Pick<Summary, "chat" | "has_saved_session" | "resume_error">,
+): Role[] {
+  const roles: Role[] = summary.chat ? ["implementer"] : ["implementer", "reviewer"];
+  return roles.filter((role) => Boolean(summary.resume_error?.[role] && summary.has_saved_session?.[role]));
 }

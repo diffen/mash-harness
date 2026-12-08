@@ -85,15 +85,19 @@ TERMINAL_ONLY = (
     " If you restart mash, use /resume first.",
     "Enter a new task.",
     "Enter a new task, or use /reopen TEXT to continue this conversation.",
+    "Enter a new task, use /reopen TEXT to continue this conversation, or use /chat to chat with the implementer.",
+    ", or use /chat to chat with the implementer",
     "Enter the next message.",
 )
 COMMAND_NAMES = re.compile(r"(?<![\w/])/(implementer|reviewer)\b")
+RESET_COMMAND = re.compile(r"(?<![\w/])/reset-session(?:\s+(?:implementer|reviewer))?\b")
 
 
 def gui_text(text):
     """Remove terminal-only sentences and use GUI button names."""
     for phrase in TERMINAL_ONLY:
         text = text.replace(phrase, "")
+    text = RESET_COMMAND.sub("Start fresh session", text)
     return COMMAND_NAMES.sub(lambda m: f"Run {m[1]}", text).strip()
 
 
@@ -114,8 +118,17 @@ def summary(c):
             "completion_reason", "pending_review_limit_decision", "created_at", "updated_at")
     out = {key: d.get(key) for key in keys}
     turns = d.get("chat_turns") or []
+    raw_resume_error = d.get("resume_error") or {r: None for r in ROLES}
+    resume_error = {
+        r: (gui_text(safe_text(raw_resume_error.get(r))) if raw_resume_error.get(r) else None)
+        for r in ROLES
+    }
     out.update(incomplete=c.incomplete, review_count=c.review_count, blockers=blockers,
                directory=str(c.directory), chat=c.chat, chat_origin=c.chat_origin,
+               has_task_to_chat=c.has_task_to_chat,
+               suspended_reviewer=d.get("suspended_reviewer"),
+               has_saved_session={r: bool(d["provider_sessions"].get(r)) for r in ROLES},
+               resume_error=resume_error,
                chat_turn_count=len(turns), chat_running=c.chat_running,
                last_chat_outcome=turns[-1]["outcome"] if turns else None)
     return out
@@ -137,6 +150,8 @@ class RemoteUI(UI):
         self._stream_text = []
         self._deferred_events = []
         self._previous_form = None
+        self._last_request_id = None
+        self.last_question_request_id = None
         self.conversation = None
 
     def _count(self):
@@ -172,6 +187,18 @@ class RemoteUI(UI):
             self.end_stream()
             self.emit({"type": "note", "text": safe_text(text)})
 
+    def show_form_echo(self, text, *, form_request_id=None):
+        # Form echoes preserve exact question and answer text and tag the form request ID.
+        text = safe_text(text)
+        if not text:
+            return
+        with self.lock:
+            self.end_stream()
+            event = {"type": "note", "text": text}
+            if type(form_request_id) is int:
+                event["form_request_id"] = form_request_id
+            self.emit(event)
+
     def show_reopen(self, conversation, text, reviews):
         # User text is exact. Do not apply the GUI wording changes.
         reopenings = conversation.data.get("reopenings") or []
@@ -187,15 +214,44 @@ class RemoteUI(UI):
                 "max_reviews": conversation.data["max_reviews"],
             })
 
+    def show_mode_change(self, transition):
+        if not transition:
+            return
+        with self.lock:
+            self.end_stream()
+            if transition.get("kind") == "task_to_chat":
+                self.emit({
+                    "type": "mode_change",
+                    "number": transition["number"],
+                    "kind": "task_to_chat",
+                    "after_turn_number": transition["after_turn_number"],
+                    "after_chat_turn": transition["after_chat_turn"],
+                    "previous_status": transition.get("previous_status"),
+                })
+            else:
+                self.emit({
+                    "type": "mode_change",
+                    "number": transition["number"],
+                    "kind": "chat_to_task",
+                    "after_turn_number": transition["after_turn_number"],
+                    "after_chat_turn": transition["after_chat_turn"],
+                    "reviews": transition.get("reviews"),
+                    "max_reviews": transition.get("max_reviews"),
+                    "resume_planned": bool(transition.get("resume_planned")),
+                    "text": safe_text(transition.get("text") or ""),
+                })
+
     def debug_text(self, text):
         # Debug output is exact. Do not apply the GUI wording changes.
         with self.lock:
             self._end_display_stream()
             self.emit({"type": "debug", "text": safe_text(text)})
 
-    def tool_line(self, role, text, *, break_capture=True):
+    def tool_line(self, role, text, *, break_capture=True, tool_id=None):
         with self.lock:
             event = {"type": "activity", "role": role, "text": safe_text(text)}
+            if tool_id is not None:
+                event["tool_id"] = safe_text(tool_id)
             if break_capture:
                 self.end_stream()
                 self.emit(event)
@@ -206,26 +262,34 @@ class RemoteUI(UI):
             else:
                 self.emit(event)
 
-    def stream(self, key, text):
+    def stream(self, key, text, *, tool_id=None):
         with self.lock:
-            if self._stream_key != key:
+            tid = safe_text(tool_id) if tool_id is not None else None
+            stream_key = (key[0], key[1], tid)
+            if self._stream_key != stream_key:
                 if self._stream_key is not None:
                     self.end_stream()
-                self._stream_key = key
+                self._stream_key = stream_key
             text = safe_text(text)
             self._capture_text(key, text)
             self._stream_text.append(text)
-            self.emit({"type": "stream", "role": key[0], "kind": key[1], "text": text}, persist=False)
+            event = {"type": "stream", "role": key[0], "kind": key[1], "text": text}
+            if tid is not None:
+                event["tool_id"] = tid
+            self.emit(event, persist=False)
 
     def _end_display_stream(self):
         if self._stream_key is not None:
-            role, kind = self._stream_key
+            role, kind, tid = self._stream_key
             text = "".join(self._stream_text)
             self._stream_key, self._stream_text = None, []
             # Live chunks are not saved. The journal keeps one record for each block.
             # The GUI replaces its live chunks with this complete block.
             if text:
-                self.emit({"type": "stream", "role": role, "kind": kind, "text": text, "final": True})
+                event = {"type": "stream", "role": role, "kind": kind, "text": text, "final": True}
+                if tid is not None:
+                    event["tool_id"] = tid
+                self.emit(event)
             else:
                 self.emit({"type": "stream_end"}, persist=False)
         if self._deferred_events:
@@ -288,6 +352,7 @@ class RemoteUI(UI):
                 if msg.get("request_id") == request["id"]:
                     value = msg.get("value")
                     cancelled = False
+                    self._last_request_id = request["id"]
                     return value if isinstance(value, dict) else {}
         finally:
             if published is not None:
@@ -308,27 +373,35 @@ class RemoteUI(UI):
         if stopped:
             raise KeyboardInterrupt
 
-    def answered(self, text):
+    def answered(self, text, *, request_id=None, answers=None, action=None):
         """Record the user's answer in the timeline. Mash records answers to agent questions separately."""
-        self.emit({"type": "answered", "text": safe_text(text)})
+        event = {"type": "answered", "text": safe_text(text)}
+        if request_id is not None:
+            event["request_id"] = request_id
+        if answers is not None:
+            event["answers"] = [safe_text(item) for item in answers]
+        if action is not None:
+            event["action"] = action
+        self.emit(event)
 
     def ask(self, prompt):
         while True:
             value = self.request("ask", prompt=safe_text(prompt)).get("text")
             if isinstance(value, str):
-                self.answered(value)
+                self.answered(value, request_id=self._last_request_id)
                 return value
 
-    def choose(self, prompt, choices, cancel=False):
+    def choose(self, prompt, choices, cancel=False, *, form_request_id=None):
+        extra = {"form_request_id": form_request_id} if type(form_request_id) is int else {}
         while True:
             value = self.request("choose", prompt=safe_text(prompt),
-                                 choices=[safe_text(c) for c in choices], cancel=cancel)
+                                 choices=[safe_text(c) for c in choices], cancel=cancel, **extra)
             index = value.get("index")
             if index is None and cancel:
-                self.answered("Cancelled")
+                self.answered("Cancelled", request_id=self._last_request_id)
                 return None
             if type(index) is int and 0 <= index < len(choices):
-                self.answered(choices[index])
+                self.answered(choices[index], request_id=self._last_request_id)
                 return index
 
     def ask_permission(self, role, provider, req, workspace, choices):
@@ -337,14 +410,14 @@ class RemoteUI(UI):
         while True:
             value = self.request("permission", role=role, provider=provider, lines=lines, choices=labels)
             if value.get("yolo") is True:
-                self.answered("Approve all actions (yolo)")
+                self.answered("Approve all actions (yolo)", request_id=self._last_request_id)
                 return "/yolo"
             index = value.get("index")
             if type(index) is int and 0 <= index < len(choices):
-                self.answered(labels[index])
+                self.answered(labels[index], request_id=self._last_request_id)
                 return choices[index]
 
-    def ask_questions(self, role, provider, items, parse, message=None, form=False):
+    def ask_questions(self, role, provider, items, parse, message=None, form=False, *, form_request_id=None):
         values = [""] * len(items)
         # "Change answers" in a provider form asks the same items again. Show
         # the previous answers, so that the user can edit them.
@@ -352,6 +425,8 @@ class RemoteUI(UI):
             values = list(self._previous_form[1])
         self._previous_form = None
         errors = [None] * len(items)
+        prev_req_id = form_request_id if (form and type(form_request_id) is int) else None
+        retry_of_id = None
         while True:
             shown = []
             for item, value, error in zip(items, values, errors):
@@ -361,13 +436,24 @@ class RemoteUI(UI):
                               "multi": bool(q.get("multi")), "other": bool(q.get("other")),
                               "hints": [safe_text(h) for h in item.get("hints", ())],
                               "value": value, "error": error})
+            extra = {}
+            if type(prev_req_id) is int:
+                extra["form_request_id"] = prev_req_id
+            elif type(retry_of_id) is int:
+                extra["retry_of"] = retry_of_id
             answer = self.request("questions", role=role, provider=provider, form=form,
-                                  message=safe_text(message or ""), items=shown)
+                                  message=safe_text(message or ""), items=shown, **extra)
+            req_id = self._last_request_id
             if form and answer.get("action") in {"decline", "cancel"}:
-                self.answered("Declined" if answer["action"] == "decline" else "Cancelled")
-                parse(0, "/" + answer["action"])
+                act = answer["action"]
+                self.answered("Declined" if act == "decline" else "Cancelled", request_id=req_id, action=act)
+                parse(0, "/" + act)
             raw = answer.get("answers")
             if not isinstance(raw, list) or len(raw) != len(items) or not all(isinstance(v, str) for v in raw):
+                if form:
+                    prev_req_id = req_id
+                else:
+                    retry_of_id = req_id
                 continue
             values = raw
             parsed, errors = [], [None] * len(items)
@@ -377,19 +463,32 @@ class RemoteUI(UI):
                 except ValueError as exc:
                     errors[index] = str(exc)
                     parsed.append(None)
+                except Exception:
+                    if form and text.strip() in {"/decline", "/cancel"}:
+                        act = text.strip()[1:]
+                        self.answered("Declined" if act == "decline" else "Cancelled", request_id=req_id, action=act)
+                    raise
             if not any(errors):
-                self.answered("\n".join(self._describe(item["question"], text) for item, text in zip(items, raw)))
+                described = [self._describe_parsed(val, form=form) for val in parsed]
+                self.last_question_request_id = req_id
+                self.answered("\n".join(described), request_id=req_id, answers=described)
                 if form:
                     self._previous_form = (items, list(raw))
                 return parsed
+            if form:
+                prev_req_id = req_id
+            else:
+                retry_of_id = req_id
 
     @staticmethod
-    def _describe(question, raw):
-        options = question.get("options", [])
-        parts = [part.strip() for part in raw.split(",")]
-        if raw and all(part.isdigit() and 1 <= int(part) <= len(options) for part in parts):
-            return ", ".join(options[int(part) - 1] for part in parts)
-        return raw.removeprefix("/other ").strip()
+    def _describe_parsed(value, *, form=False):
+        if form and isinstance(value, tuple) and len(value) == 2:
+            value = value[1]
+        if isinstance(value, dict) and value:
+            value = next(iter(value.values()))
+        if isinstance(value, list):
+            return ", ".join(str(item) for item in value)
+        return "" if value is None else str(value)
 
 
 class Worker:
@@ -551,6 +650,25 @@ class Worker:
                 raise ValueError("Select a reviewer provider.")
             check_provider("reviewer", choice["provider"])
             app.add_reviewer(choice, positive(params.get("reviews")), str(params.get("text") or ""))
+        elif name == "enter_chat":
+            app.enter_chat(str(params.get("text") or ""))
+        elif name == "reinstate_review":
+            from .config import positive
+            choice = clean_choice(params.get("choice"))
+            if not choice["provider"]:
+                raise ValueError("Select a reviewer provider.")
+            check_provider("reviewer", choice["provider"])
+            app.reinstate_review(choice, positive(params.get("reviews")), str(params.get("text") or ""))
+        elif name == "reset_session":
+            c = app.current
+            if not c:
+                raise ValueError("Select a role in an incomplete conversation.")
+            role = params.get("role")
+            if role is None and c.chat:
+                role = "implementer"
+            if role not in ROLES:
+                raise ValueError("Select the implementer or the reviewer.")
+            app.reset_session(role)
         elif name == "run":
             role = params.get("role")
             if role not in ("implementer", "reviewer"):
@@ -625,10 +743,12 @@ class Worker:
             try:
                 with self.run_lock:
                     self.current = None
-                self.set_busy(False)
                 if command_id is not None:
                     # The server accepts the next command after this message.
+                    # Send `done` before `busy: false` so a client reacting to
+                    # `worker {busy: false}` never races with `outstanding`.
                     self.write({"type": "done", "id": command_id})
+                self.set_busy(False)
                 return
             except KeyboardInterrupt:
                 continue

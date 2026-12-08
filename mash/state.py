@@ -82,6 +82,7 @@ class Conversation:
             latest_accepted_logs={r: None for r in ROLES}, pending_finalization=None,
             accepted_turns=[], pending_review_limit_decision=False, completion_reason=None,
             session_prompt_sent={r: False for r in ROLES},
+            prompted_sessions={r: None for r in ROLES},
             provider_sessions={r: None for r in ROLES}, clarify_notes={r: None for r in ROLES},
             ask_user_history=[], resume_pending=[], attempt_id=None, validation_failures=0,
             role_changes=[], replacement_pending=[], user_instructions=[],
@@ -111,7 +112,7 @@ class Conversation:
     def load(cls, directory):
         directory = Path(directory).resolve()
         data = json.loads((directory / "conversation.json").read_text())
-        if not isinstance(data, dict) or data.get("schema_version") not in (1, 2) or data.get("id") != directory.name:
+        if not isinstance(data, dict) or data.get("schema_version") not in (1, 2, 3) or data.get("id") != directory.name:
             raise ValueError("Invalid conversation schema or identifier.")
         if data.get("status") not in {"in_progress", "interrupted", "completed", "aborted"}:
             raise ValueError("Invalid conversation status.")
@@ -130,6 +131,8 @@ class Conversation:
         chat = data["roles"]["reviewer"] is None
         if data["schema_version"] == 2:
             cls._check_chat_fields(data)
+        elif data["schema_version"] == 3:
+            cls._check_schema3_fields(data)
         elif chat:
             raise ValueError("Invalid saved role settings.")
         limit = data["max_reviews"]
@@ -156,6 +159,14 @@ class Conversation:
         notices = data.setdefault("new_session_notice_pending", [])
         if not isinstance(notices, list) or any(role not in ROLES for role in notices):
             raise ValueError("Invalid pending new-session notice role.")
+        resume_err = data.setdefault("resume_error", {r: None for r in ROLES})
+        if (not isinstance(resume_err, dict) or set(resume_err) != set(ROLES)
+                or any(v is not None and not isinstance(v, str) for v in resume_err.values())):
+            raise ValueError("Invalid saved resume error state.")
+        prompted = data.setdefault("prompted_sessions", {r: None for r in ROLES})
+        if (not isinstance(prompted, dict) or set(prompted) != set(ROLES)
+                or any(v is not None and (not isinstance(v, str) or not v.strip()) for v in prompted.values())):
+            raise ValueError("Invalid saved prompted session state.")
         notes = data.setdefault("reopen_notes", {r: None for r in ROLES})
         if (not isinstance(notes, dict) or set(notes) != set(ROLES)
                 or any(v is not None and not isinstance(v, str) for v in notes.values())):
@@ -203,15 +214,26 @@ class Conversation:
         return obj
 
     @staticmethod
-    def _check_chat_fields(data):
+    def _check_delivered_to_sessions(value):
+        return value is None or (
+            isinstance(value, list)
+            and all(isinstance(sid, str) and bool(sid.strip()) for sid in value)
+        )
+
+    @classmethod
+    def _check_chat_fields(cls, data):
         """Check the fields of a conversation that started as a chat (schema 2)."""
         turns = data.get("chat_turns")
         if not isinstance(turns, list):
             raise ValueError("Invalid saved chat turns.")
         for index, turn in enumerate(turns, 1):
+            delivered = turn.get("delivered_session_id") if isinstance(turn, dict) else None
+            delivered_to = turn.get("delivered_to_sessions") if isinstance(turn, dict) else None
             if (not isinstance(turn, dict) or type(turn.get("number")) is not int or turn["number"] != index
                     or turn.get("outcome") not in (None, *CHAT_OUTCOMES)
-                    or (turn.get("outcome") is None and index != len(turns))):
+                    or (turn.get("outcome") is None and index != len(turns))
+                    or (delivered is not None and (not isinstance(delivered, str) or not delivered.strip()))
+                    or not cls._check_delivered_to_sessions(delivered_to)):
                 raise ValueError("Invalid saved chat turn.")
         if not isinstance(data.get("conversions"), list):
             raise ValueError("Invalid saved reviewer additions.")
@@ -226,6 +248,151 @@ class Conversation:
         if not chat and len(data["conversions"]) != 1:
             raise ValueError("Invalid saved reviewer additions.")
 
+    @staticmethod
+    def _check_role_choice(choice):
+        if not isinstance(choice, dict):
+            return False
+        provider = choice.get("provider")
+        if not isinstance(provider, str) or not provider.strip():
+            return False
+        effort = choice.get("effort")
+        if effort is not None and (not isinstance(effort, str) or not effort.strip()):
+            return False
+        choice.setdefault("effort", None)
+        return True
+
+    @classmethod
+    def _check_schema3_fields(cls, data):
+        """Check the fields of a schema 3 conversation (task-to-chat mode)."""
+        if not cls._check_role_choice(data["roles"]["implementer"]):
+            raise ValueError("Invalid saved implementer role.")
+        chat = data["roles"]["reviewer"] is None
+        if not chat and not cls._check_role_choice(data["roles"]["reviewer"]):
+            raise ValueError("Invalid saved reviewer role.")
+        if type(data.get("chat_origin")) is not bool:
+            raise ValueError("Invalid saved chat_origin.")
+        tps = data.get("task_prompt_sent")
+        if (not isinstance(tps, dict) or set(tps) != set(ROLES)
+                or any(type(v) is not bool for v in tps.values())):
+            raise ValueError("Invalid saved task_prompt_sent.")
+        turns = data.get("chat_turns")
+        if not isinstance(turns, list):
+            raise ValueError("Invalid saved chat turns.")
+        prev_after = 0
+        for index, turn in enumerate(turns, 1):
+            after = turn.get("after_turn_number") if isinstance(turn, dict) else None
+            delivered = turn.get("delivered_session_id") if isinstance(turn, dict) else None
+            delivered_to = turn.get("delivered_to_sessions") if isinstance(turn, dict) else None
+            if (not isinstance(turn, dict) or type(turn.get("number")) is not int or turn["number"] != index
+                    or type(after) is not int or after < 0 or after < prev_after
+                    or turn.get("outcome") not in (None, *CHAT_OUTCOMES)
+                    or (turn.get("outcome") is None and index != len(turns))
+                    or (delivered is not None and (not isinstance(delivered, str) or not delivered.strip()))
+                    or not cls._check_delivered_to_sessions(delivered_to)):
+                raise ValueError("Invalid saved chat turn.")
+            prev_after = after
+        handed = data.get("chat_handed_off_through")
+        if (not isinstance(handed, dict) or set(handed) != set(ROLES)
+                or any(type(v) is not int or v < 0 or v > len(turns) for v in handed.values())):
+            raise ValueError("Invalid saved chat_handed_off_through.")
+        if not isinstance(data.get("conversions"), list):
+            raise ValueError("Invalid saved reviewer additions.")
+        for key in ("chat_continue_pending", "review_handoff_pending",
+                    "chat_handoff_pending", "chat_handoff_interrupted"):
+            if type(data.get(key)) is not bool:
+                raise ValueError(f"Invalid saved {key}.")
+        suspended = data.get("suspended_reviewer")
+        if chat:
+            if (data["status"] != "in_progress" or data["turn_phase"] is not None
+                    or data["next_role"] is not None or data["assigned_log_path"] is not None
+                    or data["max_reviews"] is not None or data["pending_review_limit_decision"] is not False
+                    or not cls._check_role_choice(suspended)):
+                raise ValueError("Invalid saved chat state.")
+        else:
+            if type(data["max_reviews"]) is not int or data["max_reviews"] <= 0 or suspended is not None:
+                raise ValueError("Invalid saved task state.")
+        transitions = data.get("mode_transitions")
+        if not isinstance(transitions, list) or not transitions:
+            raise ValueError("Invalid saved mode transitions.")
+        required_t2c = {
+            "number", "kind", "time", "after_turn_number", "after_chat_turn",
+            "paused_reviewer", "previous_status", "previous_completion_reason",
+            "previous_turn_phase", "previous_role", "previous_max_reviews",
+        }
+        required_c2t = {
+            "number", "kind", "time", "after_turn_number", "after_chat_turn",
+            "reviewer", "resume_planned", "reviews", "max_reviews", "text",
+        }
+        c2t_numbers = set()
+        prev_t_turn = 0
+        prev_t_chat = 0
+        for index, item in enumerate(transitions, 1):
+            expected_kind = "task_to_chat" if index % 2 == 1 else "chat_to_task"
+            if (not isinstance(item, dict) or type(item.get("number")) is not int
+                    or item["number"] != index or item.get("kind") != expected_kind
+                    or not isinstance(item.get("time"), str) or not item["time"].strip()
+                    or type(item.get("after_turn_number")) is not int
+                    or item["after_turn_number"] < prev_t_turn
+                    or item["after_turn_number"] > data["turn_number"]
+                    or type(item.get("after_chat_turn")) is not int
+                    or item["after_chat_turn"] < prev_t_chat
+                    or item["after_chat_turn"] > len(turns)):
+                raise ValueError("Invalid saved mode transition.")
+            prev_t_turn = item["after_turn_number"]
+            prev_t_chat = item["after_chat_turn"]
+            if expected_kind == "task_to_chat":
+                if required_t2c - item.keys():
+                    raise ValueError("Invalid saved task_to_chat transition.")
+                prev_status = item["previous_status"]
+                prev_reason = item["previous_completion_reason"]
+                prev_phase = item["previous_turn_phase"]
+                prev_role = item["previous_role"]
+                prev_limit = item["previous_max_reviews"]
+                after_turn = item["after_turn_number"]
+                if (not cls._check_role_choice(item["paused_reviewer"])
+                        or prev_status not in {"completed", "interrupted", "in_progress"}
+                        or (prev_reason is not None and prev_reason not in {"reviewer_approved", "user_accepted_with_blockers"})
+                        or prev_phase not in {None, "running", "accepted"}
+                        or prev_role not in {None, *ROLES}
+                        or type(prev_limit) is not int or prev_limit <= 0):
+                    raise ValueError("Invalid saved task_to_chat transition.")
+                if prev_status == "completed":
+                    if prev_reason is None or prev_phase != "accepted" or prev_role != "reviewer" or after_turn < 1:
+                        raise ValueError("Invalid saved task_to_chat transition.")
+                else:
+                    if prev_reason is not None:
+                        raise ValueError("Invalid saved task_to_chat transition.")
+                    if after_turn == 0:
+                        if prev_phase is not None or prev_role is not None:
+                            raise ValueError("Invalid saved task_to_chat transition.")
+                    else:
+                        if prev_role not in ROLES:
+                            raise ValueError("Invalid saved task_to_chat transition.")
+            else:
+                if required_c2t - item.keys():
+                    raise ValueError("Invalid saved chat_to_task transition.")
+                if (not cls._check_role_choice(item["reviewer"])
+                        or type(item["resume_planned"]) is not bool
+                        or type(item["reviews"]) is not int or item["reviews"] <= 0
+                        or type(item["max_reviews"]) is not int or item["max_reviews"] <= 0
+                        or not isinstance(item["text"], str)):
+                    raise ValueError("Invalid saved chat_to_task transition.")
+                c2t_numbers.add(index)
+        expected_last = "task_to_chat" if chat else "chat_to_task"
+        if transitions[-1]["kind"] != expected_last:
+            raise ValueError("Saved mode transitions do not match conversation mode.")
+        rp = data.get("reinstate_pending")
+        if not isinstance(rp, dict) or set(rp) != set(ROLES):
+            raise ValueError("Invalid saved reinstate_pending.")
+        for items in rp.values():
+            if not isinstance(items, list):
+                raise ValueError("Invalid saved reinstate_pending.")
+            prev_n = 0
+            for n in items:
+                if type(n) is not int or n <= prev_n or n not in c2t_numbers:
+                    raise ValueError("Invalid saved reinstate_pending.")
+                prev_n = n
+
     @property
     def chat(self):
         """True for a conversation without a reviewer: one agent and no protocol logs."""
@@ -234,7 +401,19 @@ class Conversation:
     @property
     def chat_origin(self):
         """True for a conversation that started as a chat, also after a reviewer was added."""
+        if self.data.get("schema_version") == 3:
+            return bool(self.data.get("chat_origin"))
         return self.data.get("schema_version") == 2
+
+    @property
+    def has_task_to_chat(self):
+        """True once this conversation has paused its reviewer to enter chat mode."""
+        return any(t.get("kind") == "task_to_chat" for t in (self.data.get("mode_transitions") or []))
+
+    @property
+    def task_derived_chat(self):
+        """True while in chat mode after at least one task-to-chat transition."""
+        return self.chat and self.has_task_to_chat
 
     @property
     def chat_running(self):
@@ -337,11 +516,15 @@ class Conversation:
         for role in ROLES:
             d["provider_sessions"][role] = None
             d["session_prompt_sent"][role] = False
+            d.setdefault("prompted_sessions", {r: None for r in ROLES})[role] = None
+            if "task_prompt_sent" in d:
+                d["task_prompt_sent"][role] = False
         d["exchange_migration_pending"] = list(ROLES)
         try:
             self.save()
         except BaseException:
-            self.data = before
+            if not self._saved_as(d):
+                self.data = before
             raise
         self.notice("Migrated log paths to the workspace exchange. Each role will use a new provider session.")
 
@@ -480,7 +663,8 @@ class Conversation:
         try:
             self.save()
         except BaseException:
-            self.data = before
+            if not self._saved_as(d):
+                self.data = before
             raise
         return True
 
@@ -525,10 +709,15 @@ class Conversation:
         if d["current_role"] == "implementer" and d.get("review_handoff_pending"):
             # The first accepted implementation log ends the chat handoff.
             d["review_handoff_pending"] = False
+        if d.get("schema_version") == 3:
+            accepted_role = d["current_role"]
+            d["chat_handed_off_through"][accepted_role] = len(d.get("chat_turns") or [])
+            d["reinstate_pending"][accepted_role] = []
         try:
             self.save()
         except BaseException:
-            self.data = before
+            if not self._saved_as(d):
+                self.data = before
             raise
 
         if pending.get("digest"):
@@ -539,6 +728,8 @@ class Conversation:
     def recover(self):
         if self.chat:
             self.recover_chat()
+            if self.data["accepted_turns"] or (self.task_derived_chat and self.data.get("exchange_layout_version")):
+                self.sync_exchange()
             return
         if self.data["turn_phase"] == "finalizing":
             self.finalize()
@@ -569,7 +760,8 @@ class Conversation:
         regular_file(path, missing=True)
         atomic_write(path, text.encode("utf-8"))
         before = copy.deepcopy(d)
-        d["chat_turns"].append(dict(number=number, outcome=None, started_at=now(), ended_at=None))
+        d["chat_turns"].append(dict(number=number, after_turn_number=d["turn_number"],
+                                    outcome=None, started_at=now(), ended_at=None))
         d["current_role"] = "implementer"
         try:
             self.save()
@@ -580,7 +772,7 @@ class Conversation:
         self.event("chat_message", number=number)
         return number
 
-    def end_chat_turn(self, number, outcome, reply):
+    def end_chat_turn(self, number, outcome, reply, *, delivered_session_id=None, delivered_transcript_turns=None):
         """Save the reply and the outcome of the active chat turn."""
         if outcome not in CHAT_OUTCOMES:
             raise ValueError("Unknown chat outcome.")
@@ -591,10 +783,24 @@ class Conversation:
         path = self.chat_path(number, "reply")
         regular_file(path, missing=True)
         atomic_write(path, (reply or "").encode("utf-8"))
-        turn.update(outcome=outcome, ended_at=now())
+        turn.update(outcome=outcome, ended_at=now(), delivered_session_id=delivered_session_id)
+        if delivered_session_id and delivered_transcript_turns:
+            delivered_set = set(delivered_transcript_turns)
+            for earlier in d["chat_turns"]:
+                if earlier["number"] < number and earlier["number"] in delivered_set:
+                    sessions = earlier.setdefault("delivered_to_sessions", [])
+                    if delivered_session_id not in sessions:
+                        sessions.append(delivered_session_id)
         d["chat_continue_pending"] = outcome != "replied"
-        if outcome == "replied" and "implementer" in d.get("replacement_pending", []):
-            d["replacement_pending"].remove("implementer")
+        if outcome == "replied":
+            if "implementer" in d.get("replacement_pending", []):
+                d["replacement_pending"].remove("implementer")
+            if "chat_handoff_pending" in d:
+                d["chat_handoff_pending"] = False
+            if "chat_handoff_interrupted" in d:
+                d["chat_handoff_interrupted"] = False
+            d.setdefault("reopen_notes", {r: None for r in ROLES})["implementer"] = None
+            d["clarify_notes"]["implementer"] = None
         self.save()
         self.event("chat_reply", number=number, outcome=outcome)
 
@@ -612,6 +818,7 @@ class Conversation:
         out = []
         for turn in self.data.get("chat_turns") or []:
             record = dict(turn)
+            record.setdefault("after_turn_number", 0)
             for kind in ("message", "reply"):
                 path = self.chat_path(turn["number"], kind)
                 try:
@@ -622,13 +829,15 @@ class Conversation:
         return out
 
     def add_reviewer(self, choice, reviews, text=""):
-        """Make a chat a normal implementer-reviewer task. Start no turn.
+        """Make a pure initial schema-2 chat a normal implementer-reviewer task. Start no turn.
 
         The implementer session stays. Its next turn gets the implementer role
         prompt and the handoff block until mash accepts an implementation log.
         """
         if not self.chat:
             raise ValueError("This conversation already has a reviewer.")
+        if self.data.get("schema_version") != 2 or self.has_task_to_chat:
+            raise ValueError("This chat came from a task. Use reinstate_review to bring back the reviewer.")
         if self.chat_running:
             raise ValueError("A chat turn is active. Wait for the reply, or stop the turn.")
         if not self.data["chat_turns"]:
@@ -657,6 +866,293 @@ class Conversation:
             raise
         self.event("reviewer_added", **d["conversions"][-1])
 
+    def enter_chat(self):
+        """Pause the reviewer and switch this task conversation to single-agent chat mode."""
+        if self.chat:
+            raise ValueError("This conversation is already in chat mode.")
+        if self.data["status"] == "aborted":
+            raise ValueError("An aborted conversation cannot switch to chat mode.")
+        if self.data["status"] not in {"completed", "interrupted", "in_progress"}:
+            raise ValueError("This conversation state does not permit switching to chat mode.")
+        if self.data["turn_phase"] == "finalizing":
+            raise ValueError("Finish saved log acceptance before switching to chat mode.")
+        if self.data["status"] == "completed":
+            fd = os.open(self.directory / "reopen.lock",
+                         os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                return self._enter_chat_locked(locked_completed=True)
+            finally:
+                os.close(fd)
+        return self._enter_chat_locked(locked_completed=False)
+
+    def _emit_mode_transition(self, transition):
+        payload = {k: v for k, v in transition.items() if k != "kind"}
+        payload["transition"] = transition["kind"]
+        self.event("mode_transition", **payload)
+
+    def _enter_chat_locked(self, *, locked_completed):
+        if locked_completed:
+            saved = Conversation.load(self.directory).data
+            if saved["status"] == "completed":
+                changed = saved["updated_at"] != self.data["updated_at"]
+                self.data = saved
+                if changed:
+                    self.notice("The conversation changed in another mash process. Mash continues from the saved state.")
+            else:
+                raise ValueError("Another mash process continued this conversation. "
+                                 "Use /resume in this process to select it after that process stops.")
+        d = self.data
+        if self.chat:
+            raise ValueError("This conversation is already in chat mode.")
+        if d["status"] == "aborted" or d["status"] not in {"completed", "interrupted", "in_progress"}:
+            raise ValueError("This conversation state does not permit switching to chat mode.")
+        if d["turn_phase"] == "finalizing":
+            raise ValueError("Finish saved log acceptance before switching to chat mode.")
+        if not d.get("exchange_layout_version"):
+            self.migrate_exchange()
+            self.notice("Legacy sessions were reset during exchange migration. "
+                        "Chat will start a fresh implementer session with the migrated accepted logs.")
+        elif d["accepted_turns"]:
+            self.sync_exchange()
+        ensure_directory(self.directory / "chat")
+        d = self.data
+        before = copy.deepcopy(d)
+        prev_schema = d["schema_version"]
+        prev_status = d["status"]
+        prev_completion_reason = d["completion_reason"]
+        prev_turn_phase = d["turn_phase"]
+        prev_max_reviews = d["max_reviews"]
+        interrupted = (prev_status == "interrupted" or prev_turn_phase == "running"
+                       or d["previous_outcome"] in {"interrupted", "failed", "invalid_log"})
+        prev_role = d["current_role"] if prev_turn_phase == "running" else d["previous_role"]
+        if prev_schema != 3:
+            d["chat_origin"] = (prev_schema == 2)
+            if prev_schema == 1:
+                d["task_prompt_sent"] = {r: bool(d["session_prompt_sent"][r]) for r in ROLES}
+                d["chat_handed_off_through"] = {r: 0 for r in ROLES}
+                d.setdefault("chat_turns", [])
+                d.setdefault("conversions", [])
+            else:
+                review_handoff = bool(d.get("review_handoff_pending"))
+                d["task_prompt_sent"] = {
+                    "implementer": bool(d["session_prompt_sent"]["implementer"] and not review_handoff),
+                    "reviewer": bool(d["session_prompt_sent"]["reviewer"]),
+                }
+                conversions = d.get("conversions") or []
+                conv_turns = conversions[0]["chat_turns"] if conversions else 0
+                d["chat_handed_off_through"] = {
+                    "implementer": conv_turns if (conversions and not review_handoff) else 0,
+                    "reviewer": conv_turns if (conversions and self.review_count > 0) else 0,
+                }
+                for entry in d.setdefault("chat_turns", []):
+                    entry.setdefault("after_turn_number", 0)
+            d.setdefault("reinstate_pending", {r: [] for r in ROLES})
+            d.setdefault("mode_transitions", [])
+            d["schema_version"] = 3
+        paused_reviewer = copy.deepcopy(d["roles"]["reviewer"])
+        d["suspended_reviewer"] = paused_reviewer
+        d["roles"]["reviewer"] = None
+        d.setdefault("resume_error", {r: None for r in ROLES})["reviewer"] = None
+        d.update(
+            status="in_progress",
+            completion_reason=None,
+            next_role=None,
+            current_role=None,
+            turn_phase=None,
+            assigned_log_path=None,
+            attempt_id=None,
+            pending_review_limit_decision=False,
+            max_reviews=None,
+            resume_pending=[],
+            review_handoff_pending=False,
+            chat_handoff_pending=True,
+            chat_handoff_interrupted=interrupted,
+            chat_continue_pending=bool(interrupted and prev_role == "implementer"),
+        )
+        d.pop("assigned_log_stamp", None)
+        transition = dict(
+            number=len(d["mode_transitions"]) + 1,
+            kind="task_to_chat",
+            time=now(),
+            after_turn_number=d["turn_number"],
+            after_chat_turn=len(d["chat_turns"]),
+            paused_reviewer=copy.deepcopy(paused_reviewer),
+            previous_status=prev_status,
+            previous_completion_reason=prev_completion_reason,
+            previous_turn_phase=prev_turn_phase,
+            previous_role=prev_role,
+            previous_max_reviews=prev_max_reviews,
+        )
+        d["mode_transitions"].append(transition)
+        try:
+            self.save()
+        except BaseException:
+            if not self._saved_as(d):
+                self.data = before
+                raise
+            try:
+                self._emit_mode_transition(transition)
+            except OSError:
+                pass
+            raise
+        try:
+            self._emit_mode_transition(transition)
+        except OSError as exc:
+            self.notices.append(f"Saved the mode change, but cannot write the event log: {exc}")
+        return transition
+
+    def reinstate_review(self, choice, reviews, text=""):
+        """Bring back (or add) a reviewer and resume the two-role loop. Start no turn."""
+        if not self.chat:
+            raise ValueError("This conversation already has a reviewer.")
+        if self.chat_running:
+            raise ValueError("A chat turn is active. Wait for the reply, or stop the turn.")
+        if not isinstance(choice, dict) or not choice.get("provider"):
+            raise ValueError("Select a reviewer provider.")
+        if type(reviews) is not int or reviews <= 0:
+            raise ValueError("Enter a positive integer.")
+        if self.data.get("schema_version") == 2 and not self.has_task_to_chat:
+            self.add_reviewer(choice, reviews, text)
+            return None
+        d = self.data
+        transitions = d.get("mode_transitions") or []
+        latest_t2c = next((t for t in reversed(transitions) if t.get("kind") == "task_to_chat"), None)
+        if latest_t2c is None:
+            raise ValueError("Cannot reinstate the review loop without a paused task record.")
+        phase_chat_turns = len(d.get("chat_turns") or []) - latest_t2c["after_chat_turn"]
+        text = (text or "").strip()
+        if phase_chat_turns == 0 and latest_t2c.get("previous_status") == "completed" and not text:
+            raise ValueError("Enter follow-up instructions when reinstating a completed task with no chat messages.")
+        before = copy.deepcopy(d)
+        reviewer = {key: choice.get(key) or None for key in ("provider", "model", "effort")}
+        suspended = d.get("suspended_reviewer")
+        same_reviewer = (
+            suspended is not None
+            and all((suspended.get(k) or None) == reviewer[k] for k in ("provider", "model", "effort"))
+        )
+        resume_planned = bool(same_reviewer and d["provider_sessions"].get("reviewer"))
+        if not same_reviewer:
+            if suspended is not None:
+                d.setdefault("role_changes", []).append({
+                    "time": now(),
+                    "role": "reviewer",
+                    "turn_number": d["turn_number"],
+                    "from": copy.deepcopy(suspended),
+                    "to": copy.deepcopy(reviewer),
+                    "previous_session_id": d["provider_sessions"]["reviewer"],
+                })
+            d["provider_sessions"]["reviewer"] = None
+            d["session_prompt_sent"]["reviewer"] = False
+            d.setdefault("prompted_sessions", {r: None for r in ROLES})["reviewer"] = None
+            d["task_prompt_sent"]["reviewer"] = False
+            d.setdefault("resume_error", {r: None for r in ROLES})["reviewer"] = None
+            d.setdefault("grok_permission_sessions", {}).pop("reviewer", None)
+            grants = d.setdefault("grok_persistent_grants", [])
+            if "reviewer" in grants:
+                grants.remove("reviewer")
+            pending = d.setdefault("replacement_pending", [])
+            if "reviewer" not in pending:
+                pending.append("reviewer")
+        elif not resume_planned:
+            d["provider_sessions"]["reviewer"] = None
+            d["session_prompt_sent"]["reviewer"] = False
+            d.setdefault("prompted_sessions", {r: None for r in ROLES})["reviewer"] = None
+            d["task_prompt_sent"]["reviewer"] = False
+        d["roles"]["reviewer"] = reviewer
+        d["suspended_reviewer"] = None
+        new_max_reviews = self.review_count + reviews
+        d.update(
+            max_reviews=new_max_reviews,
+            status="in_progress",
+            completion_reason=None,
+            next_role="implementer",
+            current_role=None,
+            turn_phase=None,
+            assigned_log_path=None,
+            attempt_id=None,
+            pending_review_limit_decision=False,
+            chat_handoff_pending=False,
+            chat_handoff_interrupted=False,
+            chat_continue_pending=False,
+            review_handoff_pending=True,
+        )
+        number = len(d["mode_transitions"]) + 1
+        for role in ROLES:
+            d["reinstate_pending"][role].append(number)
+        if text:
+            d.setdefault("user_instructions", []).append({"role": "both", "text": text})
+        transition = dict(
+            number=number,
+            kind="chat_to_task",
+            time=now(),
+            after_turn_number=d["turn_number"],
+            after_chat_turn=len(d["chat_turns"]),
+            reviewer=copy.deepcopy(reviewer),
+            resume_planned=resume_planned,
+            reviews=reviews,
+            max_reviews=new_max_reviews,
+            text=text,
+        )
+        d["mode_transitions"].append(transition)
+        try:
+            self.save()
+        except BaseException:
+            if not self._saved_as(d):
+                self.data = before
+                raise
+            try:
+                self._emit_mode_transition(transition)
+            except OSError:
+                pass
+            raise
+        try:
+            self._emit_mode_transition(transition)
+        except OSError as exc:
+            self.notices.append(f"Saved the mode change, but cannot write the event log: {exc}")
+        return transition
+
+    def reset_session(self, role):
+        """Clear the saved provider session for `role` while keeping its provider, model, and effort."""
+        if not self.incomplete or role not in ROLES:
+            raise ValueError("Select a role in an incomplete conversation.")
+        if self.chat and role != "implementer":
+            raise ValueError("A chat has no reviewer.")
+        if self.chat_running:
+            raise ValueError("A chat turn is active. Wait for the reply, or stop the turn.")
+        if self.data["turn_phase"] == "finalizing":
+            raise ValueError("Finish pending log acceptance before resetting a session.")
+        d = self.data
+        before = copy.deepcopy(d)
+        d["provider_sessions"][role] = None
+        d["session_prompt_sent"][role] = False
+        d.setdefault("prompted_sessions", {r: None for r in ROLES})[role] = None
+        if "task_prompt_sent" in d:
+            d["task_prompt_sent"][role] = False
+        d.setdefault("resume_error", {r: None for r in ROLES})[role] = None
+        d.setdefault("grok_permission_sessions", {}).pop(role, None)
+        grants = d.setdefault("grok_persistent_grants", [])
+        if role in grants:
+            grants.remove(role)
+        notices = d.setdefault("new_session_notice_pending", [])
+        if role not in notices:
+            notices.append(role)
+        try:
+            self.save()
+        except BaseException:
+            if not self._saved_as(d):
+                self.data = before
+                raise
+            try:
+                self.event("session_reset", role=role)
+            except OSError:
+                pass
+            raise
+        try:
+            self.event("session_reset", role=role)
+        except OSError as exc:
+            self.notices.append(f"Saved the session reset, but cannot write the event log: {exc}")
+
     def set_review_limit(self, limit):
         if type(limit) is not int or limit <= 0:
             raise ValueError("Enter a positive integer.")
@@ -673,7 +1169,8 @@ class Conversation:
         try:
             self.save()
         except BaseException:
-            self.data = before
+            if not self._saved_as(self.data):
+                self.data = before
             raise
 
     def change_role(self, role, choice):
@@ -698,13 +1195,18 @@ class Conversation:
         self.data["roles"][role] = copy.deepcopy(choice)
         self.data["provider_sessions"][role] = None
         self.data["session_prompt_sent"][role] = False
+        self.data.setdefault("prompted_sessions", {r: None for r in ROLES})[role] = None
+        if "task_prompt_sent" in self.data:
+            self.data["task_prompt_sent"][role] = False
+        self.data.setdefault("resume_error", {r: None for r in ROLES})[role] = None
         pending = self.data.setdefault("replacement_pending", [])
         if role not in pending:
             pending.append(role)
         try:
             self.save()
         except BaseException:
-            self.data = before
+            if not self._saved_as(self.data):
+                self.data = before
             raise
         return True
 

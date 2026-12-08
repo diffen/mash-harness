@@ -21,6 +21,7 @@ const promptIds = new Map<string, number[]>();
 let nextId = 1;
 let stops = 0;
 let badge = 0;
+let pendingStops = new Set<string>();
 
 function snapshot(state: State): Snapshot {
   const summaries: Snapshot["summaries"] = {};
@@ -125,7 +126,8 @@ function update(state: State, prev: State) {
   if (state.workers === prev.workers && state.conversations === prev.conversations && state.views === prev.views) return;
   const before = snapshot(prev);
   const after = snapshot(state);
-  const { notices, stopped, completed, inputRequests } = detect(before, after);
+  const { notices, stopped, completed, inputRequests, pendingStops: nextPending } = detect(before, after, pendingStops);
+  pendingStops = nextPending;
   let shouldCompletionChime = false;
   for (const summary of completed) {
     const key = completionKey(summary);

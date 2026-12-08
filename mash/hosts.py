@@ -15,6 +15,7 @@ selects. There is no fallback host mode and no fallback permission mode.
 from __future__ import annotations
 
 import json
+import re
 import shlex
 import os
 import time
@@ -56,7 +57,144 @@ class HostStartError(RuntimeError):
 
 
 class HostResumeError(HostStartError):
-    """Resume failed after finding the session. Do not replace it."""
+    """Resume failed after finding the session or without confirming unavailability. Do not replace it."""
+
+
+class SessionUnavailableError(HostStartError):
+    """The provider confirmed that the saved session does not exist."""
+
+
+_SESSION_NOT_FOUND_CODES = frozenset({
+    "session_not_found",
+    "thread_not_found",
+    "conversation_not_found",
+})
+_SESSION_NOT_FOUND_EXACT_MSG_RE = re.compile(
+    r"^(?:"
+    r"no\s+such\s+(?:session|thread|conversation)"
+    r"|(?:session|thread|conversation)(?:\s+id)?\s+"
+    r"(?:not\s+found|does\s+not\s+exist|was\s+not\s+found|is\s+not\s+found|expired|has\s+expired)"
+    r"|unknown\s+(?:session|sessionid|session_id|thread|threadid|thread_id|conversation)(?:\s+id)?"
+    r")$",
+    re.IGNORECASE,
+)
+_NAMED_SESSION_NOT_FOUND_RES = (
+    re.compile(
+        r"^no\s+rollout\s+found\s+for\s+thread(?:\s+id)?\s*[:=]?\s*['\"`]?([^\s'\"`]+)['\"`]?$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^no\s+conversation\s+found\s+with\s+session\s+id\s*[:=]?\s*['\"`]?([^\s'\"`]+)['\"`]?$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^no\s+such\s+(?:session|thread|conversation)(?:\s+id)?\s*[:=]?\s*['\"`]?([^\s'\"`]+)['\"`]?$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^(?:session|thread|conversation)(?:\s+id)?\s*[:=]?\s*['\"`]?([^\s'\"`]+)['\"`]?\s+"
+        r"(?:not\s+found|does\s+not\s+exist|was\s+not\s+found|is\s+not\s+found|expired|has\s+expired)$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^(?:session|thread|conversation)(?:\s+id)?\s+"
+        r"(?:not\s+found|does\s+not\s+exist|was\s+not\s+found|is\s+not\s+found|expired|has\s+expired)"
+        r"\s*[:=]\s*['\"`]?([^\s'\"`]+)['\"`]?$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^unknown\s+(?:session|sessionid|session_id|thread|threadid|thread_id|conversation)"
+        r"(?:\s+id)?\s*[:=]\s*['\"`]?([^\s'\"`]+)['\"`]?$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^unknown\s+(?:session|sessionid|session_id|thread|threadid|thread_id|conversation)"
+        r"\s+id\s+['\"`]?([^\s'\"`]+)['\"`]?$",
+        re.IGNORECASE,
+    ),
+)
+
+
+def _normalize_error_message(text: str, session_id: str | None) -> str:
+    msg = " ".join(text.strip().split())
+    if msg and not (session_id and msg.endswith(session_id)):
+        msg = msg.rstrip(".!")
+    return msg
+
+
+def _extract_named_missing_session_id(msg: str) -> str | None:
+    for pattern in _NAMED_SESSION_NOT_FOUND_RES:
+        m = pattern.match(msg)
+        if m:
+            return m.group(1)
+    return None
+
+
+def is_session_not_found(error: Any, session_id: str | None = None, *,
+                         allow_acp_resource_not_found: bool = False) -> bool:
+    """Return True only when a provider RPC error explicitly confirms the requested session is missing."""
+    codes: list[str] = []
+    messages: list[str] = []
+    explicit_ids: list[str] = []
+    if isinstance(error, dict):
+        data = error.get("data")
+        if error.get("code") is not None:
+            codes.append(str(error["code"]).strip().lower())
+        if isinstance(error.get("message"), str) and error["message"].strip():
+            messages.append(error["message"])
+        if isinstance(data, dict):
+            if data.get("code") is not None:
+                codes.append(str(data["code"]).strip().lower())
+            for k in ("message", "error", "reason"):
+                if isinstance(data.get(k), str) and data[k].strip():
+                    messages.append(data[k])
+            for k in ("session_id", "sessionId", "thread_id", "threadId", "conversation_id", "conversationId"):
+                val = data.get(k)
+                if isinstance(val, str) and val.strip():
+                    explicit_ids.append(val.strip())
+        elif isinstance(data, str) and data.strip():
+            messages.append(data)
+    elif error is not None:
+        text = str(error).strip()
+        if text:
+            messages.append(text)
+
+    if session_id and any(eid != session_id for eid in explicit_ids):
+        return False
+
+    norm_messages = [_normalize_error_message(m, session_id) for m in messages]
+    named_ids = [nid for m in norm_messages if (nid := _extract_named_missing_session_id(m)) is not None]
+    if named_ids:
+        if not session_id:
+            return False
+        if any(nid != session_id for nid in named_ids):
+            return False
+        return True
+
+    if any(code in _SESSION_NOT_FOUND_CODES for code in codes):
+        return True
+
+    if (allow_acp_resource_not_found and session_id
+            and isinstance(error, dict) and error.get("code") == -32002
+            and isinstance(error.get("data"), dict)
+            and error["data"].get("sessionId") == session_id):
+        return True
+
+    return any(_SESSION_NOT_FOUND_EXACT_MSG_RE.match(m) is not None for m in norm_messages)
+
+
+_CLAUDE_MISSING_SESSION_RE = re.compile(
+    r"^no\s+conversation\s+found\s+with\s+session\s+id\s*[:=]\s*['\"`]?([^\s'\"`]+)['\"`]?$",
+    re.IGNORECASE,
+)
+
+
+def _is_claude_missing_session(error: Any, session_id: str | None) -> bool:
+    if not session_id or not isinstance(error, str):
+        return False
+    msg = _normalize_error_message(error, session_id)
+    match = _CLAUDE_MISSING_SESSION_RE.match(msg)
+    return bool(match and match.group(1) == session_id)
 
 
 def _is_server_request(msg: dict[str, Any]) -> bool:
@@ -103,6 +241,7 @@ class Host:
         # not send a distinct cancelled event.
         self.cancel_requested = False
         self._turn_in_flight = False
+        self.turn_accepted = False
         self._waiting_req: Req | None = None
         self.resolved_model: str | None = None
 
@@ -205,6 +344,9 @@ class ClaudeHost(Host):
         self.add_history_root = add_history_root
         self.extra_args = extra_args or []
         self._interrupts = 0
+        self.resume_requested: str | None = None
+        self.resume_confirmed = False
+        self.session_mismatch = False
 
     def build_args(self, resume: str | None = None) -> list[str]:
         args = [which_or_raise("claude"), "-p",
@@ -226,6 +368,8 @@ class ClaudeHost(Host):
 
     def start(self, resume: str | None = None) -> dict[str, Any]:
         self.resume_requested = resume
+        self.resume_confirmed = False
+        self.session_mismatch = False
         self._spawn(self.build_args(resume), self.scene.workspace)
         time.sleep(0.4)
         if not self.alive:
@@ -314,9 +458,16 @@ class ClaudeHost(Host):
                 continue
             sid = msg.get("session_id")
             if isinstance(sid, str) and sid:
+                if getattr(self, "resume_requested", None) and sid != self.resume_requested:
+                    self.session_mismatch = True
+                    self._turn_in_flight = False
+                    return False
                 self.session_id = sid
+                if getattr(self, "resume_requested", None) and sid == self.resume_requested:
+                    self.resume_confirmed = True
             kind = str(msg.get("type") or "")
             if kind in CLAUDE_CONTROL_TYPES:
+                self.turn_accepted = True
                 _, rid, subtype = claude_control_parts(msg)
                 if subtype == "can_use_tool":
                     self.proc.send_line({
@@ -327,7 +478,14 @@ class ClaudeHost(Host):
                     })
                 else:
                     send_claude_control_error(self.proc, rid, subtype)
+            elif kind in {"assistant", "stream_event"}:
+                self.turn_accepted = True
             elif kind == "result":
+                if getattr(self, "resume_requested", None) and not getattr(self, "resume_confirmed", False):
+                    self._turn_in_flight = False
+                    return False
+                if (msg.get("num_turns") or 0) > 0 or not msg.get("is_error"):
+                    self.turn_accepted = True
                 self._turn_in_flight = False
                 return self.alive
         return False
@@ -340,6 +498,7 @@ class ClaudeHost(Host):
         self._pending = []
         self._waiting_req = None
         self.cancel_requested = False
+        self.turn_accepted = False
         try:
             self.proc.send_line({
                 "type": "user",
@@ -374,31 +533,70 @@ class ClaudeHost(Host):
                 label = f"{kind}/{subtype}" if subtype else kind
                 self._log(label)
                 sid = msg.get("session_id")
+                if kind == "result":
+                    turn.terminal = msg
+                    turn.status = self._classify(msg)
+                    if (getattr(self, "resume_requested", None) and turn.status == FAILED
+                            and msg.get("num_turns") == 0
+                            and any(_is_claude_missing_session(error, self.resume_requested)
+                                    for error in msg.get("errors", []))):
+                        turn.status = "session_unavailable"
+                        self._turn_in_flight = False
+                        break
+                    if isinstance(sid, str) and sid:
+                        if getattr(self, "resume_requested", None) and sid != self.resume_requested:
+                            self.session_mismatch = True
+                            turn.status = "session_mismatch"
+                            turn.errors.append(
+                                f"Claude returned session ID {sid}; mash requested {self.resume_requested}."
+                            )
+                            self._turn_in_flight = False
+                            break
+                        self.session_id = sid
+                        turn.session_id = sid
+                        if getattr(self, "resume_requested", None) and sid == self.resume_requested:
+                            self.resume_confirmed = True
+                    if getattr(self, "resume_requested", None) and not getattr(self, "resume_confirmed", False):
+                        if turn.status == COMPLETED:
+                            turn.status = FAILED
+                            turn.errors.append(
+                                f"Claude did not confirm resumed session ID {self.resume_requested}."
+                            )
+                        self._turn_in_flight = False
+                        break
+                    if self.cancel_requested:
+                        turn.status = CANCELLED
+                    if (msg.get("num_turns") or 0) > 0 or not msg.get("is_error"):
+                        self.turn_accepted = True
+                    self._turn_in_flight = False
+                    break
                 if isinstance(sid, str) and sid:
+                    if getattr(self, "resume_requested", None) and sid != self.resume_requested:
+                        self.session_mismatch = True
+                        turn.status = "session_mismatch"
+                        turn.errors.append(
+                            f"Claude returned session ID {sid}; mash requested {self.resume_requested}."
+                        )
+                        self._turn_in_flight = False
+                        break
                     self.session_id = sid
                     turn.session_id = sid
+                    if getattr(self, "resume_requested", None) and sid == self.resume_requested:
+                        self.resume_confirmed = True
                 if kind == "system" and subtype == "init":
                     self.start_info.setdefault("init", msg)
                     self.check_effort(msg.get("effort"))
                     if msg.get("model"):
                         self.resolved_model = str(msg["model"])
                 elif kind in CLAUDE_CONTROL_TYPES:
+                    self.turn_accepted = True
                     self._on_control(msg, policy, turn)
                 elif kind == "assistant":
+                    self.turn_accepted = True
                     self._on_assistant(msg, turn)
                 elif kind == "stream_event":
+                    self.turn_accepted = True
                     turn.tool_events += 0
-                elif kind == "result":
-                    turn.terminal = msg
-                    turn.status = self._classify(msg)
-                    if (getattr(self, "resume_requested", None) and msg.get("num_turns") == 0
-                            and any(str(error).startswith("No conversation found with session ID:")
-                                    for error in msg.get("errors", []))):
-                        turn.status = "session_unavailable"
-                    if self.cancel_requested:
-                        turn.status = CANCELLED
-                    self._turn_in_flight = False
-                    break
             return turn
         finally:
             turn.ended = time.time()
@@ -573,10 +771,14 @@ class CodexHost(Host):
         if started is None:
             raise HostStartError(f"codex {method} produced no result")
         if "error" in started:
+            if resume and is_session_not_found(started["error"], session_id=resume):
+                raise SessionUnavailableError(f"codex {method} error: {started['error']}")
             raise HostStartError(f"codex {method} error: {started['error']}")
         thread = (started.get("result") or {}).get("thread") or {}
         self.check_effort((started.get("result") or {}).get("reasoningEffort"))
         self.session_id = thread.get("id")
+        if resume and self.session_id and self.session_id != resume:
+            raise HostResumeError(f"Codex returned session ID {self.session_id}; mash requested {resume}.")
         self.model = thread.get("model") or self.model
         self.resolved_model = thread.get("model") or self.model
         self.start_info = {
@@ -700,6 +902,7 @@ class CodexHost(Host):
                 turn_id = ((msg.get("result") or {}).get("turn") or {}).get("id")
                 if isinstance(turn_id, str) and turn_id:
                     self.turn_id = turn_id
+                    self.turn_accepted = True
                     self.rpc.request("turn/interrupt",
                                      {"threadId": self.session_id, "turnId": self.turn_id},
                                      jsonrpc=False)
@@ -745,6 +948,7 @@ class CodexHost(Host):
         self._pending = []
         self._waiting_req = None
         self.cancel_requested = False
+        self.turn_accepted = False
         self._seen_questions = set()
         self._steered = set()
         self._active_commands.clear()
@@ -785,6 +989,7 @@ class CodexHost(Host):
                         self._turn_in_flight = False
                         break
                     self.turn_id = turn.turn_id = turn_id
+                    self.turn_accepted = True
                     self._log("turn/start:result")
                     continue
                 if msg.get("id") == start_id and "error" in msg:
@@ -1080,10 +1285,28 @@ class GrokHost(Host):
             method = "session/new"
         sess_id = self.rpc.request(method, params)
         started = self._await_result(sess_id, 120)
-        if started is None or "error" in (started or {}):
+        if started is None:
             raise HostStartError(f"grok {method} failed: {started}")
-        result = started.get("result") or {}
-        self.session_id = result.get("sessionId") or resume
+        if "error" in started:
+            if resume and is_session_not_found(started["error"], session_id=resume,
+                                               allow_acp_resource_not_found=True):
+                raise SessionUnavailableError(f"grok {method} failed: {started}")
+            raise HostStartError(f"grok {method} failed: {started}")
+        if "result" not in started or not isinstance(started["result"], dict):
+            if resume:
+                raise HostResumeError(f"Grok {method} returned an invalid result for {resume}: {started}")
+            raise HostStartError(f"grok {method} failed: {started}")
+        result = started["result"]
+        reported_id = result.get("sessionId")
+        if resume:
+            if reported_id is not None:
+                if not isinstance(reported_id, str) or reported_id != resume:
+                    raise HostResumeError(f"Grok returned session ID {reported_id!r}; mash requested {resume!r}.")
+                self.session_id = reported_id
+            else:
+                self.session_id = resume
+        else:
+            self.session_id = reported_id if isinstance(reported_id, str) and reported_id else None
         # Grok can ignore CLI model/effort flags when creating an ACP session.
         # Apply the saved choices through ACP and check the reported values.
         for key, value in (("model", self.model), ("reasoning_effort", self.effort)):
@@ -1283,9 +1506,12 @@ class GrokHost(Host):
                     return False
                 continue
             if msg.get("id") == self._prompt_id and ("result" in msg or "error" in msg):
+                if "error" not in msg:
+                    self.turn_accepted = True
                 self._turn_in_flight = False
                 return self.alive
             if _is_server_request(msg):
+                self.turn_accepted = True
                 method = str(msg.get("method") or "")
                 rid = msg.get("id")
                 if method == "session/request_permission":
@@ -1296,6 +1522,8 @@ class GrokHost(Host):
                     self.rpc.proc.send_line({
                         "jsonrpc": "2.0", "id": rid,
                         "error": {"code": -32800, "message": "Cancelled by the user"}})
+            elif str(msg.get("method") or "") in {"session/update", "_x.ai/session_notification"}:
+                self.turn_accepted = True
         return False
 
     def run_turn(self, prompt: str, policy: Policy = allow_all,
@@ -1314,6 +1542,7 @@ class GrokHost(Host):
         self._pending = []
         self._waiting_req = None
         self.cancel_requested = False
+        self.turn_accepted = False
         try:
             self._prompt_id = self.rpc.request(
                 "session/prompt", {"sessionId": self.session_id,
@@ -1346,6 +1575,8 @@ class GrokHost(Host):
                     else:
                         stop = str((msg.get("result") or {}).get("stopReason")
                                    or "")
+                        if stop in {"end_turn", "cancelled"}:
+                            self.turn_accepted = True
                         turn.status = {"end_turn": COMPLETED,
                                        "max_tokens": FAILED,
                                        "cancelled": CANCELLED,
@@ -1353,12 +1584,14 @@ class GrokHost(Host):
                     self._turn_in_flight = False
                     break
                 if _is_server_request(msg) and method:
+                    self.turn_accepted = True
                     self._on_server_request(msg, method, params, policy, turn)
                     continue
                 if method:
                     self._log(method if method != "session/update"
                               else f"session/update/{_grok_update_kind(params)}")
                 if method in {"session/update", "_x.ai/session_notification"}:
+                    self.turn_accepted = True
                     self._on_update(params, turn)
             if self.cancel_requested and turn.status in (FAILED, TIMEOUT,
                                                          COMPLETED):

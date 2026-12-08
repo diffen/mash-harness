@@ -2,7 +2,7 @@ import { useState } from "react";
 import { call } from "../lib/backend";
 import type { Summary } from "../lib/types";
 import { useStore } from "../store";
-import { forgetComposerText } from "../lib/composer";
+import { forgetAllDrafts } from "../lib/composer";
 import { Button, Modal } from "./ui";
 
 // Wait until the worker of a conversation stops, at most `ms` milliseconds.
@@ -24,14 +24,15 @@ export function DeleteTaskDialog({ summary, onClose }: { summary: Summary; onClo
   const deleteTask = async () => {
     setDeleting(true);
     const { id, workspace } = summary;
-    const { refreshConversations, select, setToast } = useStore.getState();
+    const { forgetConversationOutputMode, refreshConversations, select, setToast } = useStore.getState();
     try {
       if (useStore.getState().workers[id]?.alive) {
         await call("conversation.close", { id });
         if (!(await workerStopped(id))) throw new Error("The conversation worker did not stop. Try again.");
       }
       await call("conversation.delete", { id });
-      forgetComposerText(id);
+      forgetAllDrafts(id);
+      forgetConversationOutputMode(id);
       if (useStore.getState().selection?.conversation === id) {
         select({ project: workspace, conversation: null });
       }

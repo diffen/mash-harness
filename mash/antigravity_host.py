@@ -267,8 +267,13 @@ class AntigravityHost(Host):
                     return False
                 continue
             if _is_server_request(msg):
+                self.turn_accepted = True
                 self._request(msg, allow_all)
+            elif msg.get("method") == "session/update":
+                self.turn_accepted = True
             elif msg.get("id") == getattr(self, "_prompt_id", None):
+                if "error" not in msg:
+                    self.turn_accepted = True
                 self._turn_in_flight = False
                 return self.alive
         return False
@@ -290,6 +295,7 @@ class AntigravityHost(Host):
         self._pending = []
         self._waiting_req = None
         self.cancel_requested = False
+        self.turn_accepted = False
         last_tick = 0.0
         try:
             rid = self.rpc.request("session/prompt", {
@@ -311,14 +317,18 @@ class AntigravityHost(Host):
                         return turn
                     continue
                 if _is_server_request(msg):
+                    self.turn_accepted = True
                     self._request(msg, policy)
                 elif msg.get("method") == "session/update":
                     params = msg.get("params") or {}
                     if params.get("sessionId") == self.session_id:
+                        self.turn_accepted = True
                         self._update(params.get("update") or {}, turn)
                 elif msg.get("id") == rid:
                     turn.terminal = msg
                     reason = (msg.get("result") or {}).get("stopReason")
+                    if "error" not in msg and (reason in {"end_turn", "cancelled"} or self.cancel_requested):
+                        self.turn_accepted = True
                     if self.cancel_requested or reason == "cancelled":
                         turn.status = CANCELLED
                     elif reason == "end_turn" and "error" not in msg and not self.requests_waiting:

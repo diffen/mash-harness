@@ -35,6 +35,8 @@ Placeholders:
 - `<reopen-context>`
 - `<ask-user-history>`
 - `<chat-transcript>` (saved chat messages and replies, oldest first)
+- `<chat-user-messages>` (saved user messages from unaccepted chat turns, oldest first)
+- `<reinstate-instructions>` (pending follow-up instructions from `chat_to_task` transitions, oldest first)
 - `<omitted-turns>` (fixed text: empty, or the number of earlier chat turns that the transcript does not include)
 
 Log paths MUST refer to regular files under `<workspace>/.mash/exchange/<conversation-id>/history/` and MUST be full file paths that end in `.md`. The placeholders use workspace copies for accepted inputs and a separate workspace output. Canonical paths MUST NOT be assigned to agents. Mash chooses the filename, including the turn number. Mash MUST NOT send a log directory.
@@ -247,6 +249,14 @@ Your session does not contain the chat. The saved transcript of the chat turns f
 
 ---
 
+## undelivered-chat-transcript
+
+Your session did not receive the following chat turns before they ended. The saved transcript of those undelivered chat turns follows, oldest turn first. It is a record of the messages and replies, not a verified record of workspace changes. <omitted-turns>
+
+<chat-transcript>
+
+---
+
 ## user-follow-up
 
 User instructions for this turn:
@@ -278,3 +288,43 @@ User clarification for both roles:
 User answers from earlier questions are below as a JSON array, in saved order. Each record gives the role that asked, the questions, and the answers in question order. Questions can include options and a multiple-selection flag. An answer can be a selected option or text that the user typed. These answers are user decisions. Follow them, including their text instructions. A later answer replaces an earlier answer on the same item.
 
 <ask-user-history>
+
+---
+
+## reinstate-instructions
+
+The user brought the reviewer back and reinstated the two-role implementer-reviewer loop with these follow-up instructions for both roles (oldest first):
+
+<reinstate-instructions>
+
+These instructions extend the user task. The implementer does the follow-up work. The reviewer judges the current result against the user task and all follow-up instructions.
+
+---
+
+## reinstate-implementer
+
+The user ended chat mode and reinstated the two-role implementer-reviewer loop. Your assigned role is implementer. From now on, the implementer instructions, Simplified Technical English in logs, and the Markdown log protocol apply again.
+
+Workspace: `<workspace-path>`
+
+Do any requested follow-up work. Confirm all workspace changes made during the earlier task and during the chat (use Git when available). Write a complete cumulative implementation log describing the net change from the start of the conversation to the current result at:
+
+`<assigned-log-path>`
+
+Write that log as your last action. Then stop.
+
+---
+
+## reinstate-implementer-context
+
+The user ended chat mode and reinstated the two-role implementer-reviewer loop. The implementer instructions, Simplified Technical English in logs, and the Markdown log protocol apply again. The cumulative implementation log must describe the net change from the start of the conversation to the current workspace result, including any confirmed changes made during chat.
+
+---
+
+## reinstate-reviewer
+
+After the earlier task turns, the user chatted with the implementer and then reinstated the two-role implementer-reviewer loop. The user messages from the unaccepted chat turns were (agent replies are omitted so that you verify the result independently):
+
+<chat-user-messages>
+
+Judge the current workspace and the latest accepted implementation log against the original task, all follow-up instructions, and all saved user answers.

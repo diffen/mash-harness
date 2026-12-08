@@ -6,7 +6,8 @@ import { reviewLimitFromInput } from "../lib/drafts";
 import { FILE_LINK_HANDLERS, fileLinkHandlerLabel } from "../lib/links";
 import { preferenceChanges } from "../lib/preferences";
 import { ALL_SEARCH_SOURCES, DEFAULT_SEARCH_SOURCES, SEARCH_SOURCES, sameSources, toggleSearchSource } from "../lib/taskSearch";
-import { ROLES, type Defaults, type FileLinkHandler, type Role } from "../lib/types";
+import { OUTPUT_MODE_PREFERENCE_LABELS, TASK_OUTPUT_MODES } from "../lib/timelineView";
+import { ROLES, type Defaults, type FileLinkHandler, type Role, type TaskOutputMode } from "../lib/types";
 import { RolePicker } from "./RolePicker";
 import { Button, Field, Modal, Select, Toggle } from "./ui";
 
@@ -200,6 +201,37 @@ export function PreferencesDialog({ open, onOpenChange }: { open: boolean; onOpe
             </div>
           </section>
 
+          <section aria-labelledby="pref-display-heading" className="flex flex-col gap-3 border-t border-line pt-5">
+            <div className="flex flex-col gap-0.5">
+              <h3 id="pref-display-heading" className="text-[14px] font-bold text-ink">
+                Display preferences
+              </h3>
+              <p className="text-[12px] text-muted">
+                Select the default detail level for task conversations.
+              </p>
+            </div>
+
+            <div className="flex flex-col gap-2.5 rounded-lg border border-line bg-panel p-3">
+              <Field
+                label="Default task output"
+                hint="Used when you open a task conversation. You can switch any task conversation in its header."
+              >
+                <Select
+                  className="max-w-md"
+                  value={form.task_output_mode}
+                  disabled={saving}
+                  onChange={(e) => setForm({ ...form, task_output_mode: e.target.value as TaskOutputMode })}
+                >
+                  {TASK_OUTPUT_MODES.map((value) => (
+                    <option key={value} value={value}>
+                      {OUTPUT_MODE_PREFERENCE_LABELS[value]}
+                    </option>
+                  ))}
+                </Select>
+              </Field>
+            </div>
+          </section>
+
           <section aria-labelledby="pref-editor-heading" className="flex flex-col gap-3 border-t border-line pt-5">
             <div className="flex flex-col gap-0.5">
               <h3 id="pref-editor-heading" className="text-[14px] font-bold text-ink">
@@ -311,7 +343,7 @@ export function PreferencesDialog({ open, onOpenChange }: { open: boolean; onOpe
           </section>
 
           <p className="text-[12px] text-faint">
-            Mash saves the default roles in ~/.mash/config.toml, as /save-defaults does. The mash terminal command also uses them. The review limit, the yolo choice, the chimes, the local file link setting, and the search preferences apply only to this app.
+            Mash saves the default roles in ~/.mash/config.toml, as /save-defaults does. The mash terminal command also uses them. The review limit, the yolo choice, the chimes, the default task output, the local file link setting, and the search preferences apply only to this app.
           </p>
 
           <div className="sticky -bottom-5 -mx-5 -mb-5 flex flex-col gap-2 border-t border-line bg-panel px-5 py-3">

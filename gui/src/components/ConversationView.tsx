@@ -1,20 +1,30 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, MessageSquare, Pencil, Send, Square, Trash2, UserPlus } from "lucide-react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, MessageCircleQuestion, MessageSquare, Pencil, Send, Square, Trash2, UserPlus } from "lucide-react";
 import { call } from "../lib/backend";
-import { composerText, forgetComposerText, setComposerText } from "../lib/composer";
-import { ledgerItems, type Entry } from "../lib/merge";
+import { clearPendingChatDraft, composerText, continueDraftText, hasPendingChatSend, setComposerText, setContinueDraftText, setTaskDraftText, stageChatDraft, stageSentChatDraft, subscribeComposerText, syncComposerMode, taskDraftText } from "../lib/composer";
+import { canReinstateOrAddReviewer, ledgerItems, reinstateInstructionsRequired, resumeRecoveryRoles, stabilizeGroups, timelineGroups, type Entry, type Group } from "../lib/merge";
 import { atStripEnd, stripEdges, stripStep, type StripEdges } from "../lib/turnStrip";
 import { resolvePendingScroll } from "../lib/taskSearch";
+import {
+  buildReferenceQaHistory,
+  clampRestoredScrollTop,
+  OUTPUT_MODE_LABELS,
+  qaRelevantEntriesKey,
+  resolveOutputMode,
+  supportsOutputViewToggle,
+  TASK_OUTPUT_MODES,
+} from "../lib/timelineView";
 import { conversationState, useStore, type ConversationView as View } from "../store";
-import { ROLES, type AcceptedLog, type Reopening, type Role, type RoleChoice, type Summary, type WorkerStatus } from "../lib/types";
+import { ROLES, type AcceptedLog, type ModeTransition, type Reopening, type Role, type RoleChoice, type Summary, type TaskOutputMode, type WorkerStatus } from "../lib/types";
 
 const IDLE: WorkerStatus = { alive: false, busy: false, pending_request: null };
 import { RequestPanel } from "./RequestPanel";
 import { DeleteTaskDialog } from "./DeleteTaskDialog";
+import { QaHistoryDialog } from "./QaHistoryDialog";
 import { RolePicker } from "./RolePicker";
 import { TaskDescription, type TaskDescriptionHandle } from "./TaskDescription";
 import { Timeline } from "./Timeline";
-import { Button, Field, IconButton, Modal, RoleMark, Toggle, roleName } from "./ui";
+import { Button, Field, IconButton, Modal, RoleMark, Select, Toggle, roleName } from "./ui";
 
 // Send one conversation command. `pending` is true until the response
 // arrives, so that the controls cannot send the same command two times.
@@ -311,9 +321,17 @@ function ChangeRole({ view, role, onClose }: { view: View; role: Role; onClose: 
 // Both roles get the instructions. The implementer starts. The follow-up gets
 // its own number of reviews; the default is the saved review limit for new tasks.
 function ContinueBar({ summary }: { summary: Summary }) {
+  const worker = useStore((s) => s.workers[summary.id]) || IDLE;
   const [command, pending] = useCommand(summary.id);
   const defaultReviews = useStore((s) => s.defaults?.max_reviews) ?? summary.max_reviews ?? 7;
-  const [text, setText] = useState("");
+  const [text, setTextState] = useState(() => continueDraftText(summary.id));
+  const setText = (value: string) => {
+    setContinueDraftText(summary.id, value);
+    setTextState(value);
+  };
+  useEffect(() => {
+    setTextState(continueDraftText(summary.id));
+  }, [summary.id]);
   const [reviews, setReviews] = useState<number | null>(null);
   const count = reviews ?? defaultReviews;
   const valid = text.trim() !== "" && Number.isInteger(count) && count > 0;
@@ -321,6 +339,7 @@ function ContinueBar({ summary }: { summary: Summary }) {
 
   const submit = async () => {
     if (!valid || pending) return;
+    clearPendingChatDraft(summary.id);
     if (await command("reopen", { text, reviews: count })) {
       setText("");
       setReviews(null);
@@ -350,6 +369,19 @@ function ContinueBar({ summary }: { summary: Summary }) {
               Continue task
             </Button>
           </span>
+          <Button
+            disabled={pending}
+            onClick={async () => {
+              const draft = text.trim();
+              if (draft) stageSentChatDraft(summary.id, draft, summary.chat_turn_count, worker.alive && summary.status !== "completed");
+              if (!(await command("enter_chat", { text: draft }))) {
+                clearPendingChatDraft(summary.id);
+              }
+            }}
+            title="Pause the reviewer and continue this conversation in single-agent chat mode with the implementer."
+          >
+            <MessageSquare size={13} /> Chat with implementer
+          </Button>
           <label className="flex items-center gap-1.5 text-[13px] text-muted">
             More reviews
             <input
@@ -374,6 +406,10 @@ function ChatComposer({ summary }: { summary: Summary }) {
   const setToast = useStore((s) => s.setToast);
   const [command, pending] = useCommand(summary.id);
   const [text, setTextState] = useState(() => composerText(summary.id));
+  useEffect(() => {
+    setTextState(composerText(summary.id));
+    return subscribeComposerText(summary.id, setTextState);
+  }, [summary.id]);
   const setText = (value: string) => {
     setComposerText(summary.id, value);
     setTextState(value);
@@ -384,15 +420,29 @@ function ChatComposer({ summary }: { summary: Summary }) {
     if (!canSend) return;
     if (await command("message", { text })) setText("");
   };
+  const resumeErr = !busy && summary.has_saved_session?.implementer ? summary.resume_error?.implementer || null : null;
   return (
     <div className="role-implementer border-t border-line bg-panel">
       <div className="mx-auto flex max-w-[900px] flex-col gap-2 px-8 py-3">
+        {resumeErr && (
+          <div className="flex flex-wrap items-center gap-2 rounded-md border border-line bg-sunk px-3 py-1.5 text-[12px] text-muted">
+            <span className="min-w-0 flex-1 break-words">{resumeErr}</span>
+            <Button
+              className="ml-auto px-2 py-0.5 text-[12px]"
+              disabled={pending}
+              onClick={() => command("reset_session", { role: "implementer" })}
+            >
+              Start fresh session
+            </Button>
+          </div>
+        )}
         <TaskDescription
           key={summary.id}
           workspace={summary.workspace}
           value={text}
           onChange={setText}
           onStart={send}
+          readOnly={hasPendingChatSend(summary.id)}
           label="Message"
           placeholder="Send a message to the implementer. Type @ to find a project file."
           enterSends
@@ -421,21 +471,31 @@ function ChatComposer({ summary }: { summary: Summary }) {
   );
 }
 
-// Add a reviewer to a chat. The chat becomes a normal task: the implementer
-// writes an implementation log of the chat result, then the reviewer checks it.
-function AddReviewer({ summary, onClose }: { summary: Summary; onClose: () => void }) {
+// Add a reviewer to a pure initial chat, or reinstate the reviewer on a task-derived chat.
+function AddReviewer({ summary, modeTransitions, onClose }: { summary: Summary; modeTransitions: ModeTransition[]; onClose: () => void }) {
   const defaults = useStore((s) => s.defaults);
-  // The saved reviewer default, or the implementer settings when no default has a provider.
+  const taskDerived = !!summary.has_task_to_chat;
+  const suspended = summary.suspended_reviewer ?? null;
+  // For task-derived chats, pre-fill the paused reviewer; otherwise use the saved reviewer default or implementer.
   const preset = defaults?.roles.reviewer;
-  const [choice, setChoice] = useState<RoleChoice>(preset?.provider ? preset : summary.roles.implementer);
+  const initialChoice = taskDerived && suspended?.provider ? suspended : preset?.provider ? preset : summary.roles.implementer;
+  const [choice, setChoice] = useState<RoleChoice>(initialChoice);
   const [reviews, setReviews] = useState<number>(defaults?.max_reviews ?? 7);
   const [text, setText] = useState("");
   const [command, pending] = useCommand(summary.id);
   const instructions = useRef<TaskDescriptionHandle>(null);
-  const valid = !!choice.provider && Number.isInteger(reviews) && reviews > 0;
+  const sameAsPaused =
+    taskDerived &&
+    suspended != null &&
+    (suspended.provider || null) === (choice.provider || null) &&
+    (suspended.model || null) === (choice.model || null) &&
+    (suspended.effort || null) === (choice.effort || null);
+  const instructionsRequired = reinstateInstructionsRequired(summary, modeTransitions);
+  const valid = !!choice.provider && Number.isInteger(reviews) && reviews > 0 && (!instructionsRequired || text.trim() !== "");
   const submit = async () => {
     if (!valid || pending) return;
-    if (await command("add_reviewer", { choice, reviews, text })) onClose();
+    const cmd = taskDerived ? "reinstate_review" : "add_reviewer";
+    if (await command(cmd, { choice, reviews, text })) onClose();
   };
   return (
     <Modal
@@ -444,11 +504,13 @@ function AddReviewer({ summary, onClose }: { summary: Summary; onClose: () => vo
       onEscapeKeyDown={(e) => {
         if (instructions.current?.dismissMention()) e.preventDefault();
       }}
-      title="Add a reviewer"
+      title={taskDerived ? "Bring back reviewer" : "Add a reviewer"}
       wide
     >
       <p className="mb-3 text-[13px] text-muted">
-        The implementer writes an implementation log of the chat result. Then the reviewer checks it. After this, the conversation is a task, and you cannot send chat messages.
+        {taskDerived
+          ? "The implementer updates the cumulative implementation log, then the reviewer checks the current workspace and log."
+          : "The implementer writes an implementation log of the chat result. Then the reviewer checks it."}
       </p>
       <div className="flex flex-col gap-3">
         <RolePicker role="reviewer" value={choice} onChange={setChoice} workspace={summary.workspace}>
@@ -460,7 +522,16 @@ function AddReviewer({ summary, onClose }: { summary: Summary; onClose: () => vo
             Use the implementer settings for the reviewer
           </button>
         </RolePicker>
-        <Field label="Review limit">
+        {taskDerived && suspended && (
+          <p className="text-[12px] text-muted">
+            {sameAsPaused
+              ? summary.has_saved_session?.reviewer
+                ? "Matches the paused reviewer. Mash will try to resume its saved session."
+                : "Matches the paused reviewer. No saved session is available, so mash will start a new session."
+              : "Different from the paused reviewer. Mash will start a new session."}
+          </p>
+        )}
+        <Field label={taskDerived ? "More reviews" : "Review limit"}>
           <input
             type="number"
             min={1}
@@ -477,7 +548,7 @@ function AddReviewer({ summary, onClose }: { summary: Summary; onClose: () => vo
           onChange={setText}
           onStart={submit}
           readOnly={pending}
-          label="Review instructions (optional)"
+          label={instructionsRequired ? "Follow-up instructions (required)" : "Review instructions (optional)"}
           placeholder="For example: Check that the fix does not change the protocol. Type @ to find a project file."
           variant="field"
           autoFocus={false}
@@ -486,7 +557,7 @@ function AddReviewer({ summary, onClose }: { summary: Summary; onClose: () => vo
       <div className="mt-4 flex justify-end gap-2">
         <Button onClick={onClose}>Cancel</Button>
         <Button variant="primary" disabled={!valid || pending} onClick={submit}>
-          Add reviewer and start
+          {taskDerived ? "Bring back reviewer and start" : "Add reviewer and start"}
         </Button>
       </div>
     </Modal>
@@ -497,8 +568,16 @@ function ActionBar({ view }: { view: View }) {
   const { summary } = view;
   const worker = useStore((s) => s.workers[summary.id]) || IDLE;
   const [command, pending] = useCommand(summary.id);
-  const [text, setText] = useState("");
+  const [text, setTextState] = useState(() => taskDraftText(summary.id));
+  const setText = (value: string) => {
+    setTaskDraftText(summary.id, value);
+    setTextState(value);
+  };
+  useEffect(() => {
+    setTextState(taskDraftText(summary.id));
+  }, [summary.id]);
   const [confirmAbort, setConfirmAbort] = useState(false);
+  const [confirmChat, setConfirmChat] = useState(false);
   const setToast = useStore((s) => s.setToast);
   const next = summary.next_role ?? "implementer";
 
@@ -534,10 +613,23 @@ function ActionBar({ view }: { view: View }) {
   const run = async (role: Role) => {
     if (await command("run", { role, text })) setText("");
   };
+  const recoveryRoles = summary.turn_phase === "finalizing" ? [] : resumeRecoveryRoles(summary);
 
   return (
     <div className="border-t border-line bg-panel">
       <div className="mx-auto flex max-w-[900px] flex-col gap-2 px-8 py-3">
+        {recoveryRoles.map((role) => (
+          <div key={role} className="flex flex-wrap items-center gap-2 rounded-md border border-line bg-sunk px-3 py-1.5 text-[12px] text-muted">
+            <span className="min-w-0 flex-1 break-words">{summary.resume_error?.[role]}</span>
+            <Button
+              className="ml-auto px-2 py-0.5 text-[12px]"
+              disabled={pending}
+              onClick={() => command("reset_session", { role })}
+            >
+              Start fresh {role} session
+            </Button>
+          </div>
+        ))}
         <TaskDescription
           workspace={summary.workspace}
           value={text}
@@ -568,11 +660,52 @@ function ActionBar({ view }: { view: View }) {
           >
             Save note for both roles
           </Button>
+          {summary.turn_phase !== "finalizing" && (
+            <Button
+              disabled={pending}
+              title="Pause the reviewer and chat directly with the implementer."
+              onClick={() => setConfirmChat(true)}
+            >
+              <MessageSquare size={13} /> Chat with implementer
+            </Button>
+          )}
           <Button className="ml-auto" disabled={pending} onClick={() => setConfirmAbort(true)}>
             Abort task
           </Button>
         </div>
       </div>
+      <Modal open={confirmChat} onOpenChange={setConfirmChat} title="Chat with implementer?">
+        <p className="mb-3 text-[13px] text-muted">
+          Mash pauses the reviewer session so you can chat directly with the implementer. Accepted logs stay, and you can bring the reviewer back later.
+        </p>
+        {summary.status === "interrupted" && (
+          <p className="mb-3 text-[13px] text-wait">
+            The previous turn stopped before completion. The workspace may contain partial changes or temporary validation files.
+          </p>
+        )}
+        {text.trim() && (
+          <p className="mb-3 text-[13px] text-muted">
+            Your typed text will move to the chat message box so you can review or send it.
+          </p>
+        )}
+        <div className="flex justify-end gap-2">
+          <Button onClick={() => setConfirmChat(false)}>Cancel</Button>
+          <Button
+            variant="primary"
+            disabled={pending}
+            onClick={async () => {
+              setConfirmChat(false);
+              const draft = text;
+              if (draft.trim()) stageChatDraft(summary.id, draft, worker.alive);
+              if (!(await command("enter_chat", { text: "" }))) {
+                clearPendingChatDraft(summary.id);
+              }
+            }}
+          >
+            Chat with implementer
+          </Button>
+        </div>
+      </Modal>
       <Modal open={confirmAbort} onOpenChange={setConfirmAbort} title="Abort this task?">
         <p className="mb-4 text-[13px] text-muted">Mash stops both agent sessions and marks the task as aborted. Workspace changes and logs stay. You cannot resume an aborted task.</p>
         <div className="flex justify-end gap-2">
@@ -595,6 +728,9 @@ function ActionBar({ view }: { view: View }) {
 export function ConversationView({ id }: { id: string }) {
   const view = useStore((s) => s.views[id]);
   const worker = useStore((s) => s.workers[id]) || IDLE;
+  const defaults = useStore((s) => s.defaults);
+  const outputModeOverrides = useStore((s) => s.outputModeOverrides);
+  const setConversationOutputMode = useStore((s) => s.setConversationOutputMode);
   const summaryFromList = useStore((s) => Object.values(s.conversations).flat().find((c) => c.id === id));
   const pendingScroll = useStore((s) => (s.pendingScroll?.conversation === id ? s.pendingScroll : null));
   const clearPendingScroll = useStore((s) => s.clearPendingScroll);
@@ -602,16 +738,99 @@ export function ConversationView({ id }: { id: string }) {
   const [editRole, setEditRole] = useState<Role | null>(null);
   const [addReviewer, setAddReviewer] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [qaOpen, setQaOpen] = useState(false);
   const [editLimit, setEditLimit] = useState(false);
   const [limit, setLimit] = useState(0);
   const scroller = useRef<HTMLDivElement>(null);
   const pinned = useRef(!pendingScroll);
+  const scrollAnchor = useRef<{ groupId: string; topOffset: number } | null>(null);
   const [command, pending] = useCommand(id);
+
+  const outputMode = resolveOutputMode(defaults, outputModeOverrides, id);
+  const visibleAnchor = useRef<{ groupId: string; topOffset: number } | null>(null);
+
+  const prevGroups = useRef<{ id: string; groups: Group[] }>({ id, groups: [] });
+  const groups = useMemo(() => {
+    if (!view) {
+      prevGroups.current = { id, groups: [] };
+      return [];
+    }
+    const raw = timelineGroups(view.entries, view.logs, view.chat, view.reopenings, view.modeTransitions);
+    const prior = prevGroups.current.id === id ? prevGroups.current.groups : [];
+    const next = stabilizeGroups(prior, raw);
+    prevGroups.current = { id, groups: next };
+    return next;
+  }, [id, view?.entries, view?.logs, view?.chat, view?.reopenings, view?.modeTransitions]);
+
+  const activeRequestId = worker.alive ? (worker.pending_request?.id ?? null) : null;
+  const turnRunning = worker.alive && worker.busy;
+
+  // Fingerprint Q&A-relevant entries so live stream/activity/debug updates reuse the previous qaHistory.
+  const qaEntriesKey = view ? qaRelevantEntriesKey(view.entries) : "";
+  const qaHistory = useMemo(() => {
+    if (!view) return { ordered: [], decisionsSeparate: [], restoredOnly: [], canonicalByQaKey: new Map(), totalCount: 0 };
+    return buildReferenceQaHistory(groups, view.askUserHistory, view.chat, view.modeTransitions, {
+      activeRequestId,
+      running: turnRunning,
+    });
+    // Intentionally keyed on qaEntriesKey rather than raw view.entries so stream chunks do not rebuild history.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [qaEntriesKey, view?.logs, view?.askUserHistory, view?.chat, view?.reopenings, view?.modeTransitions, activeRequestId, turnRunning]);
+
+  const captureVisibleAnchor = (el: HTMLDivElement | null): { groupId: string; topOffset: number } | null => {
+    if (!el || pinned.current) return null;
+    const rect = el.getBoundingClientRect();
+    const sections = el.querySelectorAll<HTMLElement>("[data-timeline-group]");
+    for (const sec of sections) {
+      const secRect = sec.getBoundingClientRect();
+      if (secRect.bottom > rect.top + 8) {
+        return { groupId: sec.dataset.timelineGroup!, topOffset: secRect.top - rect.top };
+      }
+    }
+    return null;
+  };
+
+  const changeOutputMode = (next: TaskOutputMode) => {
+    scrollAnchor.current = captureVisibleAnchor(scroller.current);
+    setConversationOutputMode(id, next);
+  };
+
+  const jumpToAnchor = (targetId: string) => {
+    const target = document.getElementById(targetId);
+    if (!target) return;
+    pinned.current = false;
+    const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    target.scrollIntoView({ behavior: reduce ? "auto" : "smooth", block: "start" });
+  };
 
   useLayoutEffect(() => {
     const el = scroller.current;
     if (el && pinned.current) el.scrollTop = el.scrollHeight;
   }, [view?.entries]);
+
+  const prevOutputMode = useRef(outputMode);
+  useLayoutEffect(() => {
+    const modeChanged = prevOutputMode.current !== outputMode;
+    prevOutputMode.current = outputMode;
+    if (!modeChanged) return;
+    const el = scroller.current;
+    if (!el) return;
+    const saved = scrollAnchor.current ?? (pinned.current ? null : visibleAnchor.current);
+    scrollAnchor.current = null;
+    if (saved) {
+      const target = Array.from(el.querySelectorAll<HTMLElement>("[data-timeline-group]")).find(
+        (sec) => sec.dataset.timelineGroup === saved.groupId,
+      );
+      if (target) {
+        const targetRect = target.getBoundingClientRect();
+        const currentTopOffset = targetRect.top - el.getBoundingClientRect().top;
+        el.scrollTop = clampRestoredScrollTop(el.scrollTop, currentTopOffset, saved.topOffset, targetRect.height);
+        visibleAnchor.current = captureVisibleAnchor(el);
+      }
+    } else if (pinned.current) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [outputMode]);
 
   // Keep the newest activity visible when a prompt panel opens or closes.
   useEffect(() => {
@@ -651,6 +870,7 @@ export function ConversationView({ id }: { id: string }) {
     view?.logs.length,
     view?.chat.length,
     view?.reopenings.length,
+    view?.modeTransitions.length,
     clearPendingScroll,
   ]);
 
@@ -663,8 +883,7 @@ export function ConversationView({ id }: { id: string }) {
   const state = conversationState(summary, worker);
   const editable = summary.incomplete && !worker.busy && summary.turn_phase !== "finalizing";
   const chat = summary.chat;
-  // A chat that got a reviewer has no composer.
-  if (!chat) forgetComposerText(id);
+  syncComposerMode(id, chat, worker.busy, summary.chat_turn_count);
 
   return (
     <div className="flex h-full min-w-0 flex-col">
@@ -687,11 +906,15 @@ export function ConversationView({ id }: { id: string }) {
             {chat ? (
               <span className="role-reviewer">
                 <Button
-                  disabled={!editable || summary.chat_turn_count === 0}
-                  title="The implementer writes an implementation log of the chat result. Then a reviewer checks it."
+                  disabled={!canReinstateOrAddReviewer(summary, editable)}
+                  title={
+                    summary.has_task_to_chat
+                      ? "Bring back the reviewer. The implementer updates the cumulative implementation log, then the reviewer checks it."
+                      : "The implementer writes an implementation log of the chat result. Then a reviewer checks it."
+                  }
                   onClick={() => setAddReviewer(true)}
                 >
-                  <UserPlus size={13} /> Add reviewer
+                  <UserPlus size={13} /> {summary.has_task_to_chat ? "Bring back reviewer" : "Add reviewer"}
                 </Button>
               </span>
             ) : editLimit ? (
@@ -724,8 +947,40 @@ export function ConversationView({ id }: { id: string }) {
                 Reviews {summary.review_count} of {summary.max_reviews}
               </button>
             )}
+            {(qaHistory.totalCount > 0 || supportsOutputViewToggle(summary)) && (
+              <div className="ml-auto flex flex-wrap items-center gap-2">
+                {qaHistory.totalCount > 0 && (
+                  <Button
+                    className="px-2.5 py-1 text-[12px]"
+                    title="Show questions and answers for this conversation"
+                    onClick={() => setQaOpen(true)}
+                  >
+                    <MessageCircleQuestion size={13} aria-hidden />
+                    Q&amp;A ({qaHistory.totalCount})
+                  </Button>
+                )}
+                {supportsOutputViewToggle(summary) && (
+                  <label className="inline-flex items-center gap-1.5 text-[12px] text-muted">
+                    <span>Output</span>
+                    <Select
+                      aria-label="Conversation output detail"
+                      title="Select output detail for this conversation: Focused (responses, logs, and Q&A), Compact (also show one-line tool calls), or Verbose (show saved tool output inline and folded-output notices for full provider records). Set the default in Preferences."
+                      className="w-auto py-1 text-[12px]"
+                      value={outputMode}
+                      onChange={(e) => changeOutputMode(e.target.value as TaskOutputMode)}
+                    >
+                      {TASK_OUTPUT_MODES.map((mode) => (
+                        <option key={mode} value={mode}>
+                          {OUTPUT_MODE_LABELS[mode]}
+                        </option>
+                      ))}
+                    </Select>
+                  </label>
+                )}
+              </div>
+            )}
           </div>
-          {!chat && <Ledger summary={summary} logs={view.logs} entries={view.entries} reopenings={view.reopenings} busy={worker.busy} waiting={state === "waiting"} />}
+          {(!chat || summary.accepted_turns.length > 0) && <Ledger summary={summary} logs={view.logs} entries={view.entries} reopenings={view.reopenings} busy={worker.busy} waiting={state === "waiting"} />}
         </div>
       </header>
 
@@ -735,13 +990,34 @@ export function ConversationView({ id }: { id: string }) {
         onScroll={(e) => {
           const el = e.currentTarget;
           pinned.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+          visibleAnchor.current = captureVisibleAnchor(el);
         }}
       >
         <div className="mx-auto max-w-[900px] px-8 py-6">
-          {view.entries.length === 0 && view.logs.length === 0 && view.chat.length === 0 && view.reopenings.length === 0 ? (
+          {view.entries.length === 0 &&
+          view.logs.length === 0 &&
+          view.askUserHistory.length === 0 &&
+          view.chat.length === 0 &&
+          view.reopenings.length === 0 &&
+          view.modeTransitions.length === 0 ? (
             <p className="text-muted">{chat ? "The chat starts..." : "No agent activity is saved for this task."}</p>
           ) : (
-            <Timeline entries={view.entries} logs={view.logs} chat={view.chat} conversions={view.conversions} reopenings={view.reopenings} chatOutcomes={view.chatOutcomes} summary={summary} busy={worker.busy} />
+            <Timeline
+              entries={view.entries}
+              logs={view.logs}
+              askUserHistory={view.askUserHistory}
+              groups={groups}
+              qaHistory={qaHistory}
+              chat={view.chat}
+              conversions={view.conversions}
+              reopenings={view.reopenings}
+              modeTransitions={view.modeTransitions}
+              chatOutcomes={view.chatOutcomes}
+              summary={summary}
+              busy={turnRunning}
+              activeRequestId={activeRequestId}
+              outputMode={outputMode}
+            />
           )}
         </div>
       </div>
@@ -755,8 +1031,9 @@ export function ConversationView({ id }: { id: string }) {
       )}
 
       {editRole && <ChangeRole view={view} role={editRole} onClose={() => setEditRole(null)} />}
-      {addReviewer && <AddReviewer summary={summary} onClose={() => setAddReviewer(false)} />}
+      {addReviewer && <AddReviewer summary={summary} modeTransitions={view.modeTransitions} onClose={() => setAddReviewer(false)} />}
       {confirmDelete && <DeleteTaskDialog summary={summary} onClose={() => setConfirmDelete(false)} />}
+      <QaHistoryDialog open={qaOpen} onOpenChange={setQaOpen} history={qaHistory} onJump={jumpToAnchor} />
     </div>
   );
 }

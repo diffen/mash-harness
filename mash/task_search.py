@@ -261,6 +261,22 @@ def extract_segments(conversation, sources: set[str]) -> list[Segment]:
                 continue
             consumed[text] += 1
             segments.append(Segment(source="follow_ups", label="Reviewer instructions", text=text))
+        for rec in d.get("mode_transitions") or []:
+            if not isinstance(rec, dict) or rec.get("kind") != "chat_to_task":
+                continue
+            text = _compact(rec.get("text") or "")
+            if not text:
+                continue
+            consumed[text] += 1
+            tnum = rec.get("after_turn_number")
+            segments.append(
+                Segment(
+                    source="follow_ups",
+                    label="Reviewer instructions",
+                    text=text,
+                    turn_number=tnum if type(tnum) is int else None,
+                )
+            )
         for item in d.get("user_instructions") or []:
             if not isinstance(item, dict):
                 continue

@@ -23,7 +23,14 @@ from collections import deque
 from typing import Any
 
 from . import __version__
-from .hosts import TICK, Host, HostStartError, HostResumeError
+from .hosts import (
+    TICK,
+    Host,
+    HostStartError,
+    HostResumeError,
+    SessionUnavailableError,
+    is_session_not_found,
+)
 from .protocol import (
     CANCELLED,
     COMPLETED,
@@ -225,7 +232,7 @@ class MuseHost(Host):
         if not self.session_id:
             raise HostStartError(f"muse {method} returned no session ID")
         if resume and self.session_id != resume:
-            raise HostStartError("Muse did not resume the requested session.")
+            raise HostResumeError("Muse did not resume the requested session.")
         reported = session.get("modelId")
         if self.model and reported != self.model:
             raise HostStartError(
@@ -266,6 +273,8 @@ class MuseHost(Host):
         if msg is None:
             raise HostStartError("muse session/resume produced no result")
         if "error" in msg:
+            if is_session_not_found(msg["error"], session_id=session_id):
+                raise SessionUnavailableError(f"muse session/resume error: {msg['error']}")
             raise HostStartError(f"muse session/resume error: {msg['error']}")
         result = msg.get("result") or {}
         if (not isinstance(result, dict) or not isinstance(result.get("session"), dict)
@@ -343,6 +352,7 @@ class MuseHost(Host):
                 turn_id = (msg.get("result") or {}).get("turnId")
                 if turn_id:
                     self.turn_id = str(turn_id)
+                    self.turn_accepted = True
                     self.rpc.request("turn/cancel", {
                         "commandId": command_id(), "sessionId": self.session_id,
                         "turnId": self.turn_id})
@@ -372,6 +382,7 @@ class MuseHost(Host):
         self._pending = []
         self._waiting_req = None
         self.cancel_requested = False
+        self.turn_accepted = False
         self.turn_id = None
         self._seen_items = set()
         self._commands = {}
@@ -426,6 +437,7 @@ class MuseHost(Host):
                     if result.get("turnId"):
                         self.turn_id = str(result["turnId"])
                         turn.turn_id = self.turn_id
+                        self.turn_accepted = True
                     else:
                         turn.errors.append("Muse returned no turn ID.")
                         turn.status = FAILED

@@ -76,7 +76,7 @@ export function completedNotice(conversation: string, summary: Summary): Notice 
 export function stoppedNotice(conversation: string, summary: Summary, stop: number): Notice {
   if (summary.chat) {
     // A chat turn ends after each reply. The chat waits for the next message.
-    const replied = summary.last_chat_outcome === "replied";
+    const replied = !summary.chat_running && summary.last_chat_outcome === "replied";
     return {
       conversation,
       key: `stopped:${conversation}:${stop}`,
@@ -111,15 +111,67 @@ export function playsSystemSound(notice: Notice, inputChimePlayed: boolean): boo
   return notice.urgent && !(notice.key.startsWith("request:") && inputChimePlayed);
 }
 
+function taskTurnStopped(before: Summary | undefined, after: Summary | undefined): boolean {
+  if (!before || !after || after.chat || !after.incomplete) return false;
+  if (before.status !== "interrupted" && after.status === "interrupted") return true;
+  if (!before.pending_review_limit_decision && after.pending_review_limit_decision) return true;
+  if (before.turn_phase === "finalizing" && after.turn_phase === "accepted") return true;
+  return (
+    (!before.resume_error?.implementer && !!after.resume_error?.implementer) ||
+    (!before.resume_error?.reviewer && !!after.resume_error?.reviewer)
+  );
+}
+
+function chatTurnEnded(before: Summary | undefined, after: Summary | undefined): boolean {
+  if (!after?.chat || after.chat_running || after.last_chat_outcome === null) return false;
+  if (before?.chat_running) return true;
+  return before !== undefined && after.chat_turn_count > before.chat_turn_count;
+}
+
+function pendingStopCancelled(before: Summary | undefined, after: Summary | undefined, worker: WorkerStatus | undefined): boolean {
+  if (!after || !after.incomplete || worker?.pending_request) return true;
+  if (before && before.chat !== after.chat) return true;
+  if (after.chat) {
+    return !before?.chat_running && after.chat_running;
+  }
+  if (after.status === "interrupted") return false;
+  return (
+    (before?.status === "interrupted" && after.status === "in_progress") ||
+    (!!before?.pending_review_limit_decision && !after.pending_review_limit_decision) ||
+    (before?.turn_phase === "accepted" && after.turn_phase === "running")
+  );
+}
+
 // Compare two states. Return the notices to show now, the tasks whose turns
-// stopped, the tasks that just became complete, and the new user-input
-// requests. A stop is only a candidate: the completion or a new prompt can
-// arrive a moment later, so the caller checks it again after a delay.
-export function detect(prev: Snapshot, next: Snapshot): { notices: Notice[]; stopped: string[]; completed: Summary[]; inputRequests: InputRequest[] } {
+// stopped, the tasks that just became complete, the new user-input requests,
+// and stop events that still wait for a busy worker to finish cleanup. A stop
+// is only a candidate: the completion or a new prompt can arrive a moment
+// later, so the caller checks it again after a delay.
+export function detect(
+  prev: Snapshot,
+  next: Snapshot,
+  prevPending: ReadonlySet<string> = new Set(),
+): { notices: Notice[]; stopped: string[]; completed: Summary[]; inputRequests: InputRequest[]; pendingStops: Set<string> } {
   const notices: Notice[] = [];
   const stopped: string[] = [];
   const completed: Summary[] = [];
   const inputRequests: InputRequest[] = [];
+  const pendingStops = new Set<string>();
+  for (const id of prevPending) {
+    const summary = next.summaries[id];
+    const before = prev.summaries[id];
+    const worker = next.workers[id];
+    if (pendingStopCancelled(before, summary, worker)) {
+      continue;
+    }
+    if (!worker?.busy) {
+      if (stillStopped(next, id) && !stopped.includes(id)) {
+        stopped.push(id);
+      }
+    } else {
+      pendingStops.add(id);
+    }
+  }
   for (const [id, worker] of Object.entries(next.workers)) {
     const before = prev.workers[id];
     const request = worker.pending_request;
@@ -127,7 +179,19 @@ export function detect(prev: Snapshot, next: Snapshot): { notices: Notice[]; sto
       notices.push(requestNotice(id, next.summaries[id], request));
       inputRequests.push({ conversation: id, request });
     }
-    if (before?.busy && !worker.busy && !request) stopped.push(id);
+    const nextSummary = next.summaries[id];
+    if (
+      before?.busy &&
+      !worker.busy &&
+      !request &&
+      nextSummary &&
+      nextSummary.incomplete &&
+      ((!nextSummary.chat && nextSummary.status === "in_progress" && nextSummary.turn_phase === "running") ||
+        (nextSummary.chat && nextSummary.chat_running))
+    ) {
+      pendingStops.delete(id);
+      if (!stopped.includes(id)) stopped.push(id);
+    }
   }
   for (const [id, summary] of Object.entries(next.summaries)) {
     const before = prev.summaries[id];
@@ -135,16 +199,30 @@ export function detect(prev: Snapshot, next: Snapshot): { notices: Notice[]; sto
     if (before && before.status !== "completed" && summary.status === "completed") {
       notices.push(completedNotice(id, summary));
       completed.push(summary);
+      pendingStops.delete(id);
+    }
+    if ((chatTurnEnded(before, summary) || taskTurnStopped(before, summary)) && !next.workers[id]?.pending_request && !stopped.includes(id)) {
+      if (next.workers[id]?.busy) {
+        pendingStops.add(id);
+      } else {
+        pendingStops.delete(id);
+        stopped.push(id);
+      }
     }
   }
-  return { notices, stopped, completed, inputRequests };
+  return { notices, stopped, completed, inputRequests, pendingStops };
 }
 
 // True if the task still waits for the user after its turns stopped.
 export function stillStopped(snapshot: Snapshot, id: string): boolean {
   const worker = snapshot.workers[id];
   const summary = snapshot.summaries[id];
-  return !!summary && summary.incomplete && !worker?.busy && !worker?.pending_request;
+  if (!summary || !summary.incomplete || worker?.busy || worker?.pending_request) return false;
+  if (summary.chat) {
+    if (summary.chat_running) return true;
+    return summary.chat_turn_count > 0 && summary.last_chat_outcome !== null;
+  }
+  return true;
 }
 
 export function waitingCount(workers: Record<string, WorkerStatus>): number {

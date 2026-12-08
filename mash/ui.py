@@ -19,14 +19,16 @@ class _CaptureSink:
     def __init__(self, ui):
         self.ui = ui
 
-    def stream(self, key, text):
+    def stream(self, key, text, *, tool_id=None):
+        del tool_id
         with self.ui.lock:
             self.ui._capture_text(key, text)
 
     def end_stream(self):
         self.ui._capture_open = False
 
-    def tool_line(self, role, text, *, break_capture=True):
+    def tool_line(self, role, text, *, break_capture=True, tool_id=None):
+        del role, text, tool_id
         if break_capture:
             self.ui._capture_open = False
 
@@ -120,6 +122,27 @@ class UI:
                   f"Review limit: {conversation.data['max_reviews']} ({reviews} more). Follow-up instructions for both roles:")
         self.show_user_text(text)
 
+    def show_mode_change(self, transition):
+        """Show a mode transition between task mode and chat mode."""
+        if not transition:
+            return
+        if transition.get("kind") == "task_to_chat":
+            self.show("Reviewer paused. Single-agent chat mode with the implementer is active. "
+                      "Use /review to bring back the reviewer.")
+            return
+        reviewer = transition.get("reviewer") or {}
+        resume_msg = ("Mash will try to resume the paused reviewer session."
+                      if transition.get("resume_planned")
+                      else "Mash will start a new reviewer session.")
+        self.show(
+            f"Reviewer reinstated: {reviewer.get('provider')} / {reviewer.get('model') or 'provider default'} / "
+            f"effort: {reviewer.get('effort') or 'provider default'}. "
+            f"Review limit: {transition.get('max_reviews')} (+{transition.get('reviews')} more). {resume_msg}"
+        )
+        if transition.get("text"):
+            self.show("Follow-up instructions:")
+            self.show_user_text(transition["text"])
+
     def conversation_saved(self, conversation):
         """Mash calls this after it saves the conversation. The terminal does nothing."""
 
@@ -128,7 +151,11 @@ class UI:
             self.end_stream()
             return self.reader(safe_text(prompt))
 
-    def choose(self, prompt, choices, cancel=False):
+    def show_form_echo(self, text, *, form_request_id=None):
+        """Show one answered form field before the review prompt."""
+        self.show(text)
+
+    def choose(self, prompt, choices, cancel=False, *, form_request_id=None):
         self.show(prompt)
         for i, choice in enumerate(choices, 1):
             self.show(f"{i}. {choice}")
@@ -185,7 +212,8 @@ class UI:
             self._capture_open = False
             self._end_display_stream()
 
-    def stream(self, key, text):
+    def stream(self, key, text, *, tool_id=None):
+        del tool_id
         with self.lock:
             if self._stream_key != key:
                 if self._stream_key is not None:
@@ -264,7 +292,7 @@ class UI:
                 return raw
             self.show("Select one of the listed choices.")
 
-    def ask_questions(self, role, provider, items, parse, message=None, form=False):
+    def ask_questions(self, role, provider, items, parse, message=None, form=False, *, form_request_id=None):
         """Ask each question and return the parsed answers in order.
 
         Each item has "question" (the provider question), "header" (or None),
@@ -293,8 +321,9 @@ class UI:
                     self.show(str(exc))
         return answers
 
-    def tool_line(self, role, text, *, break_capture=True):
+    def tool_line(self, role, text, *, break_capture=True, tool_id=None):
         """Show one short activity line, such as a tool action."""
+        del tool_id
         if break_capture:
             self.show(f"[{role}] {text}")
             return
@@ -386,15 +415,15 @@ class UI:
                 if re.search(r"\b(error|failed|exception|traceback)\b", line, re.I):
                     activity.say("Provider stderr: " + line)
                 else:
-                    activity.output("stderr", line + "\n", delta=True)
+                    activity.output(("raw", "stderr"), line + "\n", delta=True)
             elif isinstance(value, dict):
                 try:
                     activity.event(value)
                 except (KeyError, TypeError, ValueError, AttributeError):
                     # A new event shape must not stop the provider reader.
-                    activity.fold_notice("unrecognized-event")
+                    activity.fold_notice(("raw", "unrecognized-event"))
             elif line.strip():
-                activity.output("stdout", line + "\n", delta=True)
+                activity.output(("raw", "stdout"), line + "\n", delta=True)
 
     def discard_input(self):
         if sys.stdin.isatty():

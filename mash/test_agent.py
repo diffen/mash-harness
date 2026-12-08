@@ -9,6 +9,7 @@ import os
 import time
 import uuid
 from pathlib import Path
+from .hosts import SessionUnavailableError
 from .protocol import Req, QUESTION, PERMISSION, TurnResult, COMPLETED
 
 
@@ -29,6 +30,7 @@ class TestHost:
         self._turn_kind = None
         self._assigned_log_path = None
         self._confirm_cancel = True
+        self.turn_accepted = False
 
     def set_turn(self, kind, assigned_log_path=None):
         if kind not in {"chat", "task"}:
@@ -38,7 +40,7 @@ class TestHost:
 
     def start(self, resume=None):
         if resume == "unavailable":
-            raise RuntimeError("Test session is not available.")
+            raise SessionUnavailableError("Test session is not available.")
         self.session_id = resume or str(uuid.uuid4())
         self.alive = True
         return {"session_id": self.session_id}
@@ -51,6 +53,10 @@ class TestHost:
         self.prompts.append(prompt)
         action = self.script.pop(0) if self.script else {}
         self._confirm_cancel = action.get("confirm_cancel", True)
+        self.turn_accepted = bool(action.get(
+            "turn_accepted",
+            action.get("status", COMPLETED) not in {"failed", "session_unavailable", "session_mismatch"},
+        ))
         if action.get("interrupt"):
             raise KeyboardInterrupt
         for q in action.get("questions", []):

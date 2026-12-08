@@ -26,9 +26,9 @@ from .output import Output, run_and_exit
 from .ui import safe_text
 from .usage import provider_usage
 
-PROTOCOL_VERSION = 2
+PROTOCOL_VERSION = 3
 # Commands of a chat (a conversation without a reviewer). See PROTOCOL.md 4.2.2.
-CHAT_COMMANDS = {"message", "add_reviewer", "set_role", "yolo"}
+CHAT_COMMANDS = {"message", "add_reviewer", "reinstate_review", "set_role", "reset_session", "yolo"}
 
 
 class RpcError(Exception):
@@ -367,7 +367,7 @@ class Server:
     def m_hello(self, params):
         return {"protocol": PROTOCOL_VERSION, "version": __version__, "state_dir": str(self.state_dir),
                 "config_path": str(config_path()), "providers": list(gui_providers()), "home": str(Path.home()),
-                "features": {"chat": True}}
+                "features": {"chat": True, "task_chat": True}}
 
     def read_preferences(self):
         """Return the GUI preferences. A missing or damaged file gives the defaults."""
@@ -380,6 +380,7 @@ class Server:
         return data if isinstance(data, dict) else {}
 
     FILE_LINK_HANDLERS = ("finder", "copy", "vscode", "cursor", "zed", "windsurf", "sublime")
+    TASK_OUTPUT_MODES = ("focused", "compact", "verbose")
 
     def m_defaults_get(self, params):
         from .cli import parser
@@ -402,6 +403,9 @@ class Server:
         file_link_handler = preferences.get("file_link_handler")
         if not isinstance(file_link_handler, str) or file_link_handler not in self.FILE_LINK_HANDLERS:
             file_link_handler = "finder"
+        task_output_mode = preferences.get("task_output_mode")
+        if not isinstance(task_output_mode, str) or task_output_mode not in self.TASK_OUTPUT_MODES:
+            task_output_mode = "focused"
         raw_sources = preferences.get("search_sources")
         if isinstance(raw_sources, list) and raw_sources and all(isinstance(s, str) and s in ALL_SOURCES for s in raw_sources):
             search_sources = [s for s in ALL_SOURCES if s in raw_sources]
@@ -412,6 +416,7 @@ class Server:
             search_include_hidden = True
         return {"roles": d["roles"], "max_reviews": limit, "yolo": yolo, "completion_chime": chime,
                 "input_chime": input_chime, "file_link_handler": file_link_handler,
+                "task_output_mode": task_output_mode,
                 "search_sources": search_sources, "search_include_hidden": search_include_hidden}
 
     def m_defaults_save(self, params):
@@ -457,6 +462,12 @@ class Server:
                 allowed = ", ".join(self.FILE_LINK_HANDLERS)
                 raise RpcError(f"The file link handler must be one of: {allowed}.")
             preferences["file_link_handler"] = handler
+        if "task_output_mode" in params:
+            mode = params["task_output_mode"]
+            if not isinstance(mode, str) or mode not in self.TASK_OUTPUT_MODES:
+                allowed = ", ".join(self.TASK_OUTPUT_MODES)
+                raise RpcError(f"The task output mode must be one of: {allowed}.")
+            preferences["task_output_mode"] = mode
         if "search_sources" in params:
             raw_sources = params["search_sources"]
             if not isinstance(raw_sources, list) or not all(isinstance(s, str) for s in raw_sources):
@@ -475,7 +486,7 @@ class Server:
         if roles is None and not preferences:
             raise RpcError(
                 "Give roles, max_reviews, yolo, completion_chime, input_chime, file_link_handler, "
-                "search_sources, or search_include_hidden."
+                "task_output_mode, search_sources, or search_include_hidden."
             )
         # All values are valid before the first write. The two files cannot
         # change in one atomic operation, so write the configuration first.
@@ -784,14 +795,19 @@ class Server:
         chat = []
         for record in c.chat_records():
             chat.append({key: safe_text(record[key]) if isinstance(record[key], str) else record[key]
-                         for key in ("number", "message", "reply", "outcome", "started_at", "ended_at")})
+                         for key in ("number", "after_turn_number", "message", "reply", "outcome", "started_at", "ended_at")})
         reopenings = [
             {**record, "text": safe_text(record["text"])} if isinstance(record.get("text"), str) else dict(record)
             for record in c.data.get("reopenings", [])
         ]
+        mode_transitions = [
+            {**record, "text": safe_text(record["text"])} if isinstance(record.get("text"), str) else dict(record)
+            for record in c.data.get("mode_transitions", [])
+        ]
         data.update(events=events, logs=logs, user_instructions=c.data.get("user_instructions", []),
                     ask_user_history=c.data.get("ask_user_history", []), chat_turns=chat,
-                    conversions=c.data.get("conversions", []), reopenings=reopenings)
+                    conversions=c.data.get("conversions", []), reopenings=reopenings,
+                    mode_transitions=mode_transitions)
         return data
 
     def m_conversation_delete(self, params):
@@ -819,33 +835,54 @@ class Server:
 
     def m_conversation_command(self, params):
         name = params.get("name")
-        if name not in {"run", "yolo", "max_reviews", "clarify", "abort", "set_role", "reopen"} | CHAT_COMMANDS:
+        if name not in {"run", "yolo", "max_reviews", "clarify", "abort", "set_role", "reopen", "enter_chat", "reset_session"} | CHAT_COMMANDS:
             raise RpcError("Unknown conversation command.")
         values = params.get("params") or {}
         existing = self.worker(params.get("id"), start=False)
         if existing is not None and existing.closing:
             raise RpcError("The conversation worker is stopping. Try again after it stops.")
         # Check the mode before a worker starts. The worker checks it again.
-        chat = self.load(params.get("id")).chat
+        c = self.load(params.get("id"))
+        chat = c.chat
         if chat and name not in CHAT_COMMANDS:
-            raise RpcError("This conversation is a chat. Send a message, or add a reviewer.")
-        if not chat and name in {"message", "add_reviewer"}:
+            raise RpcError(
+                "This conversation is a chat. Send a message, or bring back the reviewer."
+                if c.has_task_to_chat else
+                "This conversation is a chat. Send a message, or add a reviewer."
+            )
+        if not chat and name in {"message", "add_reviewer", "reinstate_review"}:
             raise RpcError("This conversation is not a chat. Run a role to continue it.")
         if name == "message" and not str(values.get("text") or "").strip():
             raise RpcError("Enter a message.")
-        if name == "add_reviewer":
+        if name == "add_reviewer" and (c.has_task_to_chat or c.data.get("schema_version") == 3):
+            raise RpcError("This chat came from a task. Use reinstate_review to bring back the reviewer.")
+        if name in {"add_reviewer", "reinstate_review"}:
             positive(values.get("reviews"))
             choice = values.get("choice")
             if not isinstance(choice, dict) or choice.get("provider") not in gui_providers():
                 raise RpcError("Select a known provider for the reviewer.")
         if name == "set_role" and chat and values.get("role") != "implementer":
             raise RpcError("A chat has no reviewer. Add a reviewer instead.")
+        if name == "reset_session":
+            role = values.get("role")
+            if chat:
+                if role is not None and role != "implementer":
+                    raise RpcError("A chat has no reviewer.")
+            elif role not in ("implementer", "reviewer"):
+                raise RpcError("Select the implementer or the reviewer.")
+        if name == "enter_chat":
+            if c.data["status"] == "aborted":
+                raise RpcError("An aborted conversation cannot switch to chat mode.")
+            if c.data["turn_phase"] == "finalizing":
+                raise RpcError("Finish saved log acceptance before switching to chat mode.")
         if name == "max_reviews":
             positive(values.get("value"))
         if name == "reopen":
             positive(values.get("reviews"))
             if not str(values.get("text") or "").strip():
                 raise RpcError("Enter the follow-up instructions.")
+            worker = self.reopen_worker(params.get("id"))
+        elif name == "enter_chat" and c.data["status"] == "completed":
             worker = self.reopen_worker(params.get("id"))
         else:
             worker = self.worker(params.get("id"))

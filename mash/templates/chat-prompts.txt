@@ -12,6 +12,11 @@ Rules:
 
 Placeholders:
 - `<workspace-path>` (directory)
+- `<task>` (the original user task)
+- `<task-outcome-context>` (fixed text from the latest `task_to_chat` transition)
+- `<interruption-context>` (fixed text from the latest `task_to_chat` transition)
+- `<latest-implementation-log-path>` (latest accepted implementation `.md` file, if any)
+- `<latest-review-log-path>` (latest accepted review `.md` file, if any)
 - `<chat-transcript>` (the saved messages and replies of the earlier chat turns, oldest first)
 - `<omitted-turns>` (fixed text: empty, or a statement of the number of earlier turns that the transcript does not include)
 - `<message>` (the user message, unchanged)
@@ -63,3 +68,46 @@ Your previous turn stopped before it was complete. The workspace can contain par
 User message:
 
 <message>
+
+---
+
+## task-to-chat
+
+The user paused the reviewer and switched this conversation to single-agent chat mode with you (the implementer).
+
+<task-outcome-context>
+
+Latest accepted implementation log: `<latest-implementation-log-path>`
+Latest accepted review log: `<latest-review-log-path>`
+
+- There is no active reviewer, no review loop, and no Markdown log protocol.
+- Read the latest accepted review log above when it is newer than your last turn (for example, final review findings, non-blocking feedback, or remaining blockers) so your answers match the current task result.
+- Answer the user directly in your reply text. Mash saves your reply text as the record of the chat.
+- Do not write, edit, or delete protocol logs or files under `.mash/`.
+- Write your replies in the language and style of the user. Simplified Technical English is no longer required for your replies.
+- You can use your normal tools and make lasting changes to workspace files when the user asks for them. Mash gives each permission prompt to the user.
+- If you need a user decision, use your built-in user-question tool.
+- The user can bring the reviewer back later. Then mash will send updated implementer instructions.
+
+---
+
+## task-to-chat-after-interrupt
+
+<interruption-context>
+
+---
+
+## chat-task-context
+
+This chat continues a previous two-role task in `<workspace-path>`. The previous implementer session is not available in this session.
+
+<task-outcome-context>
+
+User task:
+
+<task>
+
+Latest accepted implementation log: `<latest-implementation-log-path>`
+Latest accepted review log: `<latest-review-log-path>`
+
+Read the latest accepted logs when they exist to see the saved task result. Do not change accepted logs or files under `.mash/`.

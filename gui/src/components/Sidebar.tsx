@@ -53,7 +53,7 @@ export function StateMark({ summary, worker }: { summary: Summary; worker?: Work
       return <CircleSlash size={12} className="shrink-0 text-faint" />;
     default:
       // A chat waits for the next message.
-      if (summary.chat) return <MessageSquare size={12} className={`shrink-0 ${summary.last_chat_outcome === "replied" ? "text-muted" : "text-wait"}`} />;
+      if (summary.chat) return <MessageSquare size={12} className={`shrink-0 ${summary.last_chat_outcome === "replied" || summary.chat_turn_count === 0 ? "text-muted" : "text-wait"}`} />;
       return <span className="h-2 w-2 shrink-0 rounded-full border-[1.5px] border-faint" />;
   }
 }

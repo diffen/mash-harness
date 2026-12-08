@@ -29,9 +29,12 @@ import { serialQueue } from "./lib/serial";
 import { cachedPromise, groupByWorkspace } from "./lib/cache";
 import { EMPTY_USAGE, UsageController, type FetchUsageOptions, type UsageSnapshot } from "./lib/usage";
 import { patchSearchState, type ProjectSearchState } from "./lib/taskSearch";
-import { applyEvent, loadedLogs, mergeLogs, newerSummary, newerWorker, recordChatOutcome, turnOfPath, type ChatOutcomes, type Entry } from "./lib/merge";
+import { patchOutputModeOverride } from "./lib/timelineView";
+import { applyEvent, conversationState, loadedLogs, mergeLogs, newerSummary, newerWorker, recordChatOutcome, turnOfPath, type ChatOutcomes, type Entry } from "./lib/merge";
+import { failPendingChatDraft, syncComposerMode } from "./lib/composer";
 import type {
   AcceptedLog,
+  AskUserRecord,
   Catalog,
   ChatTurn,
   Conversion,
@@ -39,29 +42,36 @@ import type {
   Detail,
   EffortOptions,
   MashEvent,
+  ModeTransition,
   ProbeResult,
   Project,
   ProviderUsage,
   Reopening,
   RequestEvent,
   Summary,
+  TaskOutputMode,
   WorkerStatus,
 } from "./lib/types";
 
+export { conversationState };
 export type { Entry };
 
 // The `mash serve` protocol version that this app supports (PROTOCOL.md).
-export const PROTOCOL_VERSION = 2;
+export const PROTOCOL_VERSION = 3;
 
 export interface ConversationView {
   summary: Summary;
   entries: Entry[];
   logs: AcceptedLog[];
+  // Saved agent Q&A history from conversation.json.
+  askUserHistory: AskUserRecord[];
   // The saved chat turns when the view loaded. Live turns arrive as events.
   chat: ChatTurn[];
   conversions: Conversion[];
   // The saved follow-ups when the view loaded. Live follow-ups arrive as `reopen` events.
   reopenings: Reopening[];
+  // The saved mode transitions when the view loaded. Live transitions arrive as `mode_change` events.
+  modeTransitions: ModeTransition[];
   // The outcomes of the chat turns that ended after the view loaded.
   chatOutcomes: ChatOutcomes;
   loaded: boolean;
@@ -126,6 +136,8 @@ export interface State {
   showFavorites: Record<string, boolean>; // by project path
   // Per-project query and checkbox overrides on the Search tasks screen.
   searchPrefs: Record<string, ProjectSearchState>; // by project path
+  // Session-only output detail overrides, by conversation id.
+  outputModeOverrides: Record<string, TaskOutputMode>;
   // Optional timeline anchor to scroll into view after opening a task from search.
   // `settled` becomes true only when the `conversation.get` started by the click completes.
   pendingScroll: { conversation: string; targetId: string; settled: boolean } | null;
@@ -154,6 +166,8 @@ export interface State {
   clearPendingScroll(conversation: string): void;
   setSearchPrefs(project: string, patch: Partial<ProjectSearchState>): void;
   resetSearchPrefs(project: string): void;
+  setConversationOutputMode(id: string, mode: TaskOutputMode): void;
+  forgetConversationOutputMode(id: string): void;
   addProject(path: string): Promise<void>;
   removeProject(path: string): Promise<void>;
   setTaskHidden(project: string, id: string, hidden: boolean): Promise<void>;
@@ -252,6 +266,7 @@ export const useStore = create<State>((set, get) => ({
   showHidden: {},
   showFavorites: {},
   searchPrefs: {},
+  outputModeOverrides: {},
   pendingScroll: null,
   toast: null,
   drafts: readDrafts(),
@@ -509,6 +524,20 @@ export const useStore = create<State>((set, get) => ({
     });
   },
 
+  setConversationOutputMode(id, mode) {
+    set((s) => ({
+      outputModeOverrides: patchOutputModeOverride(s.outputModeOverrides, id, mode, s.defaults),
+    }));
+  },
+
+  forgetConversationOutputMode(id) {
+    set((s) => {
+      if (!(id in s.outputModeOverrides)) return {};
+      const { [id]: _removed, ...outputModeOverrides } = s.outputModeOverrides;
+      return { outputModeOverrides };
+    });
+  },
+
   async addProject(path) {
     const project = await projectRequest(async () => {
       const added = await call<Project>("projects.add", { path });
@@ -589,7 +618,18 @@ export const useStore = create<State>((set, get) => ({
     }
     const live = backlog.get(id) || [];
     for (const event of live) if ((event.seq ?? 0) > last) entries = applyEvent(entries, event);
-    const { events: _events, logs, worker, user_instructions: _notes, ask_user_history: _asked, chat_turns: chat = [], conversions = [], reopenings = [], ...summary } = detail;
+    const {
+      events: _events,
+      logs,
+      worker,
+      user_instructions: _notes,
+      ask_user_history: askUserHistory = [],
+      chat_turns: chat = [],
+      conversions = [],
+      reopenings = [],
+      mode_transitions: modeTransitions = [],
+      ...summary
+    } = detail;
     set((s) => {
       // Notifications can arrive while the backend prepares the response. Keep
       // the newer saved state and the newer worker status.
@@ -600,8 +640,18 @@ export const useStore = create<State>((set, get) => ({
         views: {
           ...s.views,
           // The accepted logs do not depend on the timeline deduplication above.
-          [id]: { summary: current, entries, logs: loadedLogs(s.views[id]?.logs ?? [], detail.events, live, logs), chat, conversions, reopenings,
-            chatOutcomes: recordChatOutcome(s.views[id]?.chatOutcomes ?? {}, current), loaded: true },
+          [id]: {
+            summary: current,
+            entries,
+            logs: loadedLogs(s.views[id]?.logs ?? [], detail.events, live, logs),
+            askUserHistory,
+            chat,
+            conversions,
+            reopenings,
+            modeTransitions,
+            chatOutcomes: recordChatOutcome(s.views[id]?.chatOutcomes ?? {}, current),
+            loaded: true,
+          },
         },
         workers: { ...s.workers, [id]: newerWorker(s.workers[id], worker || IDLE) },
       };
@@ -716,8 +766,11 @@ onNotification((method, params) => {
   const { getState: get, setState: set } = useStore;
   if (method === "conversation") {
     const summary = params as Summary;
-    // A chat that got a reviewer: load the record of the reviewer addition.
-    if (get().views[summary.id]?.summary.chat && summary.chat === false) {
+    const workerBusy = Boolean(get().workers[summary.id]?.busy);
+    syncComposerMode(summary.id, summary.chat, workerBusy, summary.chat_turn_count);
+    // A conversation that switched modes: reload the saved transition and conversion records.
+    const existingView = get().views[summary.id];
+    if (existingView && existingView.summary.chat !== summary.chat) {
       get().openConversation(summary.id).catch(() => undefined);
     }
     set((s) => {
@@ -731,6 +784,13 @@ onNotification((method, params) => {
     });
   } else if (method === "worker") {
     const { conversation, ...worker } = params as WorkerStatus & { conversation: string };
+    const nextWorker = newerWorker(get().workers[conversation], worker);
+    const knownSummary =
+      get().views[conversation]?.summary ??
+      Object.values(get().conversations)
+        .flat()
+        .find((c) => c.id === conversation);
+    if (knownSummary) syncComposerMode(conversation, knownSummary.chat, nextWorker.busy, knownSummary.chat_turn_count);
     set((s) => ({ workers: { ...s.workers, [conversation]: newerWorker(s.workers[conversation], worker) } }));
   } else if (method === "event") {
     const { conversation, event } = params as { conversation: string; event: MashEvent };
@@ -741,6 +801,14 @@ onNotification((method, params) => {
     let worker = get().workers[conversation] || IDLE;
     if (event.type === "request") worker = { ...worker, pending_request: event as RequestEvent };
     if (event.type === "request_closed" && worker.pending_request?.id === event.id) worker = { ...worker, pending_request: null };
+    if (event.type === "error") {
+      const knownSummary =
+        get().views[conversation]?.summary ??
+        Object.values(get().conversations)
+          .flat()
+          .find((c) => c.id === conversation);
+      if (knownSummary) failPendingChatDraft(conversation, knownSummary.chat, knownSummary.chat_turn_count);
+    }
     set((s) => ({ workers: { ...s.workers, [conversation]: worker } }));
     const view = get().views[conversation];
     if (!view) return;
@@ -749,8 +817,26 @@ onNotification((method, params) => {
       const number = turnOfPath(event.path) ?? view.summary.turn_number;
       logs = mergeLogs(logs, [{ turn_number: number, role: event.role, path: event.path, text: event.text }]);
     }
+    let modeTransitions = view.modeTransitions;
+    if (event.type === "mode_change" && !modeTransitions.some((m) => m.number === event.number)) {
+      modeTransitions = [
+        ...modeTransitions,
+        {
+          number: event.number,
+          kind: event.kind,
+          time: new Date().toISOString(),
+          after_turn_number: event.after_turn_number,
+          after_chat_turn: event.after_chat_turn,
+          previous_status: event.previous_status,
+          reviews: event.reviews,
+          max_reviews: event.max_reviews,
+          resume_planned: event.resume_planned,
+          text: event.text,
+        },
+      ];
+    }
     set((s) => ({
-      views: { ...s.views, [conversation]: { ...view, entries: applyEvent(view.entries, event), logs } },
+      views: { ...s.views, [conversation]: { ...view, entries: applyEvent(view.entries, event), logs, modeTransitions } },
     }));
   }
 });
@@ -780,14 +866,3 @@ onExit((info) => {
   // The workers stopped with the backend.
   useStore.setState({ connected: false, workers: {}, knownProviders: [], backendError: `The mash backend stopped. Restart it to continue.${detail}` });
 });
-
-// The summary shown in the sidebar, with the live worker state.
-export function conversationState(summary: Summary, worker: WorkerStatus | undefined): "waiting" | "running" | "blocked" | "done" | "stopped" | "aborted" | "ready" {
-  if (worker?.pending_request) return "waiting";
-  if (worker?.busy) return "running";
-  if (summary.status === "completed") return "done";
-  if (summary.status === "aborted") return "aborted";
-  if (summary.status === "interrupted") return "stopped";
-  if (summary.blockers) return "blocked";
-  return "ready";
-}

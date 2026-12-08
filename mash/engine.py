@@ -2,18 +2,18 @@
 import json
 from pathlib import Path
 from .permissions import is_assigned_log
-from .hosts import HOSTS, HostResumeError
+from .hosts import HOSTS, HostResumeError, SessionUnavailableError
 from .antigravity_host import FORM, form_answer
 from . import muse_host as _muse_host  # noqa: F401  (registers muse in HOSTS)
 from .models import validate_efforts
-from .prompts import chat_prompt, role_prompt, turn_prompt
+from .prompts import chat_prompt_details, role_prompt, turn_prompt
 from .protocol import Scene, Decision, QUESTION, FS_READ, FS_WRITE, COMPLETED
-from .state import LogValidationError
+from .state import LogValidationError, now
 from .test_agent import TestHost
 
 
 # Terminal-only text. The GUI worker removes it (see gui_worker.TERMINAL_ONLY).
-REOPEN_HINT = "Enter a new task, or use /reopen TEXT to continue this conversation."
+REOPEN_HINT = "Enter a new task, use /reopen TEXT to continue this conversation, or use /chat to chat with the implementer."
 YOLO_WARNING = ("Warning: Yolo approves tool actions for both roles without permission questions. "
                 "User questions still require an answer.")
 
@@ -56,7 +56,10 @@ class Engine:
             # Save off first. A cleanup error must never keep automatic approval on.
             errors = []
             for role in list(self.c.data.get("grok_persistent_grants", [])):
-                if self.c.data["roles"][role]["provider"] == "grok":
+                choice = self.c.data["roles"].get(role)
+                if choice is None and role == "reviewer":
+                    choice = self.c.data.get("suspended_reviewer")
+                if choice and choice.get("provider") == "grok":
                     try:
                         self.reset_grok_session(role)
                     except OSError as exc:
@@ -68,6 +71,10 @@ class Engine:
     def reset_grok_session(self, role):
         self.c.data["provider_sessions"][role] = None
         self.c.data["session_prompt_sent"][role] = False
+        self._clear_prompted(role)
+        if "task_prompt_sent" in self.c.data:
+            self.c.data["task_prompt_sent"][role] = False
+        self.c.data.setdefault("resume_error", {r: None for r in ("implementer", "reviewer")})[role] = None
         self.c.data.setdefault("grok_permission_sessions", {}).pop(role, None)
         grants = self.c.data.setdefault("grok_persistent_grants", [])
         if role in grants:
@@ -80,11 +87,105 @@ class Engine:
             host.stop()
         self.ui.show(f"The next {role} turn will use a new Grok session to clear saved approvals. Accepted logs and user instructions will carry forward.")
 
+    def reconcile_hosts(self):
+        """Pop and stop any cached host whose role was removed or whose session no longer matches saved state."""
+        for role in list(self.hosts):
+            host = self.hosts[role]
+            role_cfg = self.c.data["roles"].get(role)
+            saved = self.c.data["provider_sessions"].get(role)
+            effective_id = host.session_id or getattr(host, "resume_requested", None)
+            if (role_cfg is None or getattr(host, "session_mismatch", False)
+                    or effective_id != saved):
+                self.hosts.pop(role, None)
+                try:
+                    host.stop()
+                except Exception as exc:
+                    self.ui.show(f"Cannot confirm provider cleanup for {role}: {exc}")
+
+    def enter_chat(self):
+        """Pause the reviewer and switch to chat mode, reconciling hosts even on post-replace error."""
+        try:
+            return self.c.enter_chat()
+        finally:
+            self.reconcile_hosts()
+            self.show_notices()
+
+    def reinstate_review(self, choice, reviews, text=""):
+        """Bring back the reviewer, reconciling hosts even on post-replace error."""
+        try:
+            transition = self.c.reinstate_review(choice, reviews, text)
+            self.efforts_validated = False
+            return transition
+        finally:
+            self.reconcile_hosts()
+            self.show_notices()
+
+    def reset_session(self, role):
+        """Clear saved provider session for `role` and stop any cached host for it."""
+        try:
+            self.c.reset_session(role)
+        finally:
+            if self.c.data["provider_sessions"].get(role) is None and role in self.hosts:
+                host = self.hosts.pop(role)
+                try:
+                    host.stop()
+                except Exception as exc:
+                    self.ui.show(f"Cannot confirm provider cleanup for {role}: {exc}")
+            self.reconcile_hosts()
+            self.show_notices()
+
+    def _set_resume_error(self, role, message):
+        errors = self.c.data.setdefault("resume_error", {r: None for r in ("implementer", "reviewer")})
+        if errors.get(role) != message:
+            errors[role] = message
+            self.c.save()
+
+    def _mark_prompted(self, role, host):
+        sid = host.session_id if host is not None else None
+        if sid:
+            self.c.data.setdefault("prompted_sessions", {r: None for r in ("implementer", "reviewer")})[role] = sid
+
+    def _clear_prompted(self, role):
+        self.c.data.setdefault("prompted_sessions", {r: None for r in ("implementer", "reviewer")})[role] = None
+
+    def _session_has_context(self, role, host):
+        """Return True when `host` continues a session that already received a prompt."""
+        if self.c.data["session_prompt_sent"][role]:
+            return True
+        effective_id = host.session_id or getattr(host, "resume_requested", None)
+        if not effective_id:
+            return False
+        return self.c.data.get("prompted_sessions", {}).get(role) == effective_id
+
+    def _sync_host_session(self, role, host):
+        """Persist confirmed host.session_id without overwriting a saved ID with None or a mismatch."""
+        sid = host.session_id
+        if not sid:
+            return False
+        requested = getattr(host, "resume_requested", None)
+        if requested and sid != requested:
+            return False
+        changed = False
+        if requested and sid == requested:
+            if not getattr(host, "_resume_event_logged", False):
+                host._resume_event_logged = True
+                self.c.event("session_resumed", role=role, session_id=sid, session_resumed=True)
+            errors = self.c.data.setdefault("resume_error", {r: None for r in ("implementer", "reviewer")})
+            if errors.get(role) is not None:
+                errors[role] = None
+                changed = True
+        if sid != self.c.data["provider_sessions"].get(role):
+            self.c.data["provider_sessions"][role] = sid
+            changed = True
+        if changed:
+            self.c.save()
+        return True
+
     def _cancel_host(self, role):
         """Cancel the active turn via the provider protocol; escalate if unconfirmed (FR-7.11a)."""
         host = self.hosts.get(role)
         if host is None:
-            return
+            return False
         timeout = self.c.data["ctrl_c_cleanup_seconds"]
         confirm = getattr(host, "confirm_cancel", None)
         if callable(confirm) and host.alive:
@@ -99,14 +200,18 @@ class Engine:
             confirmed = False
         except Exception:
             confirmed = False
-        if confirmed and host.alive:
-            if host.session_id and host.session_id != self.c.data["provider_sessions"].get(role):
-                self.c.data["provider_sessions"][role] = host.session_id
-                self.c.save()
-            return
+        if confirmed and host.alive and not getattr(host, "session_mismatch", False):
+            requested = getattr(host, "resume_requested", None)
+            if host.session_id and requested and host.session_id != requested:
+                confirmed = False
+            else:
+                if host.session_id:
+                    self._sync_host_session(role, host)
+                return True
         self.ui.show("Stop the provider process group because mash cannot confirm that all work stopped.")
         host.stop()
         self.hosts.pop(role, None)
+        return False
 
     def stop(self):
         for role, host in list(self.hosts.items()):
@@ -141,46 +246,109 @@ class Engine:
 
     def host(self, role):
         self.validate_efforts()
-        if role in self.hosts and self.hosts[role].alive:
-            host = self.hosts[role]
-            notice_pending = role in self.c.data.get("new_session_notice_pending", [])
-            needs_prompt = (not self.c.data["session_prompt_sent"][role]
-                            or getattr(host, "needs_role_prompt", False))
-            return host, needs_prompt, (
-                notice_pending or getattr(host, "needs_replacement_notice", False)
-            )
+        if self.c.data["roles"].get(role) is None:
+            stale = self.hosts.pop(role, None)
+            if stale is not None:
+                try:
+                    stale.stop()
+                except Exception:
+                    pass
+            raise ValueError(f"No {role} is assigned to this conversation.")
         if role in self.hosts:
-            self.hosts.pop(role).stop()
+            host = self.hosts[role]
+            saved_live = self.c.data["provider_sessions"][role]
+            effective_id = host.session_id or getattr(host, "resume_requested", None)
+            if (host.alive and not getattr(host, "session_mismatch", False)
+                    and effective_id == saved_live):
+                needs_prompt = (not self.c.data["session_prompt_sent"][role]
+                                or getattr(host, "needs_role_prompt", False))
+                continuing = self._session_has_context(role, host)
+                notice_pending = (role in self.c.data.get("new_session_notice_pending", [])
+                                  or role in self.c.data.get("replacement_pending", []))
+                return host, needs_prompt, bool(
+                    not continuing and needs_prompt
+                    and (notice_pending or getattr(host, "needs_replacement_notice", False))
+                )
+            self.hosts.pop(role, None)
+            try:
+                host.stop()
+            except Exception:
+                pass
         saved = self.c.data["provider_sessions"][role]
         provider = self.c.data["roles"][role]["provider"]
         if provider == "grok" and saved and self.c.data.get("grok_permission_sessions", {}).get(role) != saved:
             self.reset_grok_session(role)
             saved = None
-        replacement = (role in self.c.data.get("replacement_pending", [])
-                       or role in self.c.data.get("new_session_notice_pending", []))
+        replacement_notice = (role in self.c.data.get("replacement_pending", [])
+                              or role in self.c.data.get("new_session_notice_pending", []))
+        resumed_confirmed = False
+        session_replaced = not saved
         try:
             host = self._start_host(role, provider, resume=saved)
-        except Exception as exc:
-            host = self.hosts.get(role)
+            if saved:
+                deferred = (getattr(host, "resume_requested", None) == saved and host.session_id is None)
+                if not deferred:
+                    if not host.session_id or host.session_id != saved:
+                        raise HostResumeError(
+                            f"Cannot confirm {role} session resume: provider returned {host.session_id!r}; "
+                            f"mash requested {saved!r}. Retry, or use /reset-session {role} to start a fresh session."
+                        )
+                    resumed_confirmed = True
+                    host._resume_event_logged = True
+        except SessionUnavailableError:
+            host = self.hosts.pop(role, None)
             if host is not None:
                 host.stop()
-            if isinstance(exc, HostResumeError):
-                raise
             if not saved:
                 raise
             self.ui.show(f"The saved {role} session is not available. Start a new session in the same host mode.")
-            replacement = True
+            replacement_notice = True
+            session_replaced = True
+            self.c.data["provider_sessions"][role] = None
+            self.c.data["session_prompt_sent"][role] = False
+            self._clear_prompted(role)
+            if "task_prompt_sent" in self.c.data:
+                self.c.data["task_prompt_sent"][role] = False
+            self.c.data.setdefault("resume_error", {r: None for r in ("implementer", "reviewer")})[role] = None
             notices = self.c.data.setdefault("new_session_notice_pending", [])
             if role not in notices:
                 notices.append(role)
+            saved = None
             host = self._start_host(role, provider)
-        self.c.data["provider_sessions"][role] = host.session_id
-        if provider == "grok":
+        except Exception as exc:
+            host = self.hosts.pop(role, None)
+            if host is not None:
+                host.stop()
+            if isinstance(exc, HostResumeError):
+                msg = str(exc)
+                if "/reset-session" not in msg:
+                    msg = f"{msg} Retry, or use /reset-session {role} to start a fresh session."
+                self._set_resume_error(role, msg)
+                raise HostResumeError(msg) from exc
+            if saved:
+                msg = (
+                    f"Cannot resume saved {role} session: {exc}. "
+                    f"Retry, or use /reset-session {role} to start a fresh session."
+                )
+                self._set_resume_error(role, msg)
+                raise HostResumeError(msg) from exc
+            raise
+        if host.session_id:
+            self.c.data["provider_sessions"][role] = host.session_id
+        if provider == "grok" and host.session_id:
             self.c.data.setdefault("grok_permission_sessions", {})[role] = host.session_id
-        if not saved or replacement:
+        if session_replaced:
             self.c.data["session_prompt_sent"][role] = False
+            if "task_prompt_sent" in self.c.data:
+                self.c.data["task_prompt_sent"][role] = False
+        if resumed_confirmed or not saved:
+            self.c.data.setdefault("resume_error", {r: None for r in ("implementer", "reviewer")})[role] = None
         self.c.save()
-        return host, not self.c.data["session_prompt_sent"][role], replacement
+        if resumed_confirmed:
+            self.c.event("session_resumed", role=role, session_id=host.session_id, session_resumed=True)
+        needs_prompt = not self.c.data["session_prompt_sent"][role]
+        continuing = self._session_has_context(role, host)
+        return host, needs_prompt, bool(not continuing and needs_prompt and replacement_notice)
 
     def _allow(self, req):
         if req.name == "approval/request":
@@ -226,7 +394,9 @@ class Engine:
             muse = req.name == "userInput/request"
             items = []
             for q in req.questions:
-                header = q["header"] if "answer_key" in q and q.get("header") and q["header"] != q["text"] else None
+                raw_header = q.get("header")
+                header = (raw_header.strip() if isinstance(raw_header, str)
+                          and raw_header.strip() and raw_header.strip() != q["text"] else None)
                 items.append(dict(question=q, header=header, hints=[
                     "Select an option number or enter text." + (" Use commas between option numbers for more than one option." if q.get("multi") else "")]))
 
@@ -241,15 +411,22 @@ class Engine:
                 return [selection(v) for v in raw.split(",")] if q.get("multi") else selection(raw)
 
             parsed = self.ui.ask_questions(role, provider, items, parse)
-            for q, answer in zip(req.questions, parsed):
+            for q, item, answer in zip(req.questions, items, parsed):
+                q_header = item["header"]
                 if muse:
                     answers[q["id"]] = answer
-                    questions.append(dict(id=q["id"], question=q["text"],
-                                          options=q["options"],
-                                          multi_select=bool(q.get("multi"))))
+                    q_rec = dict(id=q["id"], question=q["text"],
+                                 options=q["options"],
+                                 multi_select=bool(q.get("multi")))
+                    if q_header:
+                        q_rec["header"] = q_header
+                    questions.append(q_rec)
                     answer_list.append(next(iter(answer.values())))
                     continue
-                questions.append(dict(question=q["text"], options=q.get("options", []), multi_select=bool(q.get("multi"))))
+                q_rec = dict(question=q["text"], options=q.get("options", []), multi_select=bool(q.get("multi")))
+                if q_header:
+                    q_rec["header"] = q_header
+                questions.append(q_rec)
                 answer_list.append(answer)
                 key = q.get("answer_key", q["text"])
                 answers[key] = ", ".join(answer) if isinstance(answer, list) else answer
@@ -287,7 +464,19 @@ class Engine:
         return decision
 
     def _record_answers(self, role, questions, answers):
-        record = {"role": role, "questions": questions, "answers": answers}
+        turns = self.c.data.get("chat_turns") or []
+        is_chat = bool(getattr(self.c, "chat", False))
+        record = {
+            "role": role,
+            "questions": questions,
+            "answers": answers,
+            "turn_number": None if is_chat else self.c.data.get("turn_number"),
+            "chat_turn_number": turns[-1]["number"] if is_chat and turns else None,
+            "time": now(),
+        }
+        request_id = getattr(self.ui, "last_question_request_id", None)
+        if type(request_id) is int:
+            record["request_id"] = request_id
         self.c.data["ask_user_history"].append(record)
         self.c.save()
         self.c.event("ask_user", **record)
@@ -315,11 +504,17 @@ class Engine:
             return form_answer(req.questions[index], text)
 
         intro = f"{provider} / {role}\n{message}"
+        prev_form_req_id = None
         while True:
             try:
-                parsed = self.ui.ask_questions(role, provider, items, parse, message=intro, form=True)
+                if type(prev_form_req_id) is int:
+                    parsed = self.ui.ask_questions(role, provider, items, parse, message=intro, form=True,
+                                                   form_request_id=prev_form_req_id)
+                else:
+                    parsed = self.ui.ask_questions(role, provider, items, parse, message=intro, form=True)
             except _FormExit as exit_:
                 return exit_.decision
+            form_req_id = getattr(self.ui, "last_question_request_id", None)
             intro = None
             content = {}
             answers = []
@@ -327,8 +522,13 @@ class Engine:
                 content.update(values)
                 answers.append(answer)
             for q, answer in zip(req.questions, answers):
-                self.ui.show(f"{q['text']}\n{self.ui.detail(answer)}")
-            choice = self.ui.choose("Review your answers.", ["Send answers", "Change answers", "Decline", "Cancel"])
+                echo = f"{q['text']}\n{self.ui.detail(answer)}"
+                if hasattr(self.ui, "show_form_echo"):
+                    self.ui.show_form_echo(echo, form_request_id=form_req_id)
+                else:
+                    self.ui.show(echo)
+            choice = self.ui.choose("Review your answers.", ["Send answers", "Change answers", "Decline", "Cancel"],
+                                    form_request_id=form_req_id)
             if choice == 0:
                 self._record_answers(role, questions, answers)
                 return Decision.answer(content)
@@ -336,6 +536,7 @@ class Engine:
                 return Decision.deny()
             if choice == 3:
                 return Decision.cancel()
+            prev_form_req_id = form_req_id
 
     def resolve_limit(self):
         if not self.c.data["pending_review_limit_decision"]:
@@ -373,11 +574,24 @@ class Engine:
         self.ui.begin_turn(role, selection["provider"], selection["model"], number,
                            c.directory / f"{role}-wire.ndjson", chat=True)
         self.ui.chat_message(number, text)
+        dispatched = False
+        active_host = None
+        delivered_sid = None
+        transcript_turns = []
         try:
+            if c.data["accepted_turns"] or (c.task_derived_chat and c.data.get("exchange_layout_version")):
+                c.sync_exchange()
+                self.show_notices()
             force_replacement = False
             while True:
+                active_host = None
+                transcript_turns = []
                 host, new, _ = self.host(role)
-                prompt = chat_prompt(c, text, new_session=new, number=number)
+                active_host = host
+                fresh_session = not self._session_has_context(role, host)
+                prompt, transcript_turns = chat_prompt_details(
+                    c, text, new_session=fresh_session, number=number,
+                )
                 self.ui.show(f"[mash -> {role} / {selection['provider']} / {selection['model'] or 'provider default'} / effort: {selection.get('effort') or 'provider default'}]")
                 if self.ui.debug:
                     self.ui.debug_text(prompt)
@@ -390,25 +604,35 @@ class Engine:
                 c.save()
 
                 def tick(elapsed, result):
-                    if host.session_id != c.data["provider_sessions"][role]:
-                        c.data["provider_sessions"][role] = host.session_id
-                        c.save()
+                    self._sync_host_session(role, host)
                 # Start collecting current-turn output after session setup and
                 # before the new prompt so replayed history is not captured.
                 self.ui.start_capture()
                 if isinstance(host, TestHost):
                     host.set_turn("chat")
+                dispatched = True
                 result = host.run_turn(prompt, self.policy, on_tick=tick)
-                c.data["provider_sessions"][role] = host.session_id
+                dispatched = False
+                if result.status != "session_mismatch":
+                    self._sync_host_session(role, host)
                 if result.status == COMPLETED:
                     # Only a completed turn proves that the session received its
                     # initial instructions; keep them pending after a rejected start.
                     host.needs_role_prompt = False
                     host.needs_replacement_notice = False
                     c.data["session_prompt_sent"][role] = True
+                    self._mark_prompted(role, host)
+                    delivered_sid = host.session_id
                     notices = c.data.get("new_session_notice_pending", [])
                     if role in notices:
                         notices.remove(role)
+                elif (result.status == "cancelled" and host.alive
+                      and not getattr(host, "session_mismatch", False)
+                      and getattr(host, "turn_accepted", False)):
+                    self._mark_prompted(role, host)
+                    delivered_sid = host.session_id
+                    if new:
+                        host.needs_role_prompt = True
                 elif new:
                     host.needs_role_prompt = True
                 c.save()
@@ -419,6 +643,10 @@ class Engine:
                     self.hosts.pop(role, None)
                     c.data["provider_sessions"][role] = None
                     c.data["session_prompt_sent"][role] = False
+                    self._clear_prompted(role)
+                    if "task_prompt_sent" in c.data:
+                        c.data["task_prompt_sent"][role] = False
+                    c.data.setdefault("resume_error", {r: None for r in ("implementer", "reviewer")})[role] = None
                     # The old session did not run the turn. The new session
                     # gets the same notices, and the reply starts again.
                     c.data["chat_continue_pending"] = was_continue
@@ -431,29 +659,74 @@ class Engine:
                 break
             if result.status == COMPLETED:
                 outcome = "replied"
+                self._set_resume_error(role, None)
             elif result.status == "cancelled":
                 outcome = "interrupted"
                 self.ui.show("The turn was stopped. The workspace may contain partial changes.")
+            elif result.status == "session_mismatch":
+                self.hosts.pop(role, None)
+                host.stop()
+                msg = (
+                    f"The {role} provider returned a different session ID. Saved session kept. "
+                    f"Retry, or use /reset-session {role} to start a fresh session."
+                )
+                self._set_resume_error(role, msg)
+                self.ui.show(msg)
             else:
                 errors = "; ".join(str(e) for e in result.errors or []) or result.status
-                self.ui.show(f"The turn failed: {errors}")
+                if getattr(host, "resume_requested", None) and not getattr(host, "resume_confirmed", False):
+                    msg = (
+                        f"Cannot confirm saved {role} session resume ({errors}). Saved session kept. "
+                        f"Retry, or use /reset-session {role} to start a fresh session."
+                    )
+                    self._set_resume_error(role, msg)
+                    self.ui.show(msg)
+                else:
+                    self._set_resume_error(role, None)
+                    self.ui.show(f"The turn failed: {errors}")
+                self.hosts.pop(role, None)
                 host.stop()
         except (KeyboardInterrupt, EOFError):
             outcome = "interrupted"
-            self._cancel_host(role)
+            if self._cancel_host(role) and dispatched:
+                live_host = self.hosts.get(role)
+                if (live_host is not None and live_host.alive
+                        and not getattr(live_host, "session_mismatch", False)
+                        and getattr(live_host, "turn_accepted", False)):
+                    self._mark_prompted(role, live_host)
+                    delivered_sid = live_host.session_id
             self.ui.show("The turn was stopped. The workspace may contain partial changes.")
         except Exception as exc:
             self.stop()
-            self.ui.show(f"Error: {exc}")
+            if (not isinstance(exc, HostResumeError) and active_host is not None
+                    and getattr(active_host, "resume_requested", None)
+                    and not getattr(active_host, "resume_confirmed", False)):
+                msg = (
+                    f"Cannot confirm saved {role} session resume ({exc}). Saved session kept. "
+                    f"Retry, or use /reset-session {role} to start a fresh session."
+                )
+                self._set_resume_error(role, msg)
+                self.ui.show(msg)
+            else:
+                self.ui.show(f"Error: {exc}")
         finally:
             self.ui.end_stream()
             reply = self.ui.stop_capture()
-            c.end_chat_turn(number, outcome, reply)
+            c.end_chat_turn(
+                number,
+                outcome,
+                reply,
+                delivered_session_id=delivered_sid,
+                delivered_transcript_turns=transcript_turns if delivered_sid else None,
+            )
             self.show_notices()
             self.ui.discard_input()
 
     def run(self, role="implementer", manual=False, follow_up=""):
         self.validate_efforts()
+        dispatched_role = None
+        active_host = None
+        active_role = None
         try:
             if self.c.data["turn_phase"] == "finalizing":
                 self.c.finalize()
@@ -474,17 +747,29 @@ class Engine:
                 while True:
                     self.c.sync_exchange()
                     self.show_notices()
+                    active_host = None
+                    active_role = role
                     host, new, replacement = self.host(role)
-                    replacement = (replacement or force_replacement
-                                   or role in self.c.data.get("replacement_pending", [])
-                                   or role in self.c.data.get("new_session_notice_pending", []))
+                    active_host = host
+                    fresh_session = not self._session_has_context(role, host)
+                    replacement = bool(fresh_session and (
+                        replacement or force_replacement
+                        or role in self.c.data.get("replacement_pending", [])
+                        or role in self.c.data.get("new_session_notice_pending", [])
+                    ))
                     prompt = turn_prompt(self.c, block, follow_up=follow_up,
                         continuation=continuation, replacement=replacement,
-                        validation_error=validation_error, new_session=new)
-                    # After a chat, the live session got only the chat
-                    # instructions. Send the role prompt until mash accepts
-                    # the first implementation log.
-                    if new or (role == "implementer" and self.c.data.get("review_handoff_pending")):
+                        validation_error=validation_error, new_session=fresh_session)
+                    # Send the role prompt when the session is new, when schema 3
+                    # has not yet delivered task instructions to this session, or
+                    # during a schema-2 chat-to-review handoff.
+                    schema = self.c.data.get("schema_version", 1)
+                    needs_task_prompt = (
+                        new
+                        or (schema == 3 and not self.c.data["task_prompt_sent"][role])
+                        or (schema == 2 and role == "implementer" and self.c.data.get("review_handoff_pending"))
+                    )
+                    if needs_task_prompt:
                         prompt = role_prompt(role) + "\n\n" + prompt
                     selection = self.c.data["roles"][role]
                     self.ui.begin_turn(role, selection["provider"], selection["model"],
@@ -502,20 +787,32 @@ class Engine:
                         self.c.data["resume_pending"].remove(role)
                     self.c.save()
                     def tick(elapsed, result):
-                        if host.session_id != self.c.data["provider_sessions"][role]:
-                            self.c.data["provider_sessions"][role] = host.session_id
-                            self.c.save()
+                        self._sync_host_session(role, host)
                     if isinstance(host, TestHost):
                         host.set_turn("task", self.c.data["assigned_log_path"])
+                    dispatched_role = role
                     result = host.run_turn(prompt, self.policy, on_tick=tick)
-                    self.c.data["provider_sessions"][role] = host.session_id
+                    dispatched_role = None
+                    if result.status != "session_mismatch":
+                        self._sync_host_session(role, host)
                     if result.status == COMPLETED:
                         host.needs_role_prompt = False
                         host.needs_replacement_notice = False
                         self.c.data["session_prompt_sent"][role] = True
+                        if needs_task_prompt and "task_prompt_sent" in self.c.data:
+                            self.c.data["task_prompt_sent"][role] = True
+                        self._mark_prompted(role, host)
                         notices = self.c.data.get("new_session_notice_pending", [])
                         if role in notices:
                             notices.remove(role)
+                    elif (result.status == "cancelled" and host.alive
+                          and not getattr(host, "session_mismatch", False)
+                          and getattr(host, "turn_accepted", False)):
+                        self._mark_prompted(role, host)
+                        if new:
+                            host.needs_role_prompt = True
+                            if replacement:
+                                host.needs_replacement_notice = True
                     elif new:
                         host.needs_role_prompt = True
                         if replacement:
@@ -533,6 +830,10 @@ class Engine:
                         self.hosts.pop(role, None)
                         self.c.data["provider_sessions"][role] = None
                         self.c.data["session_prompt_sent"][role] = False
+                        self._clear_prompted(role)
+                        if "task_prompt_sent" in self.c.data:
+                            self.c.data["task_prompt_sent"][role] = False
+                        self.c.data.setdefault("resume_error", {r: None for r in ("implementer", "reviewer")})[role] = None
                         notices = self.c.data.setdefault("new_session_notice_pending", [])
                         if role not in notices:
                             notices.append(role)
@@ -542,13 +843,36 @@ class Engine:
                         self.c.prepare(role)
                         force_replacement = True
                         continue
+                    if result.status == "session_mismatch":
+                        self.c.interrupt("failed")
+                        self.hosts.pop(role, None)
+                        host.stop()
+                        msg = (
+                            f"The {role} provider returned a different session ID. Saved session kept. "
+                            f"Retry, or use /reset-session {role} to start a fresh session."
+                        )
+                        self._set_resume_error(role, msg)
+                        self.ui.show(msg)
+                        return
                     if result.status != COMPLETED:
                         self.c.interrupt("interrupted" if result.status == "cancelled" else "failed")
                         if result.status != "cancelled" or not host.alive:
                             host.stop()
                             self.hosts.pop(role, None)
-                        self.ui.show("The turn did not complete. The workspace may contain partial changes. Select /implementer or /reviewer to continue.")
+                        if result.status != "cancelled":
+                            if getattr(host, "resume_requested", None) and not getattr(host, "resume_confirmed", False):
+                                errors = "; ".join(str(e) for e in result.errors or []) or result.status
+                                msg = (
+                                    f"Cannot confirm saved {role} session resume ({errors}). Saved session kept. "
+                                    f"Retry, or use /reset-session {role} to start a fresh session."
+                                )
+                                self._set_resume_error(role, msg)
+                                self.ui.show(msg)
+                                return
+                            self._set_resume_error(role, None)
+                        self.ui.show("The turn did not complete. The workspace may contain partial changes. Select /implementer or /reviewer to continue, or use /chat to chat with the implementer.")
                         return
+                    self._set_resume_error(role, None)
                     try:
                         if not self.c.begin_finalization(attempt):
                             self.ui.show("The result does not match the active attempt. Mash did not accept the log.")
@@ -580,9 +904,16 @@ class Engine:
             if self.c.data["turn_phase"] == "finalizing":
                 self.ui.show("Log acceptance is pending. Resume to finish it.")
             elif self.c.data["turn_phase"] == "running":
+                interrupted_role = self.c.data["current_role"]
                 self.c.interrupt()
-                self._cancel_host(self.c.data["current_role"])
-                self.ui.show("The turn was interrupted. The workspace may contain partial changes. Select /implementer or /reviewer to continue.")
+                if self._cancel_host(interrupted_role) and dispatched_role == interrupted_role:
+                    live_host = self.hosts.get(interrupted_role)
+                    if (live_host is not None and live_host.alive
+                            and not getattr(live_host, "session_mismatch", False)
+                            and getattr(live_host, "turn_accepted", False)):
+                        self._mark_prompted(interrupted_role, live_host)
+                        self.c.save()
+                self.ui.show("The turn was interrupted. The workspace may contain partial changes. Select /implementer or /reviewer to continue, or use /chat to chat with the implementer.")
             elif self.c.data["pending_review_limit_decision"]:
                 self.ui.show("Cancelled. The review limit still needs a decision.")
             else:
@@ -591,7 +922,17 @@ class Engine:
             if self.c.data["turn_phase"] != "finalizing":
                 self.c.interrupt("failed")
                 self.stop()
-            self.ui.show(f"Error: {exc}")
+            if (not isinstance(exc, HostResumeError) and active_host is not None and active_role
+                    and getattr(active_host, "resume_requested", None)
+                    and not getattr(active_host, "resume_confirmed", False)):
+                msg = (
+                    f"Cannot confirm saved {active_role} session resume ({exc}). Saved session kept. "
+                    f"Retry, or use /reset-session {active_role} to start a fresh session."
+                )
+                self._set_resume_error(active_role, msg)
+                self.ui.show(msg)
+            else:
+                self.ui.show(f"Error: {exc}")
         finally:
             self.show_notices()
             self.ui.end_stream()
