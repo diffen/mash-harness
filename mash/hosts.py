@@ -18,7 +18,9 @@ import json
 import re
 import shlex
 import os
+import threading
 import time
+import uuid
 from collections import deque
 from pathlib import Path
 from typing import Any
@@ -336,6 +338,7 @@ class ClaudeHost(Host):
 
     HOST_DESCRIPTION = ("claude -p --output-format stream-json "
                         "--input-format stream-json --verbose "
+                        "--replay-user-messages "
                         "--permission-mode manual --permission-prompt-tool stdio")
 
     def __init__(self, *a: Any, add_history_root: bool = False,
@@ -347,12 +350,149 @@ class ClaudeHost(Host):
         self.resume_requested: str | None = None
         self.resume_confirmed = False
         self.session_mismatch = False
+        # Claude can start a turn without a user message, for example when a
+        # background task ends. Mash identifies its own turn by the
+        # command_lifecycle start event, the echoed user prompt
+        # (--replay-user-messages), or the result's user_message_uuid.
+        self._prompt_uuid: str | None = None
+        self._prompt_started = False
+        self._turn_id_seen = False
+        self._reinterrupt = False
+        self._has_run_turn = False
+        self._main_in_turn = False
+        self._wire_active = False
+        self._wire_prompt_uuid: str | None = None
+        self._wire_prompt_started = False
+        self._wire_turn_id_seen = False
+        self._bg_text_shown = False
+        # FIFO entries [stripped_line, pending_notices_or_None] for lines
+        # classified as background/earlier on the wire.
+        self._wire_bg_shown: deque[list[Any]] = deque()
+        self._wire_lock = threading.Lock()
+
+    def _begin_turn_state(self, prompt_uuid: str) -> None:
+        with self._wire_lock:
+            self._has_run_turn = True
+            self._turn_in_flight = True
+            self._main_in_turn = True
+            self._wire_active = True
+            self._wire_prompt_uuid = prompt_uuid
+            self._wire_prompt_started = False
+
+    def _finish_turn_state(self, *, clear_in_flight: bool = True,
+                           clear_wire_active: bool = False) -> None:
+        pending: list[str] = []
+        with self._wire_lock:
+            self._main_in_turn = False
+            if clear_in_flight:
+                self._turn_in_flight = False
+            if clear_wire_active:
+                self._wire_active = False
+                self._wire_prompt_started = False
+            for entry in self._wire_bg_shown:
+                if entry[1]:
+                    pending.extend(entry[1])
+                    entry[1] = None
+        for notice in pending:
+            self._emit_status(notice)
+
+    def _consume_wire_bg(self, text: str) -> tuple[bool, list[str]]:
+        """Consume a queued earlier/background line handled on the wire.
+
+        Return (matched, pending_notices). When matched is True, the caller
+        must emit only pending_notices (empty if already shown) and must not
+        re-classify the line.
+        """
+        with self._wire_lock:
+            if self._wire_bg_shown and self._wire_bg_shown[0][0] == text:
+                _, pending = self._wire_bg_shown.popleft()
+                return True, list(pending or ())
+        return False, []
+
+    def _classify_wire_background(self, msg: dict[str, Any]) -> bool:
+        """Advance wire-order turn state and return True if msg is background/earlier.
+
+        Caller must hold self._wire_lock.
+        """
+        kind = msg.get("type")
+        if self._wire_active and self._wire_prompt_uuid is not None:
+            if kind == "command_lifecycle":
+                if (msg.get("command_uuid") == self._wire_prompt_uuid
+                        and msg.get("state") == "started"):
+                    self._wire_prompt_started = True
+                    self._wire_turn_id_seen = True
+                    self._bg_text_shown = False
+                    return False
+                return True
+            if kind == "user" and msg.get("uuid") == self._wire_prompt_uuid:
+                self._wire_prompt_started = True
+                self._wire_turn_id_seen = True
+                self._bg_text_shown = False
+                return False
+            if kind == "result":
+                ruid = msg.get("user_message_uuid")
+                if ruid == self._wire_prompt_uuid:
+                    self._wire_turn_id_seen = True
+                    self._wire_active = False
+                    self._wire_prompt_started = False
+                    self._bg_text_shown = False
+                    return False
+                if isinstance(ruid, str) and ruid:
+                    return True
+                if self._wire_turn_id_seen and not self._wire_prompt_started:
+                    return True
+                self._wire_active = False
+                self._wire_prompt_started = False
+                self._bg_text_shown = False
+                return False
+            if msg.get("user_message_uuid") == self._wire_prompt_uuid:
+                self._wire_prompt_started = True
+                self._wire_turn_id_seen = True
+                self._bg_text_shown = False
+                return False
+            return self._wire_turn_id_seen and not self._wire_prompt_started
+        return self._has_run_turn and self._wire_turn_id_seen
+
+    def _on_wire_event(self, channel: str, line: str) -> None:
+        on_event = getattr(self, "on_event", None)
+        if on_event is None:
+            return
+        if channel == "stdout":
+            try:
+                parsed = json.loads(line)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, dict):
+                # Keep raw wire output for debug mode. Track turn boundaries in
+                # wire order so background events arriving right behind a
+                # prompt's result are classified consistently whether the main
+                # thread has read that result yet or is already idle.
+                on_event("wire", line)
+                immediate: list[str] = []
+                with self._wire_lock:
+                    if self._classify_wire_background(parsed):
+                        notices = self._background_notices(parsed)
+                        if self._main_in_turn:
+                            self._wire_bg_shown.append([line.strip(), notices or None])
+                        else:
+                            self._wire_bg_shown.append([line.strip(), None])
+                            immediate = notices
+                for notice in immediate:
+                    self._emit_status(notice)
+                return
+        on_event(channel, line)
+
+    def _spawn(self, args: list[str], cwd: Path) -> None:
+        self.args = args
+        self.proc = spawn(args, cwd=cwd, trace_path=self.trace, env=self.env,
+                          on_event=self._on_wire_event)
 
     def build_args(self, resume: str | None = None) -> list[str]:
         args = [which_or_raise("claude"), "-p",
                 "--output-format", "stream-json",
                 "--input-format", "stream-json",
                 "--verbose", "--include-partial-messages",
+                "--replay-user-messages",
                 "--permission-mode", "manual",
                 "--permission-prompt-tool", "stdio"]
         if self.model:
@@ -370,6 +510,20 @@ class ClaudeHost(Host):
         self.resume_requested = resume
         self.resume_confirmed = False
         self.session_mismatch = False
+        with self._wire_lock:
+            self._prompt_uuid = None
+            self._prompt_started = False
+            self._turn_id_seen = False
+            self._reinterrupt = False
+            self._has_run_turn = False
+            self._main_in_turn = False
+            self._wire_active = False
+            self._wire_prompt_uuid = None
+            self._wire_prompt_started = False
+            self._wire_turn_id_seen = False
+            self._bg_text_shown = False
+            self._wire_bg_shown.clear()
+            self._turn_in_flight = False
         self._spawn(self.build_args(resume), self.scene.workspace)
         time.sleep(0.4)
         if not self.alive:
@@ -424,71 +578,252 @@ class ClaudeHost(Host):
                          "response": payload},
         })
 
+    def _send_interrupt(self) -> str:
+        self._interrupts += 1
+        rid = f"mash-interrupt-{self._interrupts}"
+        self.proc.send_line({"type": "control_request", "request_id": rid,
+                             "request": {"subtype": "interrupt"}})
+        return rid
+
+    def _mark_prompt_started(self) -> None:
+        self._prompt_started = True
+        self._turn_id_seen = True
+        if self._reinterrupt:
+            # The first interrupt arrived before Claude started this
+            # prompt. Claude keeps a queued prompt after an interrupt.
+            self._reinterrupt = False
+            self._send_interrupt()
+
+    def _earlier_output(self, msg: dict[str, Any]) -> bool | None:
+        """Classify one message for the active prompt.
+
+        Return None for the start marker or echo of the active prompt, True for
+        output of an earlier turn that Claude started without a user message
+        from mash (for example after a background task ended), and False for
+        output of the active prompt. Until this process sends a turn marker,
+        all output belongs to the active prompt: a new process has no earlier
+        turn, and a failed resume sends a result without a marker.
+        """
+        kind = msg.get("type")
+        if self._prompt_uuid is not None:
+            if kind == "command_lifecycle":
+                if (msg.get("command_uuid") == self._prompt_uuid
+                        and msg.get("state") == "started"):
+                    self._mark_prompt_started()
+                    return None
+                return True
+            if kind == "user" and msg.get("uuid") == self._prompt_uuid:
+                self._mark_prompt_started()
+                return None
+            if kind == "result":
+                ruid = msg.get("user_message_uuid")
+                if ruid == self._prompt_uuid:
+                    self._prompt_started = True
+                    self._turn_id_seen = True
+                    self._reinterrupt = False
+                    return False
+                if isinstance(ruid, str) and ruid:
+                    return True
+            elif msg.get("user_message_uuid") == self._prompt_uuid:
+                self._mark_prompt_started()
+                return False
+        return self._turn_id_seen and not self._prompt_started
+
+    def _check_session_id(self, msg: dict[str, Any],
+                          turn: TurnResult | None = None) -> bool:
+        """Update session_id from msg. Return True on resume session mismatch."""
+        sid = msg.get("session_id")
+        if not (isinstance(sid, str) and sid):
+            return False
+        if getattr(self, "resume_requested", None) and sid != self.resume_requested:
+            self.session_mismatch = True
+            self._finish_turn_state(clear_in_flight=True, clear_wire_active=True)
+            if turn is not None:
+                turn.status = "session_mismatch"
+                turn.errors.append(
+                    f"Claude returned session ID {sid}; mash requested {self.resume_requested}."
+                )
+            return True
+        self.session_id = sid
+        if turn is not None:
+            turn.session_id = sid
+        if getattr(self, "resume_requested", None) and sid == self.resume_requested:
+            self.resume_confirmed = True
+        return False
+
+    def _emit_event(self, line: str) -> None:
+        on_event = getattr(self, "on_event", None)
+        if on_event is not None:
+            on_event("event", line)
+
+    def _emit_status(self, text: str) -> None:
+        text = " ".join(text.split())
+        if not text:
+            return
+        if len(text) > 400:
+            text = text[:399].rstrip() + "…"
+        self._emit_event(json.dumps(
+            {"type": "system", "subtype": "status", "status": text},
+            ensure_ascii=False,
+        ))
+
+    def _background_notices(self, msg: dict[str, Any]) -> list[str]:
+        """Extract short activity notices for an earlier/background turn message.
+
+        Caller must hold self._wire_lock.
+        """
+        kind = msg.get("type")
+        if kind == "system" and msg.get("subtype") == "task_notification":
+            summary = msg.get("summary")
+            status = msg.get("status")
+            if isinstance(summary, str) and summary.strip():
+                text = summary.strip()
+                if not text.lower().startswith("background"):
+                    text = f"Background: {text}"
+                return [text]
+            if status:
+                return [f"Background task {status}."]
+            return ["Background task notification."]
+        if kind == "assistant":
+            notices: list[str] = []
+            for block in (msg.get("message") or {}).get("content") or []:
+                if not isinstance(block, dict):
+                    continue
+                btype = block.get("type")
+                if btype == "text":
+                    text = str(block.get("text") or "").strip()
+                    if text:
+                        self._bg_text_shown = True
+                        notices.append(f"Background: {text}")
+                elif btype == "tool_use" and block.get("name") != "AskUserQuestion":
+                    name = str(block.get("name") or "Tool")
+                    detail = block.get("input") if isinstance(block.get("input"), dict) else {}
+                    target = next((detail[k] for k in ("command", "file_path", "path", "pattern", "query", "url")
+                                   if detail.get(k)), "")
+                    if isinstance(target, list):
+                        target = " ".join(str(part) for part in target)
+                    label = f"{name}: {target}" if target else name
+                    notices.append(f"Background tool: {label}")
+            return notices
+        if kind == "user":
+            notices = []
+            for block in (msg.get("message") or {}).get("content") or []:
+                if isinstance(block, dict) and block.get("type") == "tool_result" and block.get("is_error"):
+                    notices.append("Background tool failed.")
+            return notices
+        if kind == "result":
+            notices = []
+            if msg.get("is_error"):
+                for error in msg.get("errors") or [msg.get("result") or "Background turn failed."]:
+                    notices.append(f"Background error: {error}")
+            elif not self._bg_text_shown:
+                res = msg.get("result")
+                if isinstance(res, str) and res.strip():
+                    notices.append(f"Background: {res.strip()}")
+            self._bg_text_shown = False
+            return notices
+        return []
+
+    def _emit_background(self, msg: dict[str, Any]) -> None:
+        """Show earlier/background turn activity without entering Agent reply capture."""
+        with self._wire_lock:
+            notices = self._background_notices(msg)
+        for notice in notices:
+            self._emit_status(notice)
+
     def cancel_turn(self) -> dict[str, Any]:
         self.note_cancel()
         if self._waiting_req is not None:
             req, self._waiting_req = self._waiting_req, None
             self._apply(req, Decision.deny("Cancelled by the user"))
-        self._interrupts += 1
-        rid = f"mash-interrupt-{self._interrupts}"
-        self.proc.send_line({"type": "control_request", "request_id": rid,
-                             "request": {"subtype": "interrupt"}})
+        if self._turn_in_flight and not self._prompt_started:
+            self._reinterrupt = True
+        rid = self._send_interrupt()
         return {"method": "control_request/interrupt", "request_id": rid}
 
     def confirm_cancel(self, timeout: float) -> bool:
         if not self._turn_in_flight or not self.alive:
             return False
         deadline = time.monotonic() + max(0.0, timeout)
-        while time.monotonic() < deadline:
-            remaining = deadline - time.monotonic()
-            line = self.proc.read_stdout_line(timeout=min(TICK, max(0.01, remaining)))
-            if line is None:
-                if not self.alive and self.proc.stdout_q.empty():
-                    self._turn_in_flight = False
-                    return False
-                continue
-            text = line.strip()
-            if not text:
-                continue
-            try:
-                msg = json.loads(text)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(msg, dict):
-                continue
-            sid = msg.get("session_id")
-            if isinstance(sid, str) and sid:
-                if getattr(self, "resume_requested", None) and sid != self.resume_requested:
-                    self.session_mismatch = True
-                    self._turn_in_flight = False
-                    return False
-                self.session_id = sid
-                if getattr(self, "resume_requested", None) and sid == self.resume_requested:
-                    self.resume_confirmed = True
-            kind = str(msg.get("type") or "")
-            if kind in CLAUDE_CONTROL_TYPES:
-                self.turn_accepted = True
-                _, rid, subtype = claude_control_parts(msg)
-                if subtype == "can_use_tool":
-                    self.proc.send_line({
-                        "type": "control_response",
-                        "response": {"subtype": "success", "request_id": rid,
-                                     "response": {"behavior": "deny",
-                                                  "message": "Cancelled by the user"}},
-                    })
-                else:
-                    send_claude_control_error(self.proc, rid, subtype)
-            elif kind in {"assistant", "stream_event"}:
-                self.turn_accepted = True
-            elif kind == "result":
-                if getattr(self, "resume_requested", None) and not getattr(self, "resume_confirmed", False):
-                    self._turn_in_flight = False
-                    return False
-                if (msg.get("num_turns") or 0) > 0 or not msg.get("is_error"):
+        with self._wire_lock:
+            self._main_in_turn = True
+        try:
+            while time.monotonic() < deadline:
+                remaining = deadline - time.monotonic()
+                line = self.proc.read_stdout_line(timeout=min(TICK, max(0.01, remaining)))
+                if line is None:
+                    if not self.alive and self.proc.stdout_q.empty():
+                        self._finish_turn_state(clear_in_flight=True, clear_wire_active=True)
+                        return False
+                    continue
+                text = line.strip()
+                if not text:
+                    continue
+                try:
+                    msg = json.loads(text)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(msg, dict):
+                    continue
+                earlier = self._earlier_output(msg)
+                if earlier is None:
+                    if self._check_session_id(msg):
+                        return False
                     self.turn_accepted = True
-                self._turn_in_flight = False
-                return self.alive
-        return False
+                    continue
+                kind = str(msg.get("type") or "")
+                if earlier:
+                    matched, pending = self._consume_wire_bg(text)
+                    # Wait for the result of the cancelled prompt, not of an
+                    # earlier turn. Still answer requests, so Claude can continue.
+                    if kind in CLAUDE_CONTROL_TYPES:
+                        _, rid, subtype = claude_control_parts(msg)
+                        if subtype == "can_use_tool":
+                            self.proc.send_line({
+                                "type": "control_response",
+                                "response": {"subtype": "success", "request_id": rid,
+                                             "response": {"behavior": "deny",
+                                                          "message": "Cancelled by the user"}},
+                            })
+                        else:
+                            send_claude_control_error(self.proc, rid, subtype)
+                    elif matched:
+                        for notice in pending:
+                            self._emit_status(notice)
+                    else:
+                        self._emit_background(msg)
+                    continue
+                if self._check_session_id(msg):
+                    return False
+                if kind in CLAUDE_CONTROL_TYPES:
+                    self.turn_accepted = True
+                    _, rid, subtype = claude_control_parts(msg)
+                    if subtype == "can_use_tool":
+                        self.proc.send_line({
+                            "type": "control_response",
+                            "response": {"subtype": "success", "request_id": rid,
+                                         "response": {"behavior": "deny",
+                                                      "message": "Cancelled by the user"}},
+                        })
+                    else:
+                        send_claude_control_error(self.proc, rid, subtype)
+                elif kind in {"assistant", "stream_event"}:
+                    self.turn_accepted = True
+                    self._emit_event(text)
+                elif kind == "result":
+                    if getattr(self, "resume_requested", None) and not getattr(self, "resume_confirmed", False):
+                        self._finish_turn_state(clear_in_flight=True, clear_wire_active=True)
+                        return False
+                    self._emit_event(text)
+                    if (msg.get("num_turns") or 0) > 0 or not msg.get("is_error"):
+                        self.turn_accepted = True
+                    self._finish_turn_state(clear_in_flight=True)
+                    return self.alive
+                else:
+                    self._emit_event(text)
+            return False
+        finally:
+            self._finish_turn_state(clear_in_flight=False)
 
     def run_turn(self, prompt: str, policy: Policy = allow_all,
                  on_tick: Any = None) -> TurnResult:
@@ -499,12 +834,20 @@ class ClaudeHost(Host):
         self._waiting_req = None
         self.cancel_requested = False
         self.turn_accepted = False
+        self._prompt_uuid = str(uuid.uuid4())
+        self._prompt_started = False
+        self._reinterrupt = False
         try:
-            self.proc.send_line({
-                "type": "user",
-                "message": {"role": "user",
-                            "content": [{"type": "text", "text": prompt}]}})
-            self._turn_in_flight = True
+            self._begin_turn_state(self._prompt_uuid)
+            try:
+                self.proc.send_line({
+                    "type": "user",
+                    "uuid": self._prompt_uuid,
+                    "message": {"role": "user",
+                                "content": [{"type": "text", "text": prompt}]}})
+            except OSError:
+                self._finish_turn_state(clear_in_flight=True, clear_wire_active=True)
+                raise
             last_tick = 0.0
             while True:
                 self._drain_pending()
@@ -514,7 +857,7 @@ class ClaudeHost(Host):
                     on_tick(now - turn.started, turn)
                 if not self.alive and self.proc.stdout_q.empty():
                     turn.status = DIED
-                    self._turn_in_flight = False
+                    self._finish_turn_state(clear_in_flight=True, clear_wire_active=True)
                     break
                 line = self.proc.read_stdout_line(timeout=TICK)
                 if line is None:
@@ -532,7 +875,33 @@ class ClaudeHost(Host):
                 subtype = str(msg.get("subtype") or "")
                 label = f"{kind}/{subtype}" if subtype else kind
                 self._log(label)
-                sid = msg.get("session_id")
+                earlier = self._earlier_output(msg)
+                if earlier is None:
+                    if self._check_session_id(msg, turn):
+                        break
+                    self.turn_accepted = True
+                    continue
+                if earlier:
+                    matched, pending = self._consume_wire_bg(text)
+                    if kind == "result":
+                        # This result ends a turn that Claude started without
+                        # this prompt. Claude runs this prompt after that turn.
+                        self._log("result/earlier_turn")
+                        if matched:
+                            for notice in pending:
+                                self._emit_status(notice)
+                        else:
+                            self._emit_background(msg)
+                    elif kind in CLAUDE_CONTROL_TYPES:
+                        # Answer the requests of an earlier turn too. Claude
+                        # starts this prompt only after that turn ends.
+                        self._on_control(msg, policy, turn)
+                    elif matched:
+                        for notice in pending:
+                            self._emit_status(notice)
+                    else:
+                        self._emit_background(msg)
+                    continue
                 if kind == "result":
                     turn.terminal = msg
                     turn.status = self._classify(msg)
@@ -541,48 +910,29 @@ class ClaudeHost(Host):
                             and any(_is_claude_missing_session(error, self.resume_requested)
                                     for error in msg.get("errors", []))):
                         turn.status = "session_unavailable"
-                        self._turn_in_flight = False
+                        self._emit_event(text)
+                        self._finish_turn_state(clear_in_flight=True, clear_wire_active=True)
                         break
-                    if isinstance(sid, str) and sid:
-                        if getattr(self, "resume_requested", None) and sid != self.resume_requested:
-                            self.session_mismatch = True
-                            turn.status = "session_mismatch"
-                            turn.errors.append(
-                                f"Claude returned session ID {sid}; mash requested {self.resume_requested}."
-                            )
-                            self._turn_in_flight = False
-                            break
-                        self.session_id = sid
-                        turn.session_id = sid
-                        if getattr(self, "resume_requested", None) and sid == self.resume_requested:
-                            self.resume_confirmed = True
+                    if self._check_session_id(msg, turn):
+                        break
                     if getattr(self, "resume_requested", None) and not getattr(self, "resume_confirmed", False):
                         if turn.status == COMPLETED:
                             turn.status = FAILED
                             turn.errors.append(
                                 f"Claude did not confirm resumed session ID {self.resume_requested}."
                             )
-                        self._turn_in_flight = False
+                        self._finish_turn_state(clear_in_flight=True, clear_wire_active=True)
                         break
+                    self._emit_event(text)
                     if self.cancel_requested:
                         turn.status = CANCELLED
                     if (msg.get("num_turns") or 0) > 0 or not msg.get("is_error"):
                         self.turn_accepted = True
-                    self._turn_in_flight = False
+                    self._finish_turn_state(clear_in_flight=True)
                     break
-                if isinstance(sid, str) and sid:
-                    if getattr(self, "resume_requested", None) and sid != self.resume_requested:
-                        self.session_mismatch = True
-                        turn.status = "session_mismatch"
-                        turn.errors.append(
-                            f"Claude returned session ID {sid}; mash requested {self.resume_requested}."
-                        )
-                        self._turn_in_flight = False
-                        break
-                    self.session_id = sid
-                    turn.session_id = sid
-                    if getattr(self, "resume_requested", None) and sid == self.resume_requested:
-                        self.resume_confirmed = True
+                if self._check_session_id(msg, turn):
+                    break
+                self._emit_event(text)
                 if kind == "system" and subtype == "init":
                     self.start_info.setdefault("init", msg)
                     self.check_effort(msg.get("effort"))

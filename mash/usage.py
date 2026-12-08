@@ -392,6 +392,87 @@ def _fetch_codex_usage(command: str, timeout: float, cwd: Path) -> dict[str, Any
         proc.terminate(cleanup_seconds=0.2)
 
 
+_ANTIGRAVITY_WINDOWS = {"5h": "5-hour window", "weekly": "Weekly"}
+
+
+def _iso_epoch_seconds(value: Any) -> int | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        moment = datetime.datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=datetime.timezone.utc)
+    # Antigravity sends the Unix epoch when a limit has no reset time.
+    return _epoch_seconds(moment.timestamp())
+
+
+def _parse_antigravity_usage(data: Any) -> dict[str, Any]:
+    """Parse the JSON object from `agy usage --json`."""
+    if not isinstance(data, dict):
+        return _record("antigravity", "error", detail="Antigravity returned an invalid usage reply.")
+    if data.get("status") != "SUCCESS":
+        response = data.get("response")
+        first = response.strip().splitlines()[0] if isinstance(response, str) and response.strip() else None
+        return _record("antigravity", "error", detail=first or "Cannot read Antigravity usage.")
+    command = data.get("command") if isinstance(data.get("command"), dict) else {}
+    payload = command.get("data") if isinstance(command.get("data"), dict) else {}
+    groups = payload.get("groups") if isinstance(payload.get("groups"), list) else []
+    windows: list[dict[str, Any]] = []
+    for group in groups:
+        if not isinstance(group, dict):
+            continue
+        group_name = _clean_text(group.get("name"), 60)
+        buckets = group.get("buckets") if isinstance(group.get("buckets"), list) else []
+        for bucket in buckets:
+            if not isinstance(bucket, dict):
+                continue
+            # Check the exact value. _clean_number rounds, so it can move a
+            # value such as 1.04 into the range.
+            fraction = bucket.get("remaining_fraction")
+            if (isinstance(fraction, bool) or not isinstance(fraction, (int, float))
+                    or not math.isfinite(fraction) or not 0 <= fraction <= 1):
+                continue
+            window_id = bucket.get("window")
+            window = (_ANTIGRAVITY_WINDOWS.get(window_id) if isinstance(window_id, str) else None) \
+                or _clean_text(bucket.get("name"), 40) or "Window"
+            label = f"{group_name}: {window}" if group_name else window
+            used = _clean_number(round((1 - fraction) * 100, 1))
+            windows.append(_make_window(label, used, resets_at=_iso_epoch_seconds(bucket.get("reset_time"))))
+    if windows:
+        return _record("antigravity", "ok", windows=windows)
+    return _record("antigravity", "empty", detail="No usage data returned.")
+
+
+def _fetch_antigravity_usage(command: str, timeout: float, cwd: Path) -> dict[str, Any]:
+    # agy reads a prompt from stdin, so never give it the stdin of mash.
+    result = subprocess.run(
+        [command, "usage", "--json"],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        cwd=str(cwd),
+        start_new_session=True,
+    )
+    if result.returncode != 0:
+        err = (result.stderr or result.stdout or "").strip()
+        first = err.splitlines()[0] if err else f"Exit {result.returncode}"
+        lowered = err.lower()
+        # agy 1.5.25 reports an unknown subcommand as an unexpected argument.
+        if any(text in lowered for text in ("unexpected argument", "unknown command", "unknown subcommand", "unrecognized")):
+            return _record("antigravity", "unsupported", detail="Update Antigravity to check subscription usage.")
+        return _record("antigravity", "error", detail=first)
+    try:
+        data = json.loads(result.stdout)
+    except ValueError:
+        return _record("antigravity", "error", detail="Antigravity returned invalid usage JSON.")
+    return _parse_antigravity_usage(data)
+
+
 def _fetch_muse_usage(command: str, timeout: float, cwd: Path) -> dict[str, Any]:
     result = subprocess.run(
         [command, "usage", "--json"],
@@ -427,8 +508,6 @@ def provider_usage(provider: str, timeout: float = 15.0, cwd: Path | None = None
         return _record(provider, "unavailable", detail="Command not found.")
     if provider == "grok":
         return _record(provider, "unsupported", detail="Usage is not available through the CLI yet. Run /usage inside grok.")
-    if provider == "antigravity":
-        return _record(provider, "unsupported", detail="Usage is not available through the CLI or ACP. Run /usage inside agy.")
     workdir = Path(cwd) if cwd is not None else Path.home()
     if not workdir.is_dir():
         workdir = Path.home()
@@ -439,8 +518,14 @@ def provider_usage(provider: str, timeout: float = 15.0, cwd: Path | None = None
             return _fetch_codex_usage(command, timeout, workdir)
         if provider == "muse":
             return _fetch_muse_usage(command, timeout, workdir)
+        if provider == "antigravity":
+            return _fetch_antigravity_usage(command, timeout, workdir)
         return _record(provider, "unsupported", detail="Usage is not available for this provider.")
     except subprocess.TimeoutExpired:
         return _record(provider, "error", detail="The usage check timed out.")
     except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
         return _record(provider, "error", detail=str(exc) or "Cannot read usage.")
+    except Exception:
+        # An unexpected reply shape must not remove the results of the other
+        # providers in the same providers.usage request.
+        return _record(provider, "error", detail="Cannot read usage.")

@@ -801,6 +801,10 @@ class Worker:
 
 
 def main(argv=None):
+    # Stop sends SIGINT to this process (Worker.cancel). A program that starts
+    # `mash serve` in the background can give it an ignored SIGINT, and Python
+    # keeps that setting. Then Stop has no effect. Always use the Python handler.
+    signal.signal(signal.SIGINT, signal.default_int_handler)
     p = argparse.ArgumentParser(prog="mash worker")
     p.add_argument("--workspace", required=True)
     p.add_argument("--state-dir", required=True)
