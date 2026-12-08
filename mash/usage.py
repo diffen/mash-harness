@@ -21,6 +21,19 @@ _CLAUDE_USAGE_LINE = re.compile(
     re.IGNORECASE,
 )
 _CLAUDE_BREAKDOWN_HEADING = "what's contributing"
+# Claude Code does not request plan limits while this variable is truthy. Users
+# often set it in settings.json to stop other traffic. The usage check exists
+# only to make that request, so mash clears the variable for the check process
+# only. Organization-managed settings outrank --settings and still apply.
+_CLAUDE_TRAFFIC_ENV = "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"
+# The windows that Claude Code shows in /usage, in the same order.
+_CLAUDE_WINDOWS = (
+    ("five_hour", "Current session"),
+    ("seven_day", "Current week (all models)"),
+    ("seven_day_sonnet", "Current week (Sonnet only)"),
+)
+# Claude Code shows the Sonnet-only window only for these plans.
+_CLAUDE_SONNET_PLANS = {"max", "team", None}
 _CODEX_PLAN_LABELS = {
     "free": "Free",
     "plus": "Plus",
@@ -65,6 +78,19 @@ def _epoch_seconds(value: Any, *, milliseconds: bool = False) -> int | None:
     if milliseconds or value > 10_000_000_000:
         return int(value // 1000)
     return int(value)
+
+
+def _iso_epoch_seconds(value: Any) -> int | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        moment = datetime.datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=datetime.timezone.utc)
+    # Antigravity sends the Unix epoch when a limit has no reset time.
+    return _epoch_seconds(moment.timestamp())
 
 
 def _window_label(minutes: Any, fallback: str) -> str:
@@ -148,6 +174,72 @@ def _parse_claude_usage(text: str, *, plan: str | None = None,
     if non_header:
         return _record("claude", "ok" if extra_notes else "empty", plan=plan, detail=non_header[0])
     return _record("claude", "empty", plan=plan, detail="No usage data returned.")
+
+
+def _claude_window(label: str, data: Any) -> dict[str, Any] | None:
+    if not isinstance(data, dict):
+        return None
+    pct = _clean_number(data.get("utilization"))
+    if pct is None:
+        return None
+    return _make_window(label, pct, resets_at=_iso_epoch_seconds(data.get("resets_at")))
+
+
+def _parse_claude_get_usage(data: Any, *, plan: str | None = None) -> dict[str, Any]:
+    """Parse the reply to Claude Code's get_usage control request."""
+    if not isinstance(data, dict):
+        return _record("claude", "error", plan=plan, detail="Claude returned an invalid usage reply.")
+    subscription = data.get("subscription_type")
+    subscription = subscription.strip().lower() if isinstance(subscription, str) and subscription.strip() else None
+    if not plan and subscription:
+        plan = f"Claude {subscription.title()}"
+    if data.get("rate_limits_available") is False:
+        return _record(
+            "claude",
+            "unsupported",
+            plan=plan,
+            detail="Plan limits do not apply to this sign-in, for example an API key or a cloud provider.",
+        )
+    limits = data.get("rate_limits")
+    if not isinstance(limits, dict):
+        return _record(
+            "claude",
+            "error",
+            plan=plan,
+            detail="Claude Code did not return plan limits. Check the network and any "
+                   "organization-managed Claude settings.",
+        )
+    windows: list[dict[str, Any]] = []
+    for key, label in _CLAUDE_WINDOWS:
+        if key == "seven_day_sonnet" and subscription not in _CLAUDE_SONNET_PLANS:
+            continue
+        window = _claude_window(label, limits.get(key))
+        if window:
+            windows.append(window)
+    scoped = limits.get("model_scoped") if isinstance(limits.get("model_scoped"), list) else []
+    for item in scoped:
+        if not isinstance(item, dict):
+            continue
+        name = _clean_text(item.get("display_name"), 40)
+        window = _claude_window(f"Current week ({name})" if name else "Current week", item)
+        if window:
+            windows.append(window)
+    notes: list[str] = []
+    extra = limits.get("extra_usage")
+    if isinstance(extra, dict) and extra.get("is_enabled") is True:
+        extra_pct = _clean_number(extra.get("utilization"))
+        if extra.get("spend_limit_reached") is True:
+            notes.append("Extra usage limit reached.")
+        elif extra_pct is not None:
+            notes.append(f"Extra usage: {extra_pct}% of the monthly limit used.")
+        else:
+            notes.append("Extra usage is on.")
+    detail = " · ".join(notes) if notes else None
+    if windows:
+        return _record("claude", "ok", plan=plan, windows=windows, detail=detail)
+    if detail:
+        return _record("claude", "ok", plan=plan, detail=detail)
+    return _record("claude", "empty", plan=plan, detail="No usage data for the current windows.")
 
 
 def _format_credits(balance: Any) -> str | None:
@@ -284,8 +376,12 @@ def _fetch_claude_usage(command: str, timeout: float, cwd: Path) -> dict[str, An
         "--input-format", "stream-json",
         "--output-format", "stream-json",
         "--verbose",
+        # The --settings layer outranks user, project, and local settings. An
+        # empty value is false in Claude Code. The child environment value
+        # covers a variable that the user exported in the shell.
+        "--settings", json.dumps({"env": {_CLAUDE_TRAFFIC_ENV: ""}}),
     ]
-    proc = spawn(args, cwd=cwd)
+    proc = spawn(args, cwd=cwd, env={_CLAUDE_TRAFFIC_ENV: ""})
     rpc = JsonRpc(proc)
     deadline = time.monotonic() + timeout
 
@@ -321,6 +417,26 @@ def _fetch_claude_usage(command: str, timeout: float, cwd: Path) -> dict[str, An
         payload = response.get("response") or {}
         account = payload.get("account") if isinstance(payload.get("account"), dict) else {}
         plan = _clean_text(account.get("subscriptionType"), 80)
+        # Prefer the structured reply. It has exact reset times and does not
+        # change when Claude Code changes the /usage text.
+        proc.send_line({
+            "type": "control_request",
+            "request_id": "mash-usage-read",
+            "request": {"subtype": "get_usage", "skip_behaviors": True},
+        })
+        usage_msg = read_until(
+            lambda m: m.get("type") == "control_response"
+            and (m.get("response") or {}).get("request_id") == "mash-usage-read"
+        )
+        usage_reply = usage_msg.get("response") or {}
+        if usage_reply.get("subtype") == "success":
+            return _parse_claude_get_usage(usage_reply.get("response"), plan=plan)
+        error_text = str(usage_reply.get("error") or "")
+        if usage_reply.get("error_code") != "unsupported_request" \
+                and "unsupported" not in error_text.lower() \
+                and "not supported" not in error_text.lower():
+            return _record("claude", "error", plan=plan, detail=error_text or "Claude could not read usage.")
+        # An older Claude Code has no get_usage request. Use the /usage text.
         commands = payload.get("commands") if isinstance(payload.get("commands"), list) else []
         # Verify that /usage is a built-in local command before sending it, so
         # an older CLI never sends "/usage" to a model turn.
@@ -393,19 +509,6 @@ def _fetch_codex_usage(command: str, timeout: float, cwd: Path) -> dict[str, Any
 
 
 _ANTIGRAVITY_WINDOWS = {"5h": "5-hour window", "weekly": "Weekly"}
-
-
-def _iso_epoch_seconds(value: Any) -> int | None:
-    if not isinstance(value, str) or not value.strip():
-        return None
-    try:
-        moment = datetime.datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    if moment.tzinfo is None:
-        moment = moment.replace(tzinfo=datetime.timezone.utc)
-    # Antigravity sends the Unix epoch when a limit has no reset time.
-    return _epoch_seconds(moment.timestamp())
 
 
 def _parse_antigravity_usage(data: Any) -> dict[str, Any]:
