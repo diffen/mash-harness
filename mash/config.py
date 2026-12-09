@@ -11,7 +11,7 @@ from pathlib import Path
 from .permissions import grok_support_error, opencode_support_error
 
 # Keep "test" last. Provider selection offers PROVIDERS[:-1].
-PROVIDERS = ("claude", "codex", "grok", "muse", "antigravity", "opencode", "test")
+PROVIDERS = ("antigravity", "claude", "codex", "grok", "muse", "opencode", "test")
 PRESETS = {"claude": "claude-code", "codex": "codex-cli", "grok": "grok",
            "muse": "muse", "antigravity": "antigravity", "opencode": "opencode", "test": "test"}
 # ACP hosts: the `acp --help` text that shows ACP support, and the update hint.

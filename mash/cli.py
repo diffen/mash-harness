@@ -149,7 +149,7 @@ class Application:
             if result["available"]:
                 available.append(provider)
         if not available:
-            self.ui.show("No provider is available. Check claude, codex, grok, muse, agy, and opencode.")
+            self.ui.show("No provider is available. Check agy, claude, codex, grok, muse, and opencode.")
             return False
         selected = {}
         for role in missing:
@@ -191,7 +191,7 @@ class Application:
             if result["available"]:
                 available.append(provider)
         if not available:
-            self.ui.show("No provider is available. Check claude, codex, grok, muse, agy, and opencode.")
+            self.ui.show("No provider is available. Check agy, claude, codex, grok, muse, and opencode.")
         return available
 
     def configure_roles(self, role_name=None):
