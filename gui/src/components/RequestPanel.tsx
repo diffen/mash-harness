@@ -78,7 +78,7 @@ function QuestionField({ item, index, value, onChange, form }: { item: QuestionI
       {freeText && (
         <input
           className="mt-2 w-full rounded-md border border-line bg-panel px-3 py-2"
-          placeholder={item.options.length ? "Or type your own answer" : "Type your answer"}
+          placeholder={item.options.length ? (item.other_adds && item.multi ? "Add your own answer" : "Or type your own answer") : "Type your answer"}
           value={value.text}
           onChange={(e) => onChange({ selected: e.target.value && !item.multi ? [] : value.selected, text: e.target.value })}
         />

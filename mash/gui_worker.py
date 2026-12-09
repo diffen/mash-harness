@@ -434,6 +434,7 @@ class RemoteUI(UI):
                 shown.append({"header": safe_text(item.get("header") or ""), "text": safe_text(q["text"]),
                               "options": [safe_text(o) for o in q.get("options", [])],
                               "multi": bool(q.get("multi")), "other": bool(q.get("other")),
+                              "other_adds": bool(q.get("other_adds")),
                               "hints": [safe_text(h) for h in item.get("hints", ())],
                               "value": value, "error": error})
             extra = {}
@@ -699,7 +700,7 @@ class Worker:
 
         All checks run before apply_roles stops the session of the old choice.
         """
-        from .config import probe
+        from .config import probe, probe_error
         from .models import validate_efforts
         app = self.app
         if role not in ROLES:
@@ -715,11 +716,9 @@ class Worker:
             raise ValueError("A chat has no reviewer. Add a reviewer instead.")
         if c.data["turn_phase"] == "finalizing":
             raise ValueError("Finish the pending log acceptance before you change a role. Run the implementer or the reviewer first.")
-        result = probe(choice["provider"])
-        if not result["available"]:
-            raise ValueError(f"{choice['provider']} is unavailable: {result['detail']}")
-        if not result.get("relay", True):
-            raise ValueError(f"{choice['provider']} is installed but needs an update: {result['detail']}")
+        error = probe_error(choice["provider"], probe(choice["provider"]))
+        if error:
+            raise ValueError(error)
         validate_efforts({role: choice}, Path(c.data["workspace"]))
         app.apply_roles({role: choice}, role)
 

@@ -611,6 +611,9 @@ def provider_usage(provider: str, timeout: float = 15.0, cwd: Path | None = None
         return _record(provider, "unavailable", detail="Command not found.")
     if provider == "grok":
         return _record(provider, "unsupported", detail="Usage is not available through the CLI yet. Run /usage inside grok.")
+    if provider == "opencode":
+        # `opencode stats` reports token use, not subscription limits.
+        return _record(provider, "unsupported", detail="OpenCode does not report subscription limits. Run opencode stats for token use.")
     workdir = Path(cwd) if cwd is not None else Path.home()
     if not workdir.is_dir():
         workdir = Path.home()

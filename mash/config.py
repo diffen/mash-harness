@@ -8,11 +8,15 @@ import shutil
 import subprocess
 import tomllib
 from pathlib import Path
-from .permissions import grok_support_error
+from .permissions import grok_support_error, opencode_support_error
 
-PROVIDERS = ("claude", "codex", "grok", "muse", "antigravity", "test")
+# Keep "test" last. Provider selection offers PROVIDERS[:-1].
+PROVIDERS = ("claude", "codex", "grok", "muse", "antigravity", "opencode", "test")
 PRESETS = {"claude": "claude-code", "codex": "codex-cli", "grok": "grok",
-           "muse": "muse", "antigravity": "antigravity", "test": "test"}
+           "muse": "muse", "antigravity": "antigravity", "opencode": "opencode", "test": "test"}
+# ACP hosts: the `acp --help` text that shows ACP support, and the update hint.
+ACP_HELP = {"antigravity": ("Start the Agent Client Protocol", "Update Antigravity to a version with ACP support."),
+            "opencode": ("Agent Client Protocol", "Update OpenCode to a version with ACP support.")}
 # The reviewer value for "no reviewer" in the configuration and on the command line.
 NO_REVIEWER = "none"
 
@@ -145,31 +149,73 @@ def save_defaults(roles, path=None):
 
 
 def probe(provider):
+    """Check one provider. Never raise: an unexpected error makes only this provider unavailable."""
+    try:
+        return _probe(provider)
+    except Exception as exc:
+        executable = "agy" if provider == "antigravity" else provider
+        return {"provider": provider, "command": executable, "available": False, "relay": False,
+                "update_required": False, "detail": f"The provider check failed: {exc}"}
+
+
+def _probe(provider):
     if provider == "test":
-        return {"provider": provider, "available": True, "command": "built-in", "detail": "Offline test agent.", "relay": True}
+        return {"provider": provider, "available": True, "command": "built-in", "detail": "Offline test agent.", "relay": True,
+                "update_required": False}
     executable = "agy" if provider == "antigravity" else provider
     command = shutil.which(executable)
     detail = "Command not found."
     available = False
     if command:
         try:
-            result = subprocess.run([command, "--version"], capture_output=True, text=True, timeout=15)
+            # A provider can print text that is not UTF-8. Show it with replacement
+            # characters; the exit code decides availability.
+            result = subprocess.run([command, "--version"], capture_output=True, text=True,
+                                    errors="replace", timeout=15)
             available = result.returncode == 0
             detail = (result.stdout or result.stderr).strip() or f"Exit {result.returncode}"
-            if available and provider == "antigravity":
+            if available and provider in ACP_HELP:
+                marker, hint = ACP_HELP[provider]
                 acp = subprocess.run([command, "acp", "--help"], capture_output=True,
-                                     text=True, timeout=15)
-                available = acp.returncode == 0 and "Start the Agent Client Protocol" in (acp.stdout + acp.stderr)
+                                     text=True, errors="replace", timeout=15)
+                available = acp.returncode == 0 and marker in (acp.stdout + acp.stderr)
                 if not available:
-                    detail += ". Update Antigravity to a version with ACP support."
+                    detail += ". " + hint
         except (OSError, subprocess.TimeoutExpired) as exc:
             available = False
             detail = str(exc)
-    relay_error = grok_support_error(detail) if provider == "grok" and available else None
+    relay_error = None
+    # False when an update of the provider does not correct the relay error.
+    update_required = True
+    if available and provider == "grok":
+        relay_error = grok_support_error(detail)
+    elif available and provider == "opencode":
+        relay_error = opencode_support_error(detail)
+        if not relay_error:
+            try:
+                from .opencode_host import check_lock
+                relay_error = check_lock()
+            except Exception as exc:  # The probe of the other providers must continue.
+                relay_error = f"Mash cannot use its OpenCode lock: {exc}"
+            update_required = not relay_error
     if relay_error:
         detail += " " + relay_error
+    relay = available and not relay_error
     return {"provider": provider, "command": command or executable,
-            "available": available, "relay": available and not relay_error, "detail": detail}
+            "available": available, "relay": relay, "detail": detail,
+            "update_required": bool(available and not relay and update_required)}
+
+
+def probe_error(provider, result):
+    """Return the task-start error for a probe result, or None when the provider can start."""
+    if not result["available"]:
+        return f"{provider} is unavailable: {result['detail']}"
+    if not result.get("relay", True):
+        if result.get("update_required", True):
+            return f"{provider} is installed but needs an update: {result['detail']}"
+        # An update does not correct this problem, for example an unusable OpenCode lock.
+        return f"{provider} is installed but cannot start: {result['detail']}"
+    return None
 
 
 def settings(args, config):

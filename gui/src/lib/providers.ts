@@ -13,7 +13,13 @@ export interface ProviderOption {
 }
 
 export function providerOption(p: ProbeResult): ProviderOption {
-  const suffix = !p.available ? " (not installed)" : !p.relay ? " (update required)" : "";
+  const suffix = !p.available
+    ? " (not installed)"
+    : !p.relay
+      ? p.update_required === false
+        ? " (cannot start)"
+        : " (update required)"
+      : "";
   return {
     value: p.provider,
     label: `${p.provider}${suffix}`,

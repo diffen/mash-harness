@@ -7,9 +7,9 @@ import tempfile
 from pathlib import Path
 from . import __version__
 from .exchange import initialize_workspace
-from .config import PROVIDERS, config_path, positive, probe, read_config, save_defaults, save_roles, settings
+from .config import PROVIDERS, config_path, positive, probe, probe_error, read_config, save_defaults, save_roles, settings
 from .engine import Engine, YOLO_WARNING
-from .models import ModelCatalog, discover_models, discover_efforts, validate_efforts
+from .models import LIVE_EFFORT_PROVIDERS, ModelCatalog, discover_models, discover_efforts, validate_efforts
 from .state import Conversation, list_conversations
 from .ui import UI
 
@@ -52,7 +52,10 @@ CHAT_ONLY = ("This conversation is a chat. Send a message, use /review to add a 
 def provider_status(result):
     if not result['available']:
         return 'unavailable'
-    return 'available' if result.get('relay', True) else 'installed; update required'
+    if result.get('relay', True):
+        return 'available'
+    # The detail gives the reason. An update corrects only some reasons.
+    return 'installed; update required' if result.get('update_required', True) else 'installed; cannot start'
 
 
 def parser():
@@ -146,7 +149,7 @@ class Application:
             if result["available"]:
                 available.append(provider)
         if not available:
-            self.ui.show("No provider is available. Check claude, codex, grok, muse, and agy.")
+            self.ui.show("No provider is available. Check claude, codex, grok, muse, agy, and opencode.")
             return False
         selected = {}
         for role in missing:
@@ -188,7 +191,7 @@ class Application:
             if result["available"]:
                 available.append(provider)
         if not available:
-            self.ui.show("No provider is available. Check claude, codex, grok, muse, and agy.")
+            self.ui.show("No provider is available. Check claude, codex, grok, muse, agy, and opencode.")
         return available
 
     def configure_roles(self, role_name=None):
@@ -279,7 +282,7 @@ class Application:
         else:
             model = values[index]
         options = catalog.effort_options(model)
-        if provider in {"grok", "antigravity"} and options.levels is None:
+        if provider in LIVE_EFFORT_PROVIDERS and options.levels is None:
             key = (provider, model)
             if key not in effort_cache:
                 self.ui.show(f"Read effort choices for the selected {provider} model...")
@@ -333,11 +336,9 @@ class Application:
         self.ui.show("Use /save-defaults to keep these choices for future runs.")
 
     def check_provider(self, provider):
-        result = probe(provider)
-        if not result["available"]:
-            raise ValueError(f"{provider} is unavailable: {result['detail']}")
-        if not result.get("relay", True):
-            raise ValueError(f"{provider} is installed but needs an update: {result['detail']}")
+        error = probe_error(provider, probe(provider))
+        if error:
+            raise ValueError(error)
 
     def start_task(self, text):
         if not self.select_roles():
@@ -832,14 +833,36 @@ class Application:
         return 0
 
 
+def selected_providers(args, config):
+    """Return the providers of the effective roles, with the same precedence as task startup.
+
+    A command-line role replaces the saved `[roles]` value, and `--reviewer none`
+    means no reviewer. An `[agents.<name>]` section only gives settings for a
+    provider when it is selected, so it does not select that provider.
+    """
+    roles = settings(args, config)["roles"]
+    return {choice["provider"] for choice in roles.values() if choice and choice.get("provider")}
+
+
 def doctor(args, config, ui):
+    """Check the providers. Most users install only some providers.
+
+    A provider that is not ready fails the check only when the user selected
+    it. The check also fails when no provider is ready, or when a deep check fails.
+    """
     failed = False
+    selected = selected_providers(args, config)
+    ready = []
     for provider in PROVIDERS:
         result = probe(provider)
         ui.show(f"{provider}: {provider_status(result)}; {result['command']}; relay: {result['relay']}; {result['detail']}")
         if not result["available"] or not result["relay"]:
-            failed = True
+            if provider in selected:
+                failed = True
+                ui.show(f"Problem: your configuration or command selects {provider}, but it is not ready.")
             continue
+        if provider != "test":
+            ready.append(provider)
         if args.deep:
             with tempfile.TemporaryDirectory(prefix="mash-doctor-") as tmp:
                 root = Path(tmp)
@@ -868,6 +891,11 @@ def doctor(args, config, ui):
                 finally:
                     engine.stop()
                     ui.end_stream()
+    if ready:
+        ui.show(f"Ready providers: {', '.join(ready)}. Providers that are not installed are not a problem unless you select them.")
+    else:
+        failed = True
+        ui.show("Problem: no provider is ready. Install and sign in to at least one provider CLI.")
     return int(failed)
 
 

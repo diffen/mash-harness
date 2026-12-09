@@ -12,6 +12,59 @@ def grok_support_error(version):
     return None
 
 
+# A mash support choice: OpenCode 2.4.6 is the oldest version that passed the mash live checks.
+OPENCODE_MIN_VERSION = (2, 4, 6)
+
+
+def opencode_support_error(version):
+    match = re.search(r"(\d+)\.(\d+)\.(\d+)", str(version or ""))
+    if not match or tuple(map(int, match.groups())) < OPENCODE_MIN_VERSION:
+        minimum = ".".join(map(str, OPENCODE_MIN_VERSION))
+        return (f"Mash supports OpenCode {minimum} or later. Update OpenCode. "
+                "Then retry, or select another provider.")
+    return None
+
+
+_PATCH_FILE = re.compile(r"^\*\*\* (Add|Update) File: (.+)$")
+
+
+def _single_patch_target(text, changes):
+    """Return the file of an OpenCode patch that adds or updates exactly one file.
+
+    A delete, a move, several files, or any other patch header returns None.
+    The one diff that OpenCode sends must be for the same file.
+    """
+    if not isinstance(text, str) or len(changes) != 1 or not isinstance(changes[0], dict):
+        return None
+    diff_path = changes[0].get("path")
+    if changes[0].get("type") != "diff" or not isinstance(diff_path, str) or not os.path.isabs(diff_path):
+        return None
+    lines = text.strip().splitlines()
+    if len(lines) < 3 or lines[0].strip() != "*** Begin Patch" or lines[-1].strip() != "*** End Patch":
+        return None
+    files = []
+    for line in lines[1:-1]:
+        if not line.startswith("***"):
+            continue  # Hunk lines start with "+", "-", " ", or "@@".
+        match = _PATCH_FILE.match(line.strip())
+        if match:
+            files.append(match.group(2).strip())
+        elif line.strip() != "*** End of File":
+            return None  # Delete File, Move to, and unknown headers need the user.
+    # Only an absolute patch path is exact. A relative path depends on a base
+    # directory that mash cannot verify, so it needs the user.
+    if len(files) != 1 or files[0] != diff_path:
+        return None
+    return diff_path
+
+
+def _locations_match(tool, path):
+    """Return True when every file location in the ACP tool call is `path`."""
+    locations = tool.get("locations") or []
+    return isinstance(locations, list) and all(
+        isinstance(location, dict) and location.get("path") == path for location in locations)
+
+
 def file_write_path(req):
     """Return one explicit file target. Never infer a target from shell text."""
     if req.kind == "fs_write":
@@ -21,13 +74,19 @@ def file_write_path(req):
     if req.name == "session/request_permission":
         tool = req.raw.get("params", {}).get("toolCall", {})
         raw = tool.get("rawInput") or {}
-        if tool.get("name") == "write_file" and tool.get("kind") == "edit":
+        # Antigravity write_file uses "Path". OpenCode write uses "path".
+        path_key = {"write_file": "Path", "write": "path"}.get(tool.get("name"))
+        if path_key and tool.get("kind") == "edit":
             # ACP reports the write target in both the arguments and the diff.
             changes = tool.get("content") or []
             if len(changes) == 1 and isinstance(changes[0], dict) and changes[0].get("type") == "diff":
-                path = raw.get("Path")
-                if path == changes[0].get("path"):
+                path = raw.get(path_key)
+                if (isinstance(path, str) and path == changes[0].get("path")
+                        and (path_key != "path" or _locations_match(tool, path))):
                     return path
+        if tool.get("name") in {"patch", "apply_patch"} and tool.get("kind") == "edit":
+            path = _single_patch_target(raw.get("patchText"), tool.get("content") or [])
+            return path if path and _locations_match(tool, path) else None
         if raw.get("variant") in {"Write", "SearchReplace"}:
             return raw.get("file_path")
     if req.name == "item/fileChange/requestApproval":

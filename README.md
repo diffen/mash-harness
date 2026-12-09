@@ -5,7 +5,7 @@
 <h1 align="center">mash: Pair programming for AI agents</h1>
 
 <p align="center">
-  Use your subscription: Claude Code · Codex CLI · Grok · Muse · Antigravity<br />
+  Use your subscription: Claude Code · Codex CLI · Grok · Muse · Antigravity · OpenCode<br />
   Python 3.11+ · Zero runtime dependencies · CLI + macOS desktop app · MIT License
 </p>
 
@@ -13,7 +13,7 @@
 
 `mash` (**Multi Agent Super Harness**) lets you send a task to a pair of agents (one implementer and one reviewer) rather than a single agent. The result is higher quality output because of the forced review. The implementer and reviewer pass work back and forth over plain Markdown logs until the reviewer writes `Blockers: No`.
 
-mash uses Claude Code CLI, Codex CLI, agy (Antigravity CLI), grok CLI and muse CLI so you can use your existing subscriptions. Mash runs these first-party CLIs inside a deterministic Python loop, keeping your auth, skills, plugins, and MCP servers intact.
+mash uses Claude Code CLI, Codex CLI, agy (Antigravity CLI), grok CLI, muse CLI and opencode CLI so you can use your existing subscriptions. Mash runs these first-party CLIs inside a deterministic Python loop, keeping your auth, skills, plugins, and MCP servers intact.
 
 ---
 
@@ -145,14 +145,17 @@ Install and sign in to whichever first-party CLIs you already use. Mix any two p
 | **Grok** (`grok`) | `grok agent --no-leader stdio` (ACP) | ACP config options + effort check | Requires Grok **1.0.30+**. Workspace-scoped host filesystem relay. |
 | **Muse** (`muse`) | `muse serve` over MSP | Live model selection | Tested on Muse Code 1.2.1 (macOS arm64). Explicit effort values are rejected until per-model support is verified. |
 | **Antigravity** (`antigravity`) | `agy acp` | ACP models + thinking levels | Sign in to `agy`. See [Antigravity ACP setup](https://antigravity.google/docs/cli/acp). |
+| **OpenCode** (`opencode`) | `opencode acp` | ACP models + effort levels | Mash supports OpenCode **2.4.6+** (the version that passed the mash live checks). Uses the models of the providers that you configured in OpenCode. |
 | **Test agent** (`test`) | Built-in offline host | — | Deterministic scripted agent for trying mash or running tests without accounts. |
 
 Check your local provider setup any time:
 
 ```sh
 mash doctor          # Check CLI versions and permission relay support
-mash doctor --deep   # Run a tiny live turn through each installed host (uses quota)
+mash doctor --deep   # Run a tiny live turn through each ready provider (uses quota)
 ```
+
+You only need the providers that you use. `mash doctor` lists every provider, but a provider that is not installed is not a problem. The check fails only when no provider is ready, when a provider of your effective roles is not ready, or when a deep check fails. The effective roles use the same rules as a task: `--implementer` and `--reviewer` replace the saved `[roles]` values, and `--reviewer none` means no reviewer. An `[agents.<name>]` section alone does not select a provider.
 
 ---
 
@@ -263,7 +266,7 @@ mode = "relay"
 ```
 
 - Set `reviewer = "none"` in `[roles]` to default to chat mode.
-- Optional `[agents.claude]`, `[agents.codex]`, `[agents.grok]`, `[agents.muse]`, `[agents.antigravity]`, and `[agents.test]` sections accept `model`, `effort`, and the matching `preset`.
+- Optional `[agents.claude]`, `[agents.codex]`, `[agents.grok]`, `[agents.muse]`, `[agents.antigravity]`, `[agents.opencode]`, and `[agents.test]` sections accept `model`, `effort`, and the matching `preset`.
 - **Effort precedence:** `/roles` → CLI flag → `[roles]` key → `[agents.<provider>]` key → provider default. An empty effort string (`""`) in `[roles]` selects the provider default and does not fall through to `[agents.<provider>]`. Explicit effort values are validated against the model's supported levels before any task prompt is sent.
 - **Yolo cannot be set in `config.toml`** — pass `--yolo` / `--permission-mode bypass` or use `/yolo`.
 
@@ -294,11 +297,13 @@ Deletion displays both the canonical directory and the workspace exchange direct
 </details>
 
 <details>
-<summary><strong>Provider-specific notes (Claude, Codex, Grok, Muse, Antigravity)</strong></summary>
+<summary><strong>Provider-specific notes (Claude, Codex, Grok, Muse, Antigravity, OpenCode)</strong></summary>
 
-- **Model & effort discovery:** `/roles` queries each provider once per command (20-second timeout, no task prompt sent): Claude initialization + `get_settings`, Codex `model/list` + `config/read`, and Grok/Antigravity ACP session config options.
+- **Model & effort discovery:** `/roles` queries each provider once per command (20-second timeout, no task prompt sent): Claude initialization + `get_settings`, Codex `model/list` + `config/read`, and Grok/Antigravity/OpenCode ACP session config options.
 - **Grok (1.0.30+):** Mash forces permission requests per session without editing your Grok config. For Grok's host filesystem methods (`fs/write_text_file`, etc.), writes are restricted to the workspace (including `.mash/exchange/`) and reads also allow Grok user/bundled skills, Claude user skills/plugin cache, and shared skills in `~/.agents/skills` (honoring `GROK_HOME` and `CLAUDE_CONFIG_DIR`). Shell writes are not governed by that allow-list and go through normal permission prompts. Writes targeting only the running role's assigned log are auto-approved; a single Write or exact Edit approval is reused once for the matching file operation. If you grant a Grok session-level approval and later run `/yolo off`, mash resets the Grok session to clear the grant while carrying forward accepted logs and user instructions.
 - **Antigravity:** Runs `agy acp` with your signed-in account and relays native forms/questions and one-action yolo approvals. If Antigravity cannot read a saved session, mash preserves its ID so you can retry or swap the role.
+- **OpenCode (2.4.6+):** Runs `opencode acp` with your OpenCode configuration, providers, and agents. Mash supports OpenCode 2.4.6 and later because 2.4.6 is the version that passed the mash live checks; mash refuses older versions with an update instruction. (OpenCode 1.x does not give its native `question` tool to ACP clients.) Mash relays native questions (for a multiple choice, enter `1, /other TEXT` to add your own answer to the selected options) and the permission requests that your OpenCode permission rules ask for. In OpenCode 2 these rules are in the `permissions` array, for example `{"action": "shell", "resource": "*", "effect": "ask"}`. With the OpenCode default rules, most tools run without a request. Mash approves only these log writes automatically: a `write` of the assigned log, or a `patch` that adds or updates only that file and names it with its exact absolute path. Mash keeps your agent and its permission rules. A chat works with any agent. Before a task turn, which must write a log, mash stops if the session uses the read-only `plan` agent: set `default_agent` to an agent that can write files and retry. If the session still uses `plan`, use `/reset-session <role>`. If OpenCode reports that a saved session does not exist, mash starts a new session. OpenCode does not report subscription limits, so the desktop app usage summary shows it as unsupported.
+- **OpenCode default model:** Since OpenCode 2.4.5, without a configured `model`, OpenCode uses the model of your latest saved session (in any project) for a new session. A `/roles` effort lookup for another model sets that model in a temporary session. Mash deletes that session after the lookup, and a per-user lock makes other mash model reads and OpenCode session starts wait until the delete is done. The lock is in the private directory `/tmp/mash-<uid>`. The path does not depend on `~/.mash`, `--state-dir`, `MASH_STATE_DIR`, or `TMPDIR`, so all mash processes use the same lock. If mash cannot use the lock, the provider list shows OpenCode as `cannot start` with the reason; an update of OpenCode does not correct this. A role session is a real session, so a role with an explicit model can change the default for a later role with `Provider default`. Mash shows the model that a `Provider default` role uses and checks an explicit effort against that model before task work. To fix the model, set `model` in your OpenCode configuration or select a model for each OpenCode role.
 - **Muse:** Runs `muse serve` over MSP. Live release checks passed with Muse Code 1.2.1 on macOS arm64 (permissions, native questions, yolo toggling, cancellation, exact session resume, model selection, workspace log exchange, and reviewer cleanup). Keep effort at provider default — mash rejects explicit Muse effort values until per-model support is verified.
 
 </details>

@@ -505,7 +505,13 @@ class Server:
         results = {}
 
         def check(provider):
-            results[provider] = probe(provider)
+            try:
+                results[provider] = probe(provider)
+            except Exception as exc:
+                # One failed check must not remove the results of the other providers.
+                results[provider] = {"provider": provider, "command": provider, "available": False,
+                                     "relay": False, "update_required": False,
+                                     "detail": f"The provider check failed: {exc}"}
 
         providers = gui_providers()
         threads = [threading.Thread(target=check, args=(p,)) for p in providers]

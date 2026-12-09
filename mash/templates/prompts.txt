@@ -38,7 +38,7 @@ Rules:
 - You may read older turn logs of this conversation in its exchange history directory. Some older files are attempts that mash did not accept. A file is not accepted only because it exists. Do not use logs from other conversations.
 - If you continue an interrupted turn, your assigned write file can contain partial work that mash did not accept.
 - Write your log only to your assigned write file. Do not invent a different path. Do not change accepted logs, logs of the other role, past output files, or `.mash/.gitignore`.
-- Write the log with your file-write or file-edit tool, for example `Write`, `apply_patch`, or `write_file`. Mash approves a file-tool write to the assigned path automatically. Do not write the log with a shell command, such as `cat > file` or a heredoc. A shell write needs a user approval, and your turn waits until the user answers.
+- Write the log with your file-write or file-edit tool, for example `Write`, `apply_patch`, or `write_file`. Mash automatically approves a write to the assigned path with a supported file tool. A provider note in the turn message can name the supported tools; other writes can wait for a user approval. Do not write the log with a shell command, such as `cat > file` or a heredoc. A shell write needs a user approval, and your turn waits until the user answers.
 - Write the log as plain Markdown. Do not wrap the full file in a code fence. Code blocks inside the log are permitted.
 - Write `None` in a required section that has no entry.
 

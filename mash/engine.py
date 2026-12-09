@@ -2,9 +2,10 @@
 import json
 from pathlib import Path
 from .permissions import is_assigned_log
-from .hosts import HOSTS, HostResumeError, SessionUnavailableError
+from .hosts import HOSTS, HostResumeError, HostStartError, SessionUnavailableError
 from .antigravity_host import FORM, form_answer
 from . import muse_host as _muse_host  # noqa: F401  (registers muse in HOSTS)
+from . import opencode_host as _opencode_host  # noqa: F401  (registers opencode in HOSTS)
 from .models import validate_efforts
 from .prompts import chat_prompt_details, role_prompt, turn_prompt
 from .protocol import Scene, Decision, QUESTION, FS_READ, FS_WRITE, COMPLETED
@@ -346,9 +347,28 @@ class Engine:
         self.c.save()
         if resumed_confirmed:
             self.c.event("session_resumed", role=role, session_id=host.session_id, session_resumed=True)
+        if (provider == "opencode" and not self.c.data["roles"][role].get("model")
+                and getattr(host, "resolved_model", None)):
+            # The OpenCode default can follow the latest saved session, also one of the other role.
+            self.ui.show(f"The {role} uses the OpenCode default model: {host.resolved_model}.")
         needs_prompt = not self.c.data["session_prompt_sent"][role]
         continuing = self._session_has_context(role, host)
         return host, needs_prompt, bool(not continuing and needs_prompt and replacement_notice)
+
+    def _check_log_writer(self, role, host):
+        """Stop before a task turn when the session agent cannot write the protocol log.
+
+        A chat turn writes no log, so chats do not use this check.
+        """
+        agent = getattr(host, "read_only_agent", lambda: None)()
+        if not agent:
+            return
+        msg = (f"The {role} OpenCode session uses the read-only `{agent}` agent, so it cannot write the {role} log. "
+               f"Mash did not send the turn. Set `default_agent` in your OpenCode configuration to an agent that "
+               f"can write files, for example `build`, then retry. If the session still uses `{agent}`, "
+               f"use /reset-session {role} to start a new session.")
+        self._set_resume_error(role, msg)
+        raise HostStartError(msg)
 
     def _allow(self, req):
         if req.name == "approval/request":
@@ -485,15 +505,21 @@ class Engine:
         message = req.raw["params"].get("message") or "The agent has a question."
         questions = [dict(id=q["id"], question=q["text"], options=q["options"],
                           multi_select=q["multi"]) for q in req.questions]
+        for record, q in zip(questions, req.questions):
+            if q.get("header"):
+                record["header"] = q["header"]
         items = []
         for q in req.questions:
             hints = []
             if q["multi"]:
                 hints.append("Use commas between option numbers.")
-            if q["other"]:
+            if q.get("other_adds"):
+                hints.append("To add your own answer, type /other followed by your answer, "
+                             "after any option numbers. Example: 1, /other TEXT")
+            elif q["other"]:
                 hints.append("To enter your own answer, type /other followed by your answer.")
             hints.append("Enter /decline to decline or /cancel to cancel this form.")
-            items.append(dict(question=q, header=None, hints=hints))
+            items.append(dict(question=q, header=q.get("header"), hints=hints))
 
         def parse(index, raw):
             text = raw.strip()
@@ -751,6 +777,7 @@ class Engine:
                     active_role = role
                     host, new, replacement = self.host(role)
                     active_host = host
+                    self._check_log_writer(role, host)
                     fresh_session = not self._session_has_context(role, host)
                     replacement = bool(fresh_session and (
                         replacement or force_replacement

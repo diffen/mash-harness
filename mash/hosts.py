@@ -10,6 +10,7 @@ selects. There is no fallback host mode and no fallback permission mode.
 | Grok | `grok agent --no-leader stdio` with client filesystem methods |
 | Muse | `muse serve` over MSP; implemented in `muse_host.py` |
 | Antigravity | `agy acp`; implemented in `antigravity_host.py` |
+| OpenCode | `opencode acp`; implemented in `opencode_host.py` |
 """
 
 from __future__ import annotations

@@ -27,6 +27,8 @@ class Activity:
         self.claude_blocks = {}
         self.claude_streamed = []
         self.claude_message = 0
+        # Tool call IDs of an ACP native question tool. Engine.policy shows the question.
+        self.question_tools = set()
         self._anon_seq = 0
         self._open_anon = []
         self._last_output_key = None
@@ -239,7 +241,7 @@ class Activity:
             self.claude(msg)
         elif self.provider == "codex":
             self.codex(msg)
-        elif self.provider in {"grok", "antigravity"}:
+        elif self.provider in {"grok", "antigravity", "opencode"}:
             self.acp(msg)
         elif self.provider == "muse":
             self.muse(msg)
@@ -435,6 +437,12 @@ class Activity:
             tid = self._first_valid_id(update.get("toolCallId"))
             if self.provider == "antigravity" and update.get("name") == "ask_question":
                 return
+            if self.provider == "opencode":
+                # OpenCode names the tool only in the first tool_call event.
+                if kind == "tool_call" and update.get("name") == "question" and tid is not None:
+                    self.question_tools.add(tid)
+                if tid in self.question_tools:
+                    return
             raw_name = update.get("title") or update.get("kind")
             raw_input = update.get("rawInput")
             if kind == "tool_call":

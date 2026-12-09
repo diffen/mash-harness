@@ -60,10 +60,18 @@ def _choices(rows, id_key, name_key):
     return list(choices.items())
 
 
+# ACP providers report effort choices only for the model of a live session.
+# Mash starts one more session without a prompt to read them for another model.
+LIVE_EFFORT_PROVIDERS = frozenset({"grok", "antigravity", "opencode"})
+
+
 def discover_models(provider, workspace, timeout=20, *, model=None):
     """Return model choices and the default. Raise on failure or an empty list."""
     if provider == "antigravity":
         from .antigravity_host import discover
+        return discover(workspace, timeout, model)
+    if provider == "opencode":
+        from .opencode_host import discover
         return discover(workspace, timeout, model)
     command = which_or_raise(provider)
     if provider == "claude":
@@ -278,7 +286,7 @@ def validate_efforts(roles, workspace):
                 catalogs[provider] = discover_models(provider, workspace)
             options = catalogs[provider].effort_options(choice["model"])
             key = (provider, choice["model"])
-            if provider in {"grok", "antigravity"} and options.levels is None:
+            if provider in LIVE_EFFORT_PROVIDERS and options.levels is None:
                 if key not in options_cache:
                     options_cache[key] = discover_efforts(provider, workspace, choice["model"])
                 options = options_cache[key]

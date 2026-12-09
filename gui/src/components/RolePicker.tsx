@@ -4,7 +4,7 @@ import { providerHint, providerOption } from "../lib/providers";
 import type { Catalog, EffortOptions, Role, RoleChoice } from "../lib/types";
 import { Field, Select, roleName } from "./ui";
 
-const ASK_EFFORTS = new Set(["grok", "antigravity"]);
+const ASK_EFFORTS = new Set(["grok", "antigravity", "opencode"]);
 const CUSTOM = "__custom__";
 const NONE = "__none__";
 const EMPTY: RoleChoice = { provider: null, model: null, effort: null };

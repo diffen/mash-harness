@@ -158,6 +158,8 @@ export interface QuestionItem {
   options: string[];
   multi: boolean;
   other: boolean;
+  // A form adds the typed answer to the selected options (OpenCode multiple choice).
+  other_adds?: boolean;
   hints: string[];
   value: string;
   error: string | null;
@@ -226,6 +228,8 @@ export interface ProbeResult {
   command: string;
   available: boolean;
   relay: boolean;
+  // False when an update of the provider does not correct the relay problem.
+  update_required?: boolean;
   detail: string;
 }
 

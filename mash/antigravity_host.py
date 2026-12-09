@@ -1,9 +1,15 @@
-"""Run one Antigravity ACP process and one session for each Mash role."""
+"""Run one ACP process and one session for each Mash role.
 
+AntigravityHost runs `agy acp`. OpenCodeHost in `opencode_host.py` uses the
+same ACP flow with different class attributes.
+"""
+
+import contextlib
 import time
 
 from . import __version__
-from .hosts import HOSTS, TICK, Host, HostResumeError, HostStartError, _is_server_request
+from .hosts import (HOSTS, TICK, Host, HostResumeError, HostStartError, SessionUnavailableError,
+                    _is_server_request)
 from .models import EffortOptions, ModelCatalog, _choices, _levels, config_option
 from .protocol import (CANCELLED, COMPLETED, DIED, FAILED, PERMISSION, QUESTION,
                        Decision, Scene, TurnResult, allow_all)
@@ -13,20 +19,26 @@ FORM = "elicitation/create"
 APPROVAL = "session/request_permission"
 
 
-def _questions(schema):
-    """Map the native ask_question form to questions and wire values."""
+def _questions(schema, *, label="Antigravity", other_suffix="_other", header_title=False, other_adds=False):
+    """Map the native question form to questions and wire values.
+
+    `other_suffix` names the optional free-text field of each question.
+    With `header_title`, the field title is a short header and the field
+    description is the question text. With `other_adds`, the provider adds
+    the free text of a multiple-choice question to the selected options.
+    """
     if schema.get("type") != "object" or not isinstance(schema.get("properties"), dict):
-        raise ValueError("Antigravity sent an invalid form.")
+        raise ValueError(f"{label} sent an invalid form.")
     fields = schema["properties"]
     required = schema.get("required") or []
     questions = []
     for key, field in fields.items():
-        if key.endswith("_other") and key[:-6] in fields:
+        if key.endswith(other_suffix) and key[:-len(other_suffix)] in fields:
             continue
         kind = field.get("type")
         multi = kind == "array"
         if kind not in {"array", "string"}:
-            raise ValueError("Antigravity sent an unsupported form field.")
+            raise ValueError(f"{label} sent an unsupported form field.")
         choices = field.get("items", {}) if multi else field
         rows = choices.get("oneOf") or choices.get("anyOf") or []
         labels = [row["title"] for row in rows] if rows else choices.get("enum", [])
@@ -34,21 +46,79 @@ def _questions(schema):
         if (not all(isinstance(v, str) for v in [*labels, *values])
                 or len(values) != len(set(values))
                 or (multi and not labels)):
-            raise ValueError("Antigravity sent invalid form choices.")
-        other = key + "_other"
-        questions.append(dict(id=key, text=field.get("title") or field.get("description") or key,
-                              options=labels, values=values, multi=multi,
-                              other=other if other in fields and key not in required else None,
-                              required=key in required, min=field.get("minItems"),
-                              max=field.get("maxItems")))
+            raise ValueError(f"{label} sent invalid form choices.")
+        other = key + other_suffix
+        title, description = field.get("title"), field.get("description")
+        if header_title and isinstance(description, str) and description.strip():
+            text = description
+            header = title if isinstance(title, str) and title.strip() and title != description else None
+        else:
+            text, header = title or description or key, None
+        question = dict(id=key, text=text,
+                        options=labels, values=values, multi=multi,
+                        other=other if other in fields and key not in required else None,
+                        required=key in required, min=field.get("minItems"),
+                        max=field.get("maxItems"))
+        if header:
+            question["header"] = header
+        if other_adds and multi and question["other"]:
+            question["other_adds"] = True
+        questions.append(question)
     if not questions:
-        raise ValueError("Antigravity sent an empty form.")
+        raise ValueError(f"{label} sent an empty form.")
     return questions
+
+
+def _additive_answer(question, text):
+    """Read selected options and an added typed answer for one multiple-choice question.
+
+    Accepted forms: `1,2`, `Red, Blue`, `1, /other Green`, `/other Green`, and
+    `Red, Green` when Green is not an option. The typed answer goes in the
+    `other` field. The provider adds it to the selected options.
+    """
+    labels = question["options"]
+    head, marker, custom = text.partition("/other ")
+    custom = custom.strip()
+    if marker and not custom:
+        raise ValueError("Enter an answer after /other.")
+    head = head.strip().rstrip(",").strip()
+    parts = [] if not head else [head] if head in labels else [part.strip() for part in head.split(",")]
+    indices, extra = [], []
+    for part in parts:
+        if part.isascii() and part.isdecimal():
+            if not 1 <= int(part) <= len(labels):
+                raise ValueError("Select an option from the list.")
+            indices.append(int(part) - 1)
+        elif part in labels:
+            indices.append(labels.index(part))
+        elif part:
+            extra.append(part)
+    if extra:
+        if marker:
+            raise ValueError("Select an option from the list. Put your own answer after /other.")
+        # Text that names no option is the typed answer. Keep its commas when nothing is selected.
+        custom = ", ".join(extra) if indices else head
+    if len(set(indices)) != len(indices):
+        raise ValueError("Select each option once.")
+    minimum, maximum = question["min"], question["max"]
+    count = len(indices) + (1 if custom else 0)
+    if minimum is not None and count < minimum:
+        raise ValueError(f"Select at least {minimum} options.")
+    if maximum is not None and count > maximum:
+        raise ValueError(f"Select no more than {maximum} options.")
+    values = {}
+    if indices:
+        values[question["id"]] = [question["values"][i] for i in indices]
+    if custom:
+        values[question["other"]] = custom
+    return values, [labels[i] for i in indices] + ([custom] if custom else [])
 
 
 def form_answer(question, text):
     """Return wire values and the corresponding text for the conversation log."""
     labels = question["options"]
+    if question.get("other_adds") and question["multi"] and question["other"] and text:
+        return _additive_answer(question, text)
     if question["other"] and text.startswith("/other "):
         answer = text.removeprefix("/other ").strip()
         if not answer:
@@ -89,8 +159,24 @@ def form_answer(question, text):
 
 class AntigravityHost(Host):
     provider = "antigravity"
+    LABEL = "Antigravity"
+    COMMAND = ("agy", "acp")
     HOST_DESCRIPTION = "agy acp"
+    # ACP configId of the effort option.
+    EFFORT_ID = "thought_level"
+    # Suffix of the optional free-text field of a form question.
+    OTHER_SUFFIX = "_other"
+    # The form field title is a short header and the description is the question.
+    HEADER_TITLE = False
+    # The free text of a multiple-choice question is added to the selected options.
+    OTHER_ADDS = False
+    # session/resume must return the requested session ID.
+    RESUME_RETURNS_ID = True
+    # A discovery session reads model and effort choices only. It is deleted after use.
+    discovery = False
     start_timeout = 20
+    # The method and the JSON-RPC error of the last failed setup call.
+    last_error = None
 
     def _rpc_error(self, rid, code, message):
         self.proc.send_line({"jsonrpc": "2.0", "id": rid,
@@ -108,30 +194,59 @@ class AntigravityHost(Host):
                     if isinstance(msg.get("result"), dict) and "error" not in msg:
                         return msg["result"]
                     error = msg.get("error") or {}
-                    raise HostStartError(f"Antigravity {method} failed. {error.get('message') or msg}")
+                    self.last_error = (method, error)
+                    raise HostStartError(f"{self.LABEL} {method} failed. {error.get('message') or msg}")
             if not self.alive and self.proc.stdout_q.empty():
                 detail = " ".join(line.strip() for line in self.proc.drain_stderr()[-4:])
-                raise HostStartError(f"Antigravity stopped during {method}. {detail}")
-        raise HostStartError(f"Antigravity did not respond to {method}.")
+                raise HostStartError(f"{self.LABEL} stopped during {method}. {detail}")
+        raise HostStartError(f"{self.LABEL} did not respond to {method}.")
 
     def _set_config(self, key, value):
         result = self._call("session/set_config_option", {
             "sessionId": self.session_id, "configId": key, "value": value})
         if config_option(result, key).get("currentValue") != value:
-            raise HostStartError(f"Antigravity did not apply {value} for {key}.")
+            raise HostStartError(f"{self.LABEL} did not apply {value} for {key}.")
         return result
 
     def start(self, resume=None):
+        self.last_error = None
         try:
             return self._start(resume)
         except (HostStartError, OSError, ValueError, TypeError, AttributeError) as exc:
             if resume:
+                if self._session_missing(resume):
+                    raise SessionUnavailableError(f"{self.LABEL} session {resume} is not available. {exc}") from exc
                 # ACP can report a read failure for a missing or unreadable session.
-                raise HostResumeError(f"Cannot resume Antigravity session {resume}. {exc}") from exc
+                raise HostResumeError(f"Cannot resume {self.LABEL} session {resume}. {exc}") from exc
             raise
 
+    def discard_discovery_session(self):
+        """Remove the temporary session of model discovery, when the provider requires it."""
+
+    def discovery_lock(self):
+        """Return the context that a model lookup holds from start to cleanup."""
+        return contextlib.nullcontext()
+
+    def _check_agent(self, init):
+        """Raise HostStartError when the agent version cannot relay native questions."""
+
+    def _session_missing(self, resume):
+        """Return True only when the provider confirms that the saved session does not exist.
+
+        Antigravity uses one error for an absent session and an unreadable
+        session, so mash keeps the saved ID and reports the error (FR-5.5).
+        """
+        return False
+
+    def _set_mode(self, session):
+        """Use the `default` session mode. Return the latest session options."""
+        mode = config_option(session, "mode").get("currentValue")
+        if mode != "default":
+            session = self._set_config("mode", "default")
+        return session
+
     def _start(self, resume):
-        self._spawn([which_or_raise("agy"), "acp"], self.scene.workspace)
+        self._spawn([which_or_raise(self.COMMAND[0]), *self.COMMAND[1:]], self.scene.workspace)
         self.rpc = JsonRpc(self.proc)
         self.requests_waiting = {}
         init = self._call("initialize", {
@@ -140,7 +255,8 @@ class AntigravityHost(Host):
             "clientInfo": {"name": "mash", "version": __version__},
         })
         if init.get("protocolVersion") != 1:
-            raise HostStartError("Antigravity did not negotiate ACP version 1.")
+            raise HostStartError(f"{self.LABEL} did not negotiate ACP version 1.")
+        self._check_agent(init)
         params = {"cwd": str(self.scene.workspace), "mcpServers": []}
         method = "session/new"
         if resume:
@@ -148,23 +264,24 @@ class AntigravityHost(Host):
             params["sessionId"] = resume
         session = self._call(method, params)
         self.session_id = session.get("sessionId")
+        if resume and self.session_id is None and not self.RESUME_RETURNS_ID:
+            # ACP session/resume can return no session ID. The requested ID applies.
+            self.session_id = resume
         if not isinstance(self.session_id, str) or not self.session_id:
-            raise HostStartError("Antigravity returned no session ID.")
+            raise HostStartError(f"{self.LABEL} returned no session ID.")
         if resume and self.session_id != resume:
-            raise HostStartError("Antigravity returned a different session ID.")
+            raise HostStartError(f"{self.LABEL} returned a different session ID.")
 
         model = config_option(session, "model")
         default = model.get("currentValue")
         choices = _choices(model.get("options", []), "value", "name")
         if not default or not choices:
-            raise HostStartError("Antigravity did not report its model settings.")
+            raise HostStartError(f"{self.LABEL} did not report its model settings.")
         legacy_ids = dict(_choices((session.get("models") or {}).get("availableModels", []),
                                    "modelId", "name"))
         self.base_model = default
         self.model_choices = choices
-        mode = config_option(session, "mode").get("currentValue")
-        if mode != "default":
-            session = self._set_config("mode", "default")
+        session = self._set_mode(session)
 
         if self.model and self.model != default:
             # agy models can include IDs that encode both the model and its level.
@@ -177,18 +294,18 @@ class AntigravityHost(Host):
                 session = self._call("session/set_config_option", {
                     "sessionId": self.session_id, "configId": "model", "value": self.model})
                 if (config_option(session, "model").get("currentValue") != base
-                        or config_option(session, "thought_level").get("currentValue") != level):
-                    raise HostStartError(f"Antigravity did not apply model {self.model}.")
+                        or config_option(session, self.EFFORT_ID).get("currentValue") != level):
+                    raise HostStartError(f"{self.LABEL} did not apply model {self.model}.")
             else:
-                raise HostStartError(f"Antigravity did not list model {self.model}.")
+                raise HostStartError(f"{self.LABEL} did not list model {self.model}.")
         self.resolved_model = config_option(session, "model").get("currentValue")
         if self.effort:
-            effort = config_option(session, "thought_level")
+            effort = config_option(session, self.EFFORT_ID)
             levels = dict(_choices(effort.get("options", []), "value", "name"))
             if self.effort not in levels:
-                raise HostStartError(f"Antigravity does not offer effort {self.effort} for {self.resolved_model}.")
-            session = self._set_config("thought_level", self.effort)
-        self.effort_option = config_option(session, "thought_level")
+                raise HostStartError(f"{self.LABEL} does not offer effort {self.effort} for {self.resolved_model}.")
+            session = self._set_config(self.EFFORT_ID, self.effort)
+        self.effort_option = config_option(session, self.EFFORT_ID)
         self.start_info = {"args": self.args, "host": self.HOST_DESCRIPTION, "resume": resume}
         return self.start_info
 
@@ -196,10 +313,10 @@ class AntigravityHost(Host):
         method, rid = msg["method"], msg["id"]
         params = msg.get("params") or {}
         if method not in {APPROVAL, FORM}:
-            self._rpc_error(rid, -32601, "Unsupported Antigravity client method.")
+            self._rpc_error(rid, -32601, f"Unsupported {self.LABEL} client method.")
             return
         if params.get("sessionId") != self.session_id:
-            self._rpc_error(rid, -32602, "Incorrect Antigravity session ID.")
+            self._rpc_error(rid, -32602, f"Incorrect {self.LABEL} session ID.")
             return
         if method == APPROVAL:
             options = params.get("options") or []
@@ -211,12 +328,14 @@ class AntigravityHost(Host):
             req = self._new_req(PERMISSION, rid, method, choices=choices, raw=msg)
         else:
             if params.get("mode") != "form":
-                self._rpc_error(rid, -32602, "Mash supports Antigravity form questions.")
+                self._rpc_error(rid, -32602, f"Mash supports {self.LABEL} form questions.")
                 return
             try:
-                questions = _questions(params.get("requestedSchema") or {})
+                questions = _questions(params.get("requestedSchema") or {}, label=self.LABEL,
+                                       other_suffix=self.OTHER_SUFFIX, header_title=self.HEADER_TITLE,
+                                       other_adds=self.OTHER_ADDS)
             except (ValueError, KeyError, TypeError, AttributeError):
-                self._rpc_error(rid, -32602, "Unsupported Antigravity form.")
+                self._rpc_error(rid, -32602, f"Unsupported {self.LABEL} form.")
                 return
             req = self._new_req(QUESTION, rid, method, questions=questions, raw=msg)
         self.requests_waiting[rid] = req
@@ -335,7 +454,7 @@ class AntigravityHost(Host):
                         turn.status = COMPLETED
                     else:
                         turn.status = FAILED
-                        turn.errors.append(str(msg.get("error") or reason or "Missing Antigravity stop reason."))
+                        turn.errors.append(str(msg.get("error") or reason or f"Missing {self.LABEL} stop reason."))
                     self._turn_in_flight = False
                     return turn
         finally:
@@ -357,23 +476,32 @@ class AntigravityHost(Host):
             turn.tool_events += 1
 
 
-def discover(workspace, timeout, model):
-    host = AntigravityHost(Scene(workspace, workspace, workspace, workspace), None, model=model)
+def discover(workspace, timeout, model, host_class=AntigravityHost):
+    """Read the model list and the effort choices from one ACP session. Send no prompt."""
+    host = host_class(Scene(workspace, workspace, workspace, workspace), None, model=model)
+    host.discovery = True
     host.start_timeout = timeout
     host.cleanup_seconds = 2
     try:
-        host.start()
-        option = host.effort_option
-        levels = _levels([value for value, _ in _choices(option.get("options", []), "value", "name")])
-        if not option:
-            levels = ()
-        effort = EffortOptions(levels, option.get("currentValue") if levels else None)
-        return ModelCatalog(host.model_choices, host.base_model,
-                            efforts={model or host.base_model: effort})
+        # The lock covers the start and the cleanup of the temporary session.
+        with host.discovery_lock():
+            try:
+                host.start()
+                option = host.effort_option
+                levels = _levels([value for value, _ in _choices(option.get("options", []), "value", "name")])
+                if not option:
+                    levels = ()
+                effort = EffortOptions(levels, option.get("currentValue") if levels else None)
+                return ModelCatalog(host.model_choices, host.base_model,
+                                    efforts={model or host.base_model: effort})
+            finally:
+                # Also on failure and cancellation: remove the temporary session first.
+                try:
+                    host.discard_discovery_session()
+                finally:
+                    host.stop()
     except HostStartError as exc:
         raise ValueError(str(exc)) from exc
-    finally:
-        host.stop()
 
 
 HOSTS[AntigravityHost.provider] = AntigravityHost

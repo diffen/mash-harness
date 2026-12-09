@@ -405,6 +405,10 @@ def turn_prompt(c, block, *, follow_up="", continuation=False, replacement=False
     parts.append(selected)
     if d["roles"][role]["provider"] == "antigravity":
         parts.append("The assigned log file already exists. To write `<assigned-log-path>` with Antigravity's `write_file` tool, set `Overwrite` to `true`.")
+    if d["roles"][role]["provider"] == "opencode":
+        parts.append("With OpenCode, write `<assigned-log-path>` with the `write` tool, or with one `patch` that adds or updates only that file "
+                     "and names it with this exact absolute path. Mash approves only these log writes automatically. "
+                     "An `edit` call, a relative patch path, or another patch can wait for a user approval.")
     if d["ask_user_history"]:
         parts.append(BLOCKS["ask-user-history"])
     return _render(parts, values)
