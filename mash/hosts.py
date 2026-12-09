@@ -29,7 +29,7 @@ from typing import Any
 from . import __version__
 from .transport import JsonRpc, spawn, which_or_raise
 from .models import config_option
-from .permissions import grok_support_error
+from .permissions import grok_auth_error, grok_support_error
 from .protocol import (
     CANCELLED,
     CLAUDE_CONTROL_TYPES,
@@ -1639,6 +1639,9 @@ class GrokHost(Host):
         if started is None:
             raise HostStartError(f"grok {method} failed: {started}")
         if "error" in started:
+            sign_in = grok_auth_error(started["error"], self.args[0] if self.args else "grok")
+            if sign_in:
+                raise HostStartError(sign_in)
             if resume and is_session_not_found(started["error"], session_id=resume,
                                                allow_acp_resource_not_found=True):
                 raise SessionUnavailableError(f"grok {method} failed: {started}")

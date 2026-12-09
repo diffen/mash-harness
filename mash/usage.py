@@ -5,6 +5,7 @@ import datetime
 import json
 import math
 import re
+import shlex
 import shutil
 import subprocess
 import time
@@ -601,6 +602,144 @@ def _fetch_muse_usage(command: str, timeout: float, cwd: Path) -> dict[str, Any]
     return _parse_muse_usage(data)
 
 
+_GROK_PERIODS = {"daily": "Daily", "weekly": "Weekly", "monthly": "Monthly"}
+# `grok usage --json` statuses that have no plan limit for mash to show.
+_GROK_NO_LIMIT = {
+    "managedByTeam": ("unsupported", "Usage limits are managed by your team."),
+    "apiKey": ("unsupported", "Plan limits do not apply to an API key sign-in."),
+    "modelEndpoint": ("unsupported", "Plan limits do not apply to a custom model endpoint."),
+    "selfMetered": ("unsupported", "This deployment meters its own usage."),
+    "noBillingData": ("empty", "No billing data available."),
+}
+
+
+def _grok_dollars(cents: Any) -> str | None:
+    value = _clean_number(cents)
+    return None if value is None or value < 0 else f"${value / 100:.2f}"
+
+
+def _grok_pay_as_you_go(data: Any) -> str | None:
+    if not isinstance(data, dict):
+        return None
+    mode = data.get("mode")
+    used = _grok_dollars(data.get("usedCents"))
+    if mode == "limited":
+        limit = _grok_dollars(data.get("limitCents"))
+        if used and limit:
+            return f"Pay as you go: {used} of {limit} used"
+        return "Pay as you go: limited"
+    if mode == "unlimited":
+        return f"Pay as you go: {used} used, no spending limit" if used else "Pay as you go: no spending limit"
+    if mode == "noPersonalLimit":
+        return f"Pay as you go: {used} used, no personal spending limit" if used else "Pay as you go: no personal spending limit"
+    return None
+
+
+def _parse_grok_usage(data: Any) -> dict[str, Any]:
+    """Parse the JSON object from `grok usage --json` (Grok 2.x)."""
+    if not isinstance(data, dict):
+        return _record("grok", "error", detail="Grok returned an invalid usage reply.")
+    status = data.get("status")
+    if status in _GROK_NO_LIMIT:
+        record_status, detail = _GROK_NO_LIMIT[status]
+        return _record("grok", record_status, detail=detail)
+    if status != "ok":
+        return _record("grok", "error", detail=f"Grok returned an unknown usage status: {status}.")
+    plan = _clean_text(data.get("plan"), 80)
+    windows: list[dict[str, Any]] = []
+    pct = _clean_number(data.get("usedPercent"))
+    if pct is not None:
+        period = data.get("period")
+        if isinstance(period, str) and period.strip():
+            # Keep an unknown period name as Grok sends it. Only its first
+            # letter becomes uppercase, so `24h UTC` stays `24h UTC`.
+            name = period.strip()
+            label = _GROK_PERIODS.get(name.lower(), name[0].upper() + name[1:])
+        else:
+            label = "Usage limit"
+        if "resetsAtMs" in data:
+            resets_at = _epoch_seconds(data.get("resetsAtMs"), milliseconds=True)
+        elif isinstance(data.get("resetsAt"), str):
+            resets_at = _iso_epoch_seconds(data.get("resetsAt"))
+        else:
+            resets_at = _epoch_seconds(data.get("resetsAt"))
+        windows.append(_make_window(label, pct, resets_at=resets_at))
+    notes = [note for note in (_grok_pay_as_you_go(data.get("payAsYouGo")),) if note]
+    failure = data.get("partialFailure")
+    if failure:
+        if isinstance(failure, dict):
+            failure = failure.get("message") or failure.get("reason")
+        text = _clean_text(failure, 120)
+        notes.append(f"Some usage data is missing: {text}" if text else "Some usage data is missing.")
+    detail = " · ".join(notes) if notes else None
+    if windows or plan or detail:
+        return _record("grok", "ok", plan=plan, windows=windows, detail=detail)
+    return _record("grok", "empty", detail="No usage data returned.")
+
+
+# One entry of the clap command list: two spaces, the name, then spaces and
+# the description (or the end of the line).
+_GROK_USAGE_ENTRY = re.compile(r"^  usage(?:\s|$)")
+
+
+def _grok_has_usage_command(help_text: str) -> bool:
+    """Return True when the top-level `Commands:` list of `grok --help` has a `usage` entry.
+
+    Only the lines from the `Commands:` heading to the next heading count.
+    A `usage` word in another section, such as examples, does not count.
+    """
+    in_commands = False
+    for line in help_text.splitlines():
+        if not line.strip():
+            continue
+        if not line[0].isspace():
+            # A heading, such as `Commands:`, `Arguments:`, or `Options:`.
+            in_commands = line.rstrip() == "Commands:"
+            continue
+        if in_commands and _GROK_USAGE_ENTRY.match(line):
+            return True
+    return False
+
+
+def _fetch_grok_usage(command: str, timeout: float, cwd: Path) -> dict[str, Any]:
+    run = dict(stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
+               errors="replace", cwd=str(cwd), start_new_session=True)
+    # Grok 1.x has no `usage` command and sends unknown words to the model as
+    # a prompt. `--help` is safe in all versions, so check the command list
+    # first. The usage check must never start a model turn.
+    deadline = time.monotonic() + timeout
+    help_result = subprocess.run([command, "--help"], timeout=timeout, **run)
+    if help_result.returncode != 0:
+        err = (help_result.stderr or help_result.stdout or "").strip()
+        first = err.splitlines()[0] if err else f"Exit {help_result.returncode}"
+        return _record("grok", "error", detail=f"Cannot read the Grok command list: {first}")
+    if not _grok_has_usage_command(help_result.stdout or ""):
+        return _record("grok", "unsupported", detail="Update Grok to check subscription usage.")
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return _record("grok", "error", detail="The usage check timed out.")
+    result = subprocess.run([command, "usage", "--json"], timeout=remaining, **run)
+    output = (result.stdout or "").strip()
+    if result.returncode != 0:
+        err = (result.stderr or output).strip()
+        first = err.splitlines()[0] if err else f"Exit {result.returncode}"
+        lowered = err.lower()
+        if "not signed in" in lowered or "not logged in" in lowered:
+            return _record("grok", "error", detail=f"Grok is not signed in. Run `{shlex.quote(command)} login` in a terminal.")
+        # An old background service, or a route that cannot read the plan.
+        if "report usage" in lowered or "/usage inside grok" in lowered or "unexpected argument" in lowered:
+            return _record("grok", "unsupported", detail=first)
+        return _record("grok", "error", detail=first)
+    try:
+        data = json.loads(output)
+    except ValueError:
+        # A team deployment can print a sentence instead of JSON.
+        if "managed by your team" in output.lower():
+            return _record("grok", "unsupported", detail="Usage limits are managed by your team.")
+        return _record("grok", "error", detail="Grok returned invalid usage JSON.")
+    return _parse_grok_usage(data)
+
+
 def provider_usage(provider: str, timeout: float = 15.0, cwd: Path | None = None) -> dict[str, Any]:
     """Return a normalized usage status summary for one provider without a model turn."""
     if provider == "test":
@@ -609,8 +748,6 @@ def provider_usage(provider: str, timeout: float = 15.0, cwd: Path | None = None
     command = shutil.which(executable)
     if not command:
         return _record(provider, "unavailable", detail="Command not found.")
-    if provider == "grok":
-        return _record(provider, "unsupported", detail="Usage is not available through the CLI yet. Run /usage inside grok.")
     if provider == "opencode":
         # `opencode stats` reports token use, not subscription limits.
         return _record(provider, "unsupported", detail="OpenCode does not report subscription limits. Run opencode stats for token use.")
@@ -626,6 +763,8 @@ def provider_usage(provider: str, timeout: float = 15.0, cwd: Path | None = None
             return _fetch_muse_usage(command, timeout, workdir)
         if provider == "antigravity":
             return _fetch_antigravity_usage(command, timeout, workdir)
+        if provider == "grok":
+            return _fetch_grok_usage(command, timeout, workdir)
         return _record(provider, "unsupported", detail="Usage is not available for this provider.")
     except subprocess.TimeoutExpired:
         return _record(provider, "error", detail="The usage check timed out.")

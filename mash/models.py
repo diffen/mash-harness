@@ -3,6 +3,7 @@ import time
 from dataclasses import dataclass, field
 
 from . import __version__
+from .permissions import grok_auth_error
 from .protocol import CLAUDE_CONTROL_TYPES, claude_control_parts, send_claude_control_error
 from .transport import JsonRpc, spawn, which_or_raise
 
@@ -109,7 +110,8 @@ def discover_models(provider, workspace, timeout=20, *, model=None):
         msg = receive(lambda msg: msg.get("id") == rid and
                       ("result" in msg or "error" in msg))
         if "error" in msg:
-            raise ValueError("The provider rejected the model request.")
+            sign_in = grok_auth_error(msg["error"], command) if provider == "grok" else None
+            raise ValueError(sign_in or "The provider rejected the model request.")
         return msg["result"]
 
     try:

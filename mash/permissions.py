@@ -1,6 +1,7 @@
 """Provider support and exact file-write targets."""
 import os
 import re
+import shlex
 from pathlib import Path
 from .exchange import exchange_root
 
@@ -9,6 +10,19 @@ def grok_support_error(version):
     match = re.search(r"(?:grok\s+)?(\d+)\.(\d+)\.(\d+)", str(version or ""))
     if not match or tuple(map(int, match.groups())) < (1, 0, 30):
         return "Update Grok to 1.0.30 or later for session permission control. Then retry, or select another provider."
+    return None
+
+
+def grok_auth_error(error, command="grok"):
+    """Return a sign-in instruction for the ACP "Authentication required" error, or None.
+
+    Grok Build 2.x has its own sign-in. Before it, session/new and
+    session/load fail with code -32000 and this message.
+    """
+    if (isinstance(error, dict) and error.get("code") == -32000
+            and str(error.get("message") or "").strip().lower() == "authentication required"):
+        # Quote the path, so that a path with spaces stays one shell argument.
+        return f"Grok is not signed in. Run `{shlex.quote(command)} login` in a terminal. Then retry."
     return None
 
 
@@ -97,7 +111,10 @@ def file_write_path(req):
         if len(changes) == 1 and isinstance(changes[0], dict):
             change = changes[0]
             kind = change.get("kind") or {}
-            if not isinstance(kind, dict) or kind.get("type") not in {"add", "update"} or kind.get("movePath"):
+            # The Codex app-server schema names the move target `move_path`.
+            # Also refuse `movePath`, so that a change of the name keeps a move out.
+            if (not isinstance(kind, dict) or kind.get("type") not in {"add", "update"}
+                    or kind.get("move_path") or kind.get("movePath")):
                 return None
             return change.get("path")
     if req.name == "approval/request":
