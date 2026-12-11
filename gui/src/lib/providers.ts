@@ -27,6 +27,19 @@ export function providerOption(p: ProbeResult): ProviderOption {
   };
 }
 
+// True when the Providers dialog shows the provider as "Available".
+export function providerReady(p: ProbeResult): boolean {
+  return p.available && p.relay;
+}
+
+// Order for the Providers dialog: available providers first, then the others.
+// Each group is in alphabetical order. Returns a new array.
+export function sortProvidersForDisplay(providers: readonly ProbeResult[]): ProbeResult[] {
+  return [...providers].sort(
+    (a, b) => Number(providerReady(b)) - Number(providerReady(a)) || a.provider.localeCompare(b.provider, "en"),
+  );
+}
+
 export function providerHint(providers: readonly ProbeResult[], selected: string | null): string | undefined {
   if (!selected) return undefined;
   const match = providers.find((p) => p.provider === selected);

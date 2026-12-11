@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { RefreshCw } from "lucide-react";
+import { providerReady, sortProvidersForDisplay } from "../lib/providers";
 import { useStore } from "../store";
 import { Button, Modal } from "./ui";
 import { UsageSummary } from "./UsageSummary";
@@ -21,6 +22,7 @@ export function ProvidersDialog({ open, onOpenChange }: { open: boolean; onOpenC
     fetchUsage().catch(() => undefined);
   }, [open, connected, fetchUsage]);
 
+  const sortedProviders = useMemo(() => sortProvidersForDisplay(providers ?? []), [providers]);
   const busy = checking || allLoading;
   const hasAnyUsage = Object.keys(byProvider).length > 0;
 
@@ -35,19 +37,20 @@ export function ProvidersDialog({ open, onOpenChange }: { open: boolean; onOpenC
         </p>
       )}
       <ul className="mb-4 divide-y divide-line rounded-lg border border-line">
-        {(providers ?? []).map((p) => {
+        {sortedProviders.map((p) => {
           const usage = byProvider[p.provider];
           const providerLoading = allLoading || !!loadingByProvider[p.provider];
+          const ready = providerReady(p);
           return (
             <li key={p.provider} className="flex items-start gap-3 px-3 py-2.5">
               <span
-                className={`mt-[6px] h-2 w-2 shrink-0 rounded-full ${p.available && p.relay ? "bg-pass" : p.available ? "bg-wait" : "bg-line"}`}
+                className={`mt-[6px] h-2 w-2 shrink-0 rounded-full ${ready ? "bg-pass" : p.available ? "bg-wait" : "bg-line"}`}
                 aria-hidden
               />
               <div className="min-w-0 flex-1">
                 <div className="flex flex-wrap items-baseline gap-2">
                   <span className="font-bold">{p.provider}</span>
-                  <span className="text-[12px] text-muted">{p.available && p.relay ? "Available" : p.available ? "Update required" : "Not installed"}</span>
+                  <span className="text-[12px] text-muted">{ready ? "Available" : p.available ? "Update required" : "Not installed"}</span>
                   {p.available && usage?.plan && (
                     <span className="rounded-full bg-sunk px-2 py-0.5 text-[11px] font-medium text-muted">
                       {usage.plan}
