@@ -123,6 +123,32 @@ export function isChat(values: Pick<FormValues, "roles">): boolean {
   return values.roles.reviewer === null;
 }
 
+// The reviewer that the user removed with the X button of the form.
+// `fromDraft` is true when the draft had changed the reviewer, and false when
+// the reviewer came from the defaults.
+export interface RemovedReviewer {
+  choice: RoleChoice;
+  fromDraft: boolean;
+}
+
+// The record of the reviewer that the user removes now from the form.
+export function recordRemovedReviewer(draft: Draft | undefined, shown: RoleChoice): RemovedReviewer {
+  return { choice: shown, fromDraft: !!draft?.roles?.reviewer };
+}
+
+// The draft reviewer value for "Add reviewer" in the form. undefined means
+// "follow the defaults". A reviewer that the draft changed comes back as a
+// changed value. A reviewer from the defaults follows the defaults again. The
+// record of the removed reviewer applies only while the draft still has no
+// reviewer: after a discard or a different change, the form uses the default
+// reviewer, or else an empty choice.
+export function addedReviewer(defaults: Defaults | null | undefined, draft: Draft | undefined, removed: RemovedReviewer | null): RoleChoice | undefined {
+  const current = draft?.roles?.reviewer === null ? removed : null;
+  if (current?.fromDraft) return current.choice;
+  if (defaults?.roles?.reviewer) return undefined;
+  return current?.choice ?? EMPTY_ROLE;
+}
+
 // True when the form values can start a task or a chat. A chat has no review limit.
 export function canStart(values: FormValues): boolean {
   const reviewer = values.roles.reviewer;
@@ -187,7 +213,7 @@ export function draftSettings(draft: Draft | undefined): string[] {
   for (const role of ROLE_NAMES) {
     const choice = draft?.roles?.[role];
     if (choice) out.push(`${role === "implementer" ? "Implementer" : "Reviewer"}: ${choiceText(choice)}`);
-    else if (choice === null) out.push("Reviewer: none (chat)");
+    else if (choice === null) out.push("No reviewer (chat)");
   }
   if (draft?.max_reviews !== undefined) out.push(`Review limit: ${draft.max_reviews}`);
   if (draft?.yolo !== undefined) out.push(`Yolo: ${draft.yolo ? "on" : "off"}`);

@@ -1,10 +1,10 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { MessageSquare, Play, TriangleAlert } from "lucide-react";
 import { useStore } from "../store";
-import { canStart, clip, draftTitle, formValues, isBlank, isChat, reviewLimitFromInput, timeOf, type DraftPatch } from "../lib/drafts";
+import { addedReviewer, canStart, recordRemovedReviewer, clip, draftTitle, formValues, isBlank, isChat, reviewLimitFromInput, timeOf, type DraftPatch, type RemovedReviewer } from "../lib/drafts";
 import { ROLES, type Project, type RoleChoice, type Summary } from "../lib/types";
 import { focusIfLost, focusSoon } from "../focus";
-import { RolePicker } from "./RolePicker";
+import { AddRole, RolePicker } from "./RolePicker";
 import { TaskDescription, type TaskDescriptionHandle } from "./TaskDescription";
 import { UsageSummary } from "./UsageSummary";
 import { Button, Field, Toggle, roleName } from "./ui";
@@ -73,6 +73,11 @@ export function NewTask({ project, draftId }: { project: Project; draftId: strin
   const discardDraft = useStore((s) => s.discardDraft);
   const startTask = useStore((s) => s.startTask);
   const text = useRef<TaskDescriptionHandle>(null);
+  const addReviewerButton = useRef<HTMLButtonElement>(null);
+  const reviewerProvider = useRef<HTMLSelectElement>(null);
+  // The reviewer that the user removed in this form. "Add reviewer" puts it
+  // back while the draft still has no reviewer (see addedReviewer).
+  const [removedReviewer, setRemovedReviewer] = useState<RemovedReviewer | null>(null);
 
   const values = formValues(defaults, draft);
   const { task, roles, max_reviews: maxReviews, yolo } = values;
@@ -80,8 +85,18 @@ export function NewTask({ project, draftId }: { project: Project; draftId: strin
   const update = (patch: DraftPatch) => updateDraft(draftId, project.path, patch);
 
   const ready = canStart(values);
-  // Reviewer "None": the conversation is a chat with the implementer only.
+  // No reviewer: the conversation is a chat with the implementer only.
   const chat = isChat(values);
+
+  const removeReviewer = () => {
+    if (roles.reviewer) setRemovedReviewer(recordRemovedReviewer(draft, roles.reviewer));
+    update({ roles: { reviewer: null } });
+    focusSoon(() => addReviewerButton.current?.focus());
+  };
+  const addReviewer = () => {
+    update({ roles: { reviewer: addedReviewer(defaults, draft, removedReviewer) } });
+    focusSoon(() => reviewerProvider.current?.focus());
+  };
 
   const discard = (byKeyboard: boolean) => {
     discardDraft(draftId, () => focusIfLost(() => text.current?.focusEnd()), byKeyboard);
@@ -96,7 +111,7 @@ export function NewTask({ project, draftId }: { project: Project; draftId: strin
   const hint = draft
     ? "Draft saved. Mash keeps it until you start or discard it."
     : chat
-      ? "A chat has no reviewer. You can add a reviewer later. Press Command-Enter to start."
+      ? "Press Command-Enter to start the chat."
       : "The implementer starts first. Press Command-Enter to start.";
   const matches = start?.state === "unknown"
     ? start.matches.map((id) => conversations?.find((c) => c.id === id)).filter((c): c is Summary => !!c)
@@ -118,16 +133,31 @@ export function NewTask({ project, draftId }: { project: Project; draftId: strin
             so that it is compact. Preferences saves the default roles and has the copy link. */}
         <div className="flex flex-col gap-3">
           {ROLES.map((role) => {
-            const roleProvider = roles[role]?.provider ?? null;
+            const choice = roles[role];
+            if (choice === null) {
+              return (
+                <AddRole
+                  key={role}
+                  role={role}
+                  label="Add reviewer"
+                  note="No reviewer. The implementer answers you in a chat. You can also add a reviewer after the start."
+                  disabled={starting}
+                  onAdd={addReviewer}
+                  buttonRef={addReviewerButton}
+                />
+              );
+            }
+            const roleProvider = choice.provider;
             return (
               <RolePicker
                 key={role}
                 role={role}
-                value={roles[role]}
+                value={choice}
                 workspace={project.path}
                 disabled={starting}
                 onChange={(v) => update({ roles: { [role]: v } })}
-                onNone={role === "reviewer" ? () => update({ roles: { reviewer: null } }) : undefined}
+                onRemove={role === "reviewer" ? removeReviewer : undefined}
+                providerRef={role === "reviewer" ? reviewerProvider : undefined}
               >
                 {roleProvider && <RoleUsage provider={roleProvider} />}
               </RolePicker>

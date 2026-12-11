@@ -173,7 +173,7 @@ You only need the providers that you use. `mash doctor` lists every provider, bu
 
 ### Start as a chat, upgrade to a review (`/review`)
 
-Not every question needs a two-agent review loop. Set the reviewer to `none` (`--reviewer none`, `/roles reviewer` → `none`, or **None (chat)** in the desktop app) to get a fast single-agent chat at `mash chat>` with no protocol logs and no review limit.
+Not every question needs a two-agent review loop. Set the reviewer to `none` (`--reviewer none`, `/roles reviewer` → `none`, or the X button of the Reviewer box in the desktop app) to get a fast single-agent chat at `mash chat>` with no protocol logs and no review limit.
 
 When a quick chat turns into a real change, upgrade it in place:
 

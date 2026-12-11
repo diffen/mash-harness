@@ -1,13 +1,12 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode, type Ref } from "react";
+import { UserPlus, X } from "lucide-react";
 import { useStore } from "../store";
 import { providerHint, providerOption } from "../lib/providers";
 import type { Catalog, EffortOptions, Role, RoleChoice } from "../lib/types";
-import { Field, Select, roleName } from "./ui";
+import { Button, Field, IconButton, Select, roleName } from "./ui";
 
 const ASK_EFFORTS = new Set(["grok", "antigravity", "opencode"]);
 const CUSTOM = "__custom__";
-const NONE = "__none__";
-const EMPTY: RoleChoice = { provider: null, model: null, effort: null };
 
 function catalogEfforts(catalog: Catalog, model: string | null): EffortOptions | null {
   const value = model ?? catalog.default;
@@ -19,29 +18,30 @@ function catalogEfforts(catalog: Catalog, model: string | null): EffortOptions |
   return null;
 }
 
-// `value: null` is "no reviewer" (a chat). The provider list offers it only
-// when `onNone` is given.
+// With `onRemove`, the box has an X button in its top-right corner that
+// removes the role. Then the caller shows `AddRole` in place of the box.
 export function RolePicker({
   role,
   label,
-  value: given,
+  value,
   onChange,
-  onNone,
+  onRemove,
+  providerRef,
   workspace,
   disabled,
   children,
 }: {
   role: Role;
   label?: string;
-  value: RoleChoice | null;
+  value: RoleChoice;
   onChange: (v: RoleChoice) => void;
-  onNone?: () => void;
+  onRemove?: () => void;
+  // The provider list, for a caller that moves the focus to the box.
+  providerRef?: Ref<HTMLSelectElement>;
   workspace: string;
   disabled?: boolean;
   children?: ReactNode;
 }) {
-  const none = given === null;
-  const value = given ?? EMPTY;
   const heading = label ?? roleName(role);
   const providers = useStore((s) => s.providers);
   const loadCatalog = useStore((s) => s.catalog);
@@ -92,19 +92,23 @@ export function RolePicker({
       <div className="mb-2 flex items-center gap-2">
         <span className="h-3 w-1 rounded-full bg-(--role)" aria-hidden />
         <span className="font-bold text-(--role)">{heading}</span>
+        {onRemove && (
+          <IconButton type="button" label={`Remove ${heading.toLowerCase()}`} className="-my-1 -mr-1 ml-auto disabled:cursor-not-allowed disabled:opacity-45" onClick={onRemove}>
+            <X size={15} aria-hidden />
+          </IconButton>
+        )}
       </div>
       <div className="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_1.4fr_1fr]">
         <Field label="Provider" hint={providerHint(providerList, value.provider)}>
           <Select
-            value={none ? NONE : value.provider ?? ""}
+            ref={providerRef}
+            value={value.provider ?? ""}
             onChange={(e) => {
               setCustom(false);
-              if (e.target.value === NONE) onNone?.();
-              else onChange({ provider: e.target.value || null, model: null, effort: null });
+              onChange({ provider: e.target.value || null, model: null, effort: null });
             }}
           >
             <option value="">Select a provider</option>
-            {onNone && <option value={NONE}>None (chat)</option>}
             {providerList.map((p) => {
               const option = providerOption(p);
               return (
@@ -118,12 +122,6 @@ export function RolePicker({
             )}
           </Select>
         </Field>
-        {none ? (
-          <p className="self-center text-[13px] text-muted sm:col-span-2">
-            No reviewer. The implementer answers you in a chat. You can add a reviewer later.
-          </p>
-        ) : (
-        <>
         <Field
           label="Model"
           hint={loading ? "Reading models from the provider..." : catalog?.error ? `Cannot read models: ${catalog.error}` : undefined}
@@ -188,10 +186,34 @@ export function RolePicker({
             ))}
           </Select>
         </Field>
-        </>
-        )}
       </div>
       {children && <div className="mt-2">{children}</div>}
     </fieldset>
+  );
+}
+
+// The place of a removed role box: a note and a button that adds the role again.
+export function AddRole({
+  role,
+  label,
+  note,
+  onAdd,
+  disabled,
+  buttonRef,
+}: {
+  role: Role;
+  label: string;
+  note: string;
+  onAdd: () => void;
+  disabled?: boolean;
+  buttonRef?: Ref<HTMLButtonElement>;
+}) {
+  return (
+    <div className={`role-${role} flex flex-wrap items-center gap-x-3 gap-y-2 rounded-lg border border-dashed border-line px-3 py-2.5`}>
+      <span className="min-w-0 flex-1 text-[13px] text-muted">{note}</span>
+      <Button ref={buttonRef} type="button" disabled={disabled} onClick={onAdd}>
+        <UserPlus size={14} aria-hidden /> {label}
+      </Button>
+    </div>
   );
 }

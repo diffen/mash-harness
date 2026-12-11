@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Play } from "lucide-react";
 import { useStore } from "../store";
 import { playCompletionChime, playInputChime } from "../lib/chime";
@@ -7,8 +7,9 @@ import { FILE_LINK_HANDLERS, fileLinkHandlerLabel } from "../lib/links";
 import { preferenceChanges } from "../lib/preferences";
 import { ALL_SEARCH_SOURCES, DEFAULT_SEARCH_SOURCES, SEARCH_SOURCES, sameSources, toggleSearchSource } from "../lib/taskSearch";
 import { OUTPUT_MODE_PREFERENCE_LABELS, TASK_OUTPUT_MODES } from "../lib/timelineView";
-import { ROLES, type Defaults, type FileLinkHandler, type Role, type TaskOutputMode } from "../lib/types";
-import { RolePicker } from "./RolePicker";
+import { ROLES, type Defaults, type FileLinkHandler, type Role, type RoleChoice, type TaskOutputMode } from "../lib/types";
+import { focusSoon } from "../focus";
+import { AddRole, RolePicker } from "./RolePicker";
 import { Button, Field, Modal, Select, Toggle } from "./ui";
 
 export const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.userAgent);
@@ -31,12 +32,17 @@ export function PreferencesDialog({ open, onOpenChange }: { open: boolean; onOpe
   const [form, setForm] = useState<Defaults | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // The default reviewer that the user removed in this dialog. "Add default reviewer" puts it back.
+  const [removedReviewer, setRemovedReviewer] = useState<RoleChoice | null>(null);
+  const addReviewerButton = useRef<HTMLButtonElement>(null);
+  const reviewerProvider = useRef<HTMLSelectElement>(null);
 
   // Each opening starts from the saved defaults.
   useEffect(() => {
     if (!open) return;
     setForm(defaults);
     setError(null);
+    setRemovedReviewer(null);
     // Only `open`: do not reset the form when the defaults change while the
     // dialog is open.
   }, [open]);
@@ -94,34 +100,62 @@ export function PreferencesDialog({ open, onOpenChange }: { open: boolean; onOpe
                 Task preferences
               </h3>
               <p className="text-[12px] text-muted">
-                New tasks start with these values. A draft keeps the values that you changed in it. With reviewer None, new conversations are chats.
+                New tasks start with these values. A draft keeps the values that you changed in it. Without a default reviewer, new conversations are chats.
               </p>
             </div>
 
             <div className="flex flex-col gap-3">
-              {ROLES.map((role) => (
-                <RolePicker
-                  key={role}
-                  role={role}
-                  label={DEFAULT_ROLE_LABELS[role]}
-                  value={form.roles[role]}
-                  workspace={workspace}
-                  disabled={saving}
-                  onChange={(v) => setForm({ ...form, roles: { ...form.roles, [role]: v } })}
-                  onNone={role === "reviewer" ? () => setForm({ ...form, roles: { ...form.roles, reviewer: null } }) : undefined}
-                >
-                  {role === "reviewer" && (
-                    <button
-                      type="button"
-                      className="text-[13px] text-muted enabled:hover:text-ink disabled:opacity-50"
-                      onClick={() => setForm({ ...form, roles: { ...form.roles, reviewer: { ...form.roles.implementer } } })}
-                      disabled={!form.roles.implementer.provider}
-                    >
-                      Use the default implementer settings for the default reviewer
-                    </button>
-                  )}
-                </RolePicker>
-              ))}
+              {ROLES.map((role) => {
+                const choice = form.roles[role];
+                if (choice === null) {
+                  return (
+                    <AddRole
+                      key={role}
+                      role={role}
+                      label="Add default reviewer"
+                      note="No default reviewer. New conversations are chats with the implementer only."
+                      disabled={saving}
+                      buttonRef={addReviewerButton}
+                      onAdd={() => {
+                        setForm({ ...form, roles: { ...form.roles, reviewer: removedReviewer ?? defaults?.roles.reviewer ?? { provider: null, model: null, effort: null } } });
+                        focusSoon(() => reviewerProvider.current?.focus());
+                      }}
+                    />
+                  );
+                }
+                return (
+                  <RolePicker
+                    key={role}
+                    role={role}
+                    label={DEFAULT_ROLE_LABELS[role]}
+                    value={choice}
+                    workspace={workspace}
+                    disabled={saving}
+                    onChange={(v) => setForm({ ...form, roles: { ...form.roles, [role]: v } })}
+                    onRemove={
+                      role === "reviewer"
+                        ? () => {
+                            setRemovedReviewer(choice);
+                            setForm({ ...form, roles: { ...form.roles, reviewer: null } });
+                            focusSoon(() => addReviewerButton.current?.focus());
+                          }
+                        : undefined
+                    }
+                    providerRef={role === "reviewer" ? reviewerProvider : undefined}
+                  >
+                    {role === "reviewer" && (
+                      <button
+                        type="button"
+                        className="text-[13px] text-muted enabled:hover:text-ink disabled:opacity-50"
+                        onClick={() => setForm({ ...form, roles: { ...form.roles, reviewer: { ...form.roles.implementer } } })}
+                        disabled={!form.roles.implementer.provider}
+                      >
+                        Use the default implementer settings for the default reviewer
+                      </button>
+                    )}
+                  </RolePicker>
+                );
+              })}
             </div>
 
             <div className="flex flex-wrap items-end gap-6 rounded-lg border border-line bg-panel p-3">

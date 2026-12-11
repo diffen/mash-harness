@@ -1,4 +1,4 @@
-import { useRef, type ButtonHTMLAttributes, type ComponentPropsWithRef, type ReactNode, type SelectHTMLAttributes } from "react";
+import { useRef, type ComponentPropsWithRef, type ReactNode } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import { X } from "lucide-react";
 import Markdown, { defaultUrlTransform } from "react-markdown";
@@ -13,7 +13,7 @@ const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(naviga
 
 type Variant = "primary" | "quiet" | "danger" | "role";
 
-export function Button({ variant = "quiet", className = "", ...props }: ButtonHTMLAttributes<HTMLButtonElement> & { variant?: Variant }) {
+export function Button({ variant = "quiet", className = "", ...props }: ComponentPropsWithRef<"button"> & { variant?: Variant }) {
   const styles: Record<Variant, string> = {
     primary: "bg-ink text-panel hover:opacity-90",
     quiet: "bg-panel text-ink border border-line hover:bg-sunk",
@@ -39,7 +39,7 @@ export function IconButton({ label, className = "", ...props }: ComponentPropsWi
   );
 }
 
-export function Select({ className = "", ...props }: SelectHTMLAttributes<HTMLSelectElement>) {
+export function Select({ className = "", ...props }: ComponentPropsWithRef<"select">) {
   return (
     <select
       {...props}
