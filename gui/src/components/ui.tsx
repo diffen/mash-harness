@@ -83,7 +83,7 @@ export function Modal({ open, onOpenChange, onEscapeKeyDown, title, children, wi
   );
 }
 
-export function Md({ text, workspace }: { text: string; workspace?: string }) {
+export function Md({ text, workspace, hideImages = false }: { text: string; workspace?: string; hideImages?: boolean }) {
   const container = useRef<HTMLDivElement>(null);
   const handler = useStore((s) => s.defaults?.file_link_handler ?? "finder");
   const home = useStore((s) => s.home);
@@ -131,7 +131,7 @@ export function Md({ text, workspace }: { text: string; workspace?: string }) {
       <Markdown
         remarkPlugins={[remarkGfm]}
         urlTransform={(url, key, node) => markdownUrlTransform(url, key, node, defaultUrlTransform)}
-        components={{ a: Anchor }}
+        components={{ a: Anchor, ...(hideImages ? { img: ({ alt }) => alt || null } : {}) }}
       >
         {text}
       </Markdown>

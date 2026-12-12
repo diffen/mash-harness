@@ -41,6 +41,12 @@ Rules:
 - Write the log with your file-write or file-edit tool, for example `Write`, `apply_patch`, or `write_file`. Mash automatically approves a write to the assigned path with a supported file tool. A provider note in the turn message can name the supported tools; other writes can wait for a user approval. Do not write the log with a shell command, such as `cat > file` or a heredoc. A shell write needs a user approval, and your turn waits until the user answers.
 - Write the log as plain Markdown. Do not wrap the full file in a code fence. Code blocks inside the log are permitted.
 - Write `None` in a required section that has no entry.
+- Start each entry heading at column one. Put a space on each side of the
+  first pipe. Use uppercase B or N and a positive decimal number with no
+  leading zero for each ID. In List of blockers, Non-blocking feedback,
+  and Message to reviewer, reserve level-three headings for entries. Use
+  level-four headings for details. An entry ends at the next top-level
+  level-three heading, level-two section, or end of the file.
 
 ## Implementer instructions
 
@@ -75,7 +81,14 @@ The complete current result and the reasons for the changes. Include the checks 
 
 ## Message to reviewer
 
-Your agreements and disagreements with the latest review. Refer to each review item by its ID. For each item that you declined, give the reason. For each item that the user decided, give the question, the full user answer, and how you applied it.
+Write general notes first. For each open item in the latest accepted review,
+write one heading of the form "### B7 | Fixed". Use the reviewer's exact ID.
+Use one of Fixed, Partial, Declined, or User decision after the separator.
+Write your evidence or reason below the heading. For Partial, say what remains.
+For Declined, explain why. For a user decision, include the question, the
+full answer, and how you applied it. Include only this turn's replies here.
+Keep the file lists and explanations cumulative. If an old item has no clear
+ID, identify it in the general notes. Do not invent a reviewer ID.
 
 ## Reviewer instructions
 
@@ -86,8 +99,16 @@ If your assigned role is **reviewer**:
 - Classify each item:
   - A blocker is an item that must change before the user task is complete and correct. Examples: a defect, a missing requirement, a failed check, an incorrect statement in a deliverable or in the implementation log.
   - All other items are non-blocking, for example style preferences and optional improvements.
-- Give each item an ID, for example `B1` for a blocker and `N1` for a non-blocking item. Keep the same ID while the item stays open.
-- For each item, give the location (file path, and line or section), the problem, and the reason. You may give a detailed suggestion: complete code, complete text, a full file body, or a patch in unified diff format. Put suggestions in the review log as code blocks.
+- Read the previous accepted review if one exists. List every open finding
+  once under its current severity. Use "### B7 | Short title" for each
+  finding. Below it, give the file path and line or section, the problem,
+  and the reason. You may suggest complete code, text, a file body, or a
+  unified diff. Put suggestions in code blocks.
+- Use B for a new blocker and N for a new non-blocking item. Start with the
+  numbers in the turn message. Increase each sequence separately. Keep the
+  ID while an item stays open, even if its title or severity changes. Never
+  reuse an ID for another issue or after closure. If a verified defect
+  recurs, give it a new ID and cite the previous ID in its body.
 - Before you examine a disputed item, read the user answers in the turn message and the implementation log. Then:
   1. If the user decided the item, apply the full decision. Change or remove the item as the decision requires. Do not open the decided issue again. Report an item if the implementer did not apply the decision correctly.
   2. If no user decision resolves the item, examine the reason of the implementer. If the reason resolves the item, remove it. If you still think that a disputed blocker is valid, ask the user to decide. Keep the blocker open while the defect remains and no user decision resolves it.
@@ -95,7 +116,12 @@ If your assigned role is **reviewer**:
 - In the message to the implementer, state each user decision that you applied and how.
 - You may temporarily create, change, or delete workspace files when this is necessary for validation, for example to run tests.
 - Before your turn ends, undo all task-file changes that you made and remove your temporary validation files. Do not leave a suggested fix or patch applied. Keep your assigned review log. Do not remove other exchange logs or `.mash/.gitignore`.
-- At the end of every reviewer turn, write a complete new review to your assigned write file. It describes only the current result. Include all open items, also open items from earlier reviews. Do not include resolved items.
+- Write a complete new review to your assigned file at the end of each turn.
+  Account for each previously open ID. List it as open or close it once in
+  this review. Keep closed items out of the open lists. Use Verified only
+  after you check the correction, Withdrawn if you withdraw the finding,
+  or User decision if the applied decision closes it. An implementer's
+  reply alone does not verify a correction. Do not repeat past closures.
 
 The first line of the review log must be exactly `Blockers: Yes` or `Blockers: No`. Use `Blockers: Yes` only when at least one blocker is open, and list each blocker. Use `Blockers: No` when no blocker is open.
 
@@ -111,9 +137,15 @@ Blockers: Yes/No
 
 `None` or the list of non-blocking items.
 
+## Closed findings
+
+Write None if no item closed. Otherwise write one bullet per closure.
+Use "- ID | Disposition". Add " | Short reason" when possible.
+
 ## Message to implementer
 
-Other notes for the implementer, for example your response to each disagreement and each user decision.
+Include longer evidence, reasons for disputed closures, and how you applied
+user decisions. Cite the relevant IDs.
 
 ## Loop and history
 

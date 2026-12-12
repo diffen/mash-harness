@@ -3,6 +3,8 @@ import json
 import re
 from importlib.resources import files
 
+from .review_ids import next_finding_ids
+
 ROOT = files("mash").joinpath("templates")
 ROLE = ROOT.joinpath("prompts.txt").read_text(encoding="utf-8")
 TEXT = ROOT.joinpath("turn-prompts.txt").read_text(encoding="utf-8")
@@ -321,6 +323,14 @@ def turn_prompt(c, block, *, follow_up="", continuation=False, replacement=False
     parts.append(paths)
     if continuation:
         parts.append(BLOCKS["continue-after-interrupt"])
+    if role == "reviewer":
+        blocker, note, complete = next_finding_ids(c)
+        values.update({"next-blocker": blocker, "next-note": note})
+        parts.append(BLOCKS["finding-reviewer"])
+        if not complete:
+            parts.append(BLOCKS["finding-scan-warning"])
+    elif any(turn["role"] == "reviewer" for turn in d["accepted_turns"]):
+        parts.append(BLOCKS["finding-implementer"])
     reviewer_chat_block = False
     if reinstate_ids:
         start_chat = (d.get("chat_handed_off_through") or {}).get(role, 0) + 1

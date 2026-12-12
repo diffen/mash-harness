@@ -5,6 +5,8 @@ import { clearPendingChatDraft, composerText, continueDraftText, hasPendingChatS
 import { canReinstateOrAddReviewer, ledgerItems, reinstateInstructionsRequired, resumeRecoveryRoles, stabilizeGroups, timelineGroups, type Entry, type Group } from "../lib/merge";
 import { atStripEnd, stripEdges, stripStep, type StripEdges } from "../lib/turnStrip";
 import { resolvePendingScroll } from "../lib/taskSearch";
+import { acceptedFindingTurnsKey, buildFindingsHistory, createFindingLogCache, findingsRelevantEntriesKey, findingsSummary, logCardId, type FindingSource } from "../lib/reviewFindings";
+import { reviewDecision } from "../lib/reviewLog";
 import {
   buildReferenceQaHistory,
   clampRestoredScrollTop,
@@ -21,9 +23,10 @@ const IDLE: WorkerStatus = { alive: false, busy: false, pending_request: null };
 import { RequestPanel } from "./RequestPanel";
 import { DeleteTaskDialog } from "./DeleteTaskDialog";
 import { QaHistoryDialog } from "./QaHistoryDialog";
+import { ReviewFindings, type FindingsSelection } from "./ReviewFindings";
 import { RolePicker } from "./RolePicker";
 import { TaskDescription, type TaskDescriptionHandle } from "./TaskDescription";
-import { Timeline } from "./Timeline";
+import { Timeline, type LogNavigation } from "./Timeline";
 import { Button, Field, IconButton, Modal, RoleMark, Select, Toggle, roleName } from "./ui";
 
 // Send one conversation command. `pending` is true until the response
@@ -129,6 +132,7 @@ function Ledger({
   reopenings,
   busy,
   waiting,
+  onJump,
 }: {
   summary: Summary;
   logs: AcceptedLog[];
@@ -136,17 +140,14 @@ function Ledger({
   reopenings: Reopening[];
   busy: boolean;
   waiting: boolean;
+  onJump: (targetId: string) => void;
 }) {
   const strip = useRef<HTMLOListElement>(null);
   const following = useRef(true);
   const [edges, setEdges] = useState<StripEdges>({ before: false, after: false });
 
-  const blockers = new Map<number, boolean | null>();
-  for (const log of logs) {
-    if (log.role !== "reviewer") continue;
-    const first = log.text.split("\n", 1)[0].trim();
-    blockers.set(log.turn_number, first === "Blockers: Yes" ? true : first === "Blockers: No" ? false : null);
-  }
+  const blockers = useMemo(() => new Map(logs.filter((log) => log.role === "reviewer")
+    .map((log) => [log.turn_number, reviewDecision(log.text)])), [logs]);
   const items = ledgerItems(summary, entries, reopenings);
   const empty = items.length === 0;
 
@@ -176,7 +177,6 @@ function Ledger({
   }, [empty, sync]);
 
   if (empty) return null;
-  const jumpTo = (targetId: string) => document.getElementById(targetId)?.scrollIntoView({ behavior: "smooth", block: "start" });
   const step = (direction: -1 | 1) => {
     const el = strip.current;
     if (!el) return;
@@ -215,14 +215,14 @@ function Ledger({
               <li key={`turn-${item.turn_number}`} className={`role-${item.role} flex shrink-0 items-center`}>
                 {connector}
                 <button
-                  onClick={() => jumpTo(`turn-${item.turn_number}`)}
-                  title={`Turn ${item.turn_number}: ${roleName(item.role)}${item.role === "reviewer" ? (b ? ", blockers" : b === false ? ", no blockers" : "") : ""}`}
+                  onClick={() => onJump(`turn-${item.turn_number}`)}
+                  title={`Turn ${item.turn_number}: ${roleName(item.role)}${item.role === "reviewer" ? (b === "Yes" ? ", blockers" : b === "No" ? ", no blockers" : "") : ""}`}
                   className="flex h-8 items-center gap-1.5 rounded-full bg-(--role) pl-2.5 pr-3 text-[12px] font-bold text-(--on-role)"
                 >
                   <span className="font-mono">{item.turn_number}</span>
                   <span>{item.role === "implementer" ? "Impl" : "Review"}</span>
-                  {item.role === "reviewer" && b === true && <span className="ml-0.5 rounded-full bg-white px-1.5 text-[11px] text-block">Blockers</span>}
-                  {item.role === "reviewer" && b === false && <Check size={13} strokeWidth={3} />}
+                  {item.role === "reviewer" && b === "Yes" && <span className="ml-0.5 rounded-full bg-white px-1.5 text-[11px] text-block">Blockers</span>}
+                  {item.role === "reviewer" && b === "No" && <Check size={13} strokeWidth={3} />}
                 </button>
               </li>
             );
@@ -234,7 +234,7 @@ function Ledger({
               <li key={`followup-${item.number}`} className="flex shrink-0 items-center">
                 {connector}
                 <button
-                  onClick={() => jumpTo(`followup-${item.number}`)}
+                  onClick={() => onJump(`followup-${item.number}`)}
                   title={title}
                   className="flex h-8 items-center gap-1.5 rounded-full border border-user/50 bg-user-soft pl-2.5 pr-3 text-[12px] font-bold text-user hover:bg-user hover:text-(--on-role)"
                 >
@@ -249,7 +249,7 @@ function Ledger({
               <li key={`live-${item.turn_number}`} className={`role-${item.role} flex shrink-0 items-center`}>
                 {connector}
                 <button
-                  onClick={() => jumpTo(`turn-${item.turn_number}`)}
+                  onClick={() => onJump(`turn-${item.turn_number}`)}
                   className={`flex h-8 items-center gap-1.5 rounded-full border-2 border-dashed border-(--role) px-3 text-[12px] font-bold text-(--role) ${waiting ? "pulse-wait" : ""}`}
                 >
                   <span className="font-mono">{item.turn_number}</span>
@@ -392,7 +392,6 @@ function ContinueBar({ summary }: { summary: Summary }) {
               onChange={(e) => setReviews(e.target.value === "" ? NaN : Number(e.target.value))}
             />
           </label>
-          <span className="text-[12px] text-faint">Accepted reviews so far: {summary.review_count}.</span>
         </div>
       </div>
     </div>
@@ -725,6 +724,17 @@ function ActionBar({ view }: { view: View }) {
   );
 }
 
+function newFindingsMemory() {
+  const selection: FindingsSelection = { filter: "All", reviewTurn: null, finding: null, expanded: new Set<string>() };
+  return { selection, parse: createFindingLogCache(), visited: false, visible: false, returningFromSource: false, scroll: 0, timelineScroll: 0 };
+}
+
+const findingsMemory = new Map<string, ReturnType<typeof newFindingsMemory>>();
+useStore.subscribe((state, previous) => {
+  if (state.views === previous.views) return;
+  for (const id of findingsMemory.keys()) if (!state.views[id]) findingsMemory.delete(id);
+});
+
 export function ConversationView({ id }: { id: string }) {
   const view = useStore((s) => s.views[id]);
   const worker = useStore((s) => s.workers[id]) || IDLE;
@@ -742,6 +752,20 @@ export function ConversationView({ id }: { id: string }) {
   const [editLimit, setEditLimit] = useState(false);
   const [limit, setLimit] = useState(0);
   const scroller = useRef<HTMLDivElement>(null);
+  const findingsScroller = useRef<HTMLDivElement>(null);
+  const findingsButton = useRef<HTMLButtonElement>(null);
+  const sourceOpener = useRef<HTMLButtonElement | null>(null);
+  const missingSourceNotice = useRef<HTMLParagraphElement>(null);
+  const restoringPane = useRef<"timeline" | "findings" | "return" | null>(null);
+  const logRequest = useRef(0);
+  const [memory] = useState(() => findingsMemory.get(id) ?? newFindingsMemory());
+  if (view && !findingsMemory.has(id)) findingsMemory.set(id, memory);
+  const [findingsVisible, setFindingsVisible] = useState(memory.visible);
+  const [findingsVisited, setFindingsVisited] = useState(memory.visited);
+  const [findingSelection, setFindingSelection] = useState(memory.selection);
+  const [logNavigation, setLogNavigation] = useState<LogNavigation>();
+  const [returningFromSource, setReturningFromSource] = useState(memory.returningFromSource);
+  const [missingSource, setMissingSource] = useState<FindingSource>();
   const pinned = useRef(!pendingScroll);
   const scrollAnchor = useRef<{ groupId: string; topOffset: number } | null>(null);
   const [command, pending] = useCommand(id);
@@ -764,6 +788,83 @@ export function ConversationView({ id }: { id: string }) {
 
   const activeRequestId = worker.alive ? (worker.pending_request?.id ?? null) : null;
   const turnRunning = worker.alive && worker.busy;
+
+  const findingTurnsKey = view ? acceptedFindingTurnsKey(view.summary.accepted_turns) : "";
+  const findingEntriesKey = view ? findingsRelevantEntriesKey(view.entries) : "";
+  const findings = useMemo(() => view && buildFindingsHistory(
+    id, view.summary.accepted_turns, view.logs, view.entries, view.reopenings, memory.parse,
+    // Stream and timer updates need only the acceptance and attribution keys.
+  ), [id, memory, findingTurnsKey, findingEntriesKey, view?.logs, view?.reopenings]);
+  const timelineLogWarnings = useMemo(() => findings && !findings.reviews.length
+    ? findings.warnings.filter((warning) => warning.excerpt && warning.source.role === "implementer")
+    : undefined, [findings]);
+  const selectFinding = useCallback((selection: FindingsSelection) => {
+    memory.selection = selection;
+    setFindingSelection(selection);
+  }, [memory]);
+  const openFindings = () => {
+    if (!returningFromSource) memory.timelineScroll = scroller.current?.scrollTop ?? 0;
+    memory.visible = true;
+    memory.visited = true;
+    memory.returningFromSource = false;
+    restoringPane.current = returningFromSource ? "return" : "findings";
+    setFindingsVisited(true);
+    setFindingsVisible(true);
+    setReturningFromSource(false);
+    setLogNavigation(undefined);
+    setMissingSource(undefined);
+  };
+  const closeFindings = useCallback(() => {
+    memory.visible = false;
+    restoringPane.current = "timeline";
+    pinned.current = false;
+    setFindingsVisible(false);
+  }, [memory]);
+  const completeLogJump = useCallback((request: number) => {
+    setLogNavigation((active) => active?.request === request ? undefined : active);
+  }, []);
+  const openFindingSource = useCallback((target: FindingSource, opener: HTMLButtonElement) => {
+    memory.scroll = findingsScroller.current?.scrollTop ?? memory.scroll;
+    memory.visible = false;
+    memory.returningFromSource = true;
+    sourceOpener.current = opener;
+    pinned.current = false;
+    setMissingSource(undefined);
+    setReturningFromSource(true);
+    setLogNavigation({ target, request: ++logRequest.current, onComplete: completeLogJump });
+    setFindingsVisible(false);
+  }, [memory, completeLogJump]);
+
+  useLayoutEffect(() => {
+    const action = restoringPane.current;
+    if (!action) {
+      if (findingsVisible && findingsScroller.current) findingsScroller.current.scrollTop = memory.scroll;
+      return;
+    }
+    restoringPane.current = null;
+    if (action === "timeline") {
+      if (scroller.current) scroller.current.scrollTop = memory.timelineScroll;
+      findingsButton.current?.focus({ preventScroll: true });
+    } else {
+      if (findingsScroller.current) findingsScroller.current.scrollTop = memory.scroll;
+      const opener = action === "return" && sourceOpener.current?.isConnected ? sourceOpener.current : null;
+      (opener ?? document.getElementById("review-findings-title"))?.focus({ preventScroll: true });
+    }
+  }, [findingsVisible, memory]);
+
+  useLayoutEffect(() => {
+    if (!logNavigation || findingsVisible) return;
+    const targetId = logCardId(logNavigation.target);
+    const available = view?.logs.some((log) => logCardId(log) === targetId && log.text.trim());
+    if (!available || !document.getElementById(targetId)) {
+      setMissingSource(logNavigation.target);
+      completeLogJump(logNavigation.request);
+    }
+  }, [logNavigation, findingsVisible, view?.logs, completeLogJump]);
+
+  useLayoutEffect(() => {
+    if (missingSource) missingSourceNotice.current?.focus({ preventScroll: true });
+  }, [missingSource]);
 
   // Fingerprint Q&A-relevant entries so live stream/activity/debug updates reuse the previous qaHistory.
   const qaEntriesKey = view ? qaRelevantEntriesKey(view.entries) : "";
@@ -791,28 +892,36 @@ export function ConversationView({ id }: { id: string }) {
   };
 
   const changeOutputMode = (next: TaskOutputMode) => {
-    scrollAnchor.current = captureVisibleAnchor(scroller.current);
+    if (!findingsVisible && !logNavigation) scrollAnchor.current = captureVisibleAnchor(scroller.current);
     setConversationOutputMode(id, next);
   };
 
   const jumpToAnchor = (targetId: string) => {
+    setMissingSource(undefined);
+    setLogNavigation(undefined);
     const target = document.getElementById(targetId);
     if (!target) return;
     pinned.current = false;
-    const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    target.scrollIntoView({ behavior: reduce ? "auto" : "smooth", block: "start" });
+    if (findingsVisible) {
+      memory.visible = false;
+      setFindingsVisible(false);
+    }
+    window.requestAnimationFrame(() => {
+      const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      target.scrollIntoView({ behavior: reduce ? "auto" : "smooth", block: "start" });
+    });
   };
 
   useLayoutEffect(() => {
     const el = scroller.current;
-    if (el && pinned.current) el.scrollTop = el.scrollHeight;
-  }, [view?.entries]);
+    if (el && !findingsVisible && !logNavigation && pinned.current) el.scrollTop = el.scrollHeight;
+  }, [view?.entries, findingsVisible, logNavigation]);
 
   const prevOutputMode = useRef(outputMode);
   useLayoutEffect(() => {
     const modeChanged = prevOutputMode.current !== outputMode;
     prevOutputMode.current = outputMode;
-    if (!modeChanged) return;
+    if (!modeChanged || findingsVisible || logNavigation) return;
     const el = scroller.current;
     if (!el) return;
     const saved = scrollAnchor.current ?? (pinned.current ? null : visibleAnchor.current);
@@ -830,18 +939,18 @@ export function ConversationView({ id }: { id: string }) {
     } else if (pinned.current) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [outputMode]);
+  }, [outputMode, findingsVisible, logNavigation]);
 
   // Keep the newest activity visible when a prompt panel opens or closes.
   useEffect(() => {
     const el = scroller.current;
-    if (!el) return;
+    if (!el || findingsVisible || logNavigation) return;
     const observer = new ResizeObserver(() => {
       if (pinned.current) el.scrollTop = el.scrollHeight;
     });
     observer.observe(el);
     return () => observer.disconnect();
-  }, [view != null]);
+  }, [view != null, findingsVisible, logNavigation]);
 
   useEffect(() => {
     pinned.current = useStore.getState().pendingScroll?.conversation !== id;
@@ -849,6 +958,11 @@ export function ConversationView({ id }: { id: string }) {
 
   useEffect(() => {
     if (!pendingScroll || !view?.loaded) return;
+    if (findingsVisible) {
+      memory.visible = false;
+      setFindingsVisible(false);
+      return;
+    }
     const target = document.getElementById(pendingScroll.targetId);
     const action = resolvePendingScroll(!!target, pendingScroll.settled);
     if (action === "wait") return;
@@ -872,6 +986,8 @@ export function ConversationView({ id }: { id: string }) {
     view?.reopenings.length,
     view?.modeTransitions.length,
     clearPendingScroll,
+    findingsVisible,
+    memory,
   ]);
 
   if (!view) {
@@ -883,6 +999,7 @@ export function ConversationView({ id }: { id: string }) {
   const state = conversationState(summary, worker);
   const editable = summary.incomplete && !worker.busy && summary.turn_phase !== "finalizing";
   const chat = summary.chat;
+  const loadingFindings = !view.loaded && (findings?.warnings.some((warning) => !warning.source.available) ?? false);
   syncComposerMode(id, chat, worker.busy, summary.chat_turn_count);
 
   return (
@@ -980,15 +1097,17 @@ export function ConversationView({ id }: { id: string }) {
               </div>
             )}
           </div>
-          {(!chat || summary.accepted_turns.length > 0) && <Ledger summary={summary} logs={view.logs} entries={view.entries} reopenings={view.reopenings} busy={worker.busy} waiting={state === "waiting"} />}
+          {(!chat || summary.accepted_turns.length > 0 || view.logs.length > 0) && <Ledger summary={summary} logs={view.logs} entries={view.entries} reopenings={view.reopenings} busy={worker.busy} waiting={state === "waiting"} onJump={jumpToAnchor} />}
         </div>
       </header>
 
       <div
         ref={scroller}
+        hidden={findingsVisible}
         className="min-h-0 flex-1 overflow-y-auto"
         onScroll={(e) => {
           const el = e.currentTarget;
+          if (findingsVisible || logNavigation) return;
           pinned.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
           visibleAnchor.current = captureVisibleAnchor(el);
         }}
@@ -1017,10 +1136,34 @@ export function ConversationView({ id }: { id: string }) {
               busy={turnRunning}
               activeRequestId={activeRequestId}
               outputMode={outputMode}
+              logNavigation={logNavigation}
+              logWarnings={timelineLogWarnings}
             />
           )}
         </div>
       </div>
+
+      {findingsVisited && findings && (
+        <div
+          id="review-findings-pane"
+          ref={findingsScroller}
+          hidden={!findingsVisible}
+          className="min-h-0 flex-1 overflow-y-auto"
+          onScroll={(event) => {
+            if (findingsVisible) memory.scroll = event.currentTarget.scrollTop;
+          }}
+        >
+          <ReviewFindings
+            history={findings}
+            summary={summary}
+            selection={findingSelection}
+            onSelect={selectFinding}
+            onOpen={openFindingSource}
+            onClose={closeFindings}
+            loading={loadingFindings}
+          />
+        </div>
+      )}
 
       {request && worker.alive ? (
         <RequestPanel conversation={id} request={request} onStop={worker.busy ? () => call("conversation.interrupt", { id }).catch((e) => setToast(e.message)) : undefined} />
@@ -1028,6 +1171,29 @@ export function ConversationView({ id }: { id: string }) {
         <ChatComposer summary={summary} />
       ) : (
         <ActionBar view={view} />
+      )}
+      {!!findings?.reviews.length && (
+        <div className="shrink-0 border-t border-line bg-panel">
+          <div className="mx-auto flex max-w-[900px] flex-wrap items-center gap-x-4 gap-y-1.5 px-4 py-2 sm:px-8">
+            <p className="text-[12px] text-muted">Accepted reviews so far: {findings.reviews.length}.</p>
+            <div className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-x-3 gap-y-1.5 text-[13px]">
+              <p className="text-muted">{findingsSummary(findings, loadingFindings)}</p>
+              <Button
+                ref={findingsButton}
+                aria-expanded={findingsVisible}
+                aria-controls={findingsVisited ? "review-findings-pane" : undefined}
+                onClick={findingsVisible ? closeFindings : openFindings}
+              >
+                {findingsVisible ? "Back to conversation" : returningFromSource ? "Back to findings" : "Review findings"}
+              </Button>
+            </div>
+            {missingSource && (
+              <p ref={missingSourceNotice} role="status" tabIndex={-1} className="w-full text-[13px] text-muted">
+                The {roleName(missingSource.role).toLowerCase()} log for turn {missingSource.turn_number} is unavailable.
+              </p>
+            )}
+          </div>
+        </div>
       )}
 
       {editRole && <ChangeRole view={view} role={editRole} onClose={() => setEditRole(null)} />}

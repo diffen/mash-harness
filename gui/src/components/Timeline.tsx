@@ -1,6 +1,8 @@
-import { memo, useMemo, useRef, useState } from "react";
+import { createContext, memo, useContext, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, Bug, Check, ChevronDown, ChevronRight, Copy, FileText, MessageCircleQuestion, MessageSquare, UserPlus, Wrench } from "lucide-react";
-import { chatParts, chatTurnState, timelineGroups, type ChatOutcomes, type Entry, type Group, type LogEntry, type ModeChangeEntry, type ReopenEntry, type TurnEntry } from "../lib/merge";
+import { chatParts, chatTurnState, timelineGroups, turnOfPath, type ChatOutcomes, type Entry, type Group, type LogEntry, type ModeChangeEntry, type ReopenEntry, type TurnEntry } from "../lib/merge";
+import { logCardId, type FindingSource, type FindingsWarning } from "../lib/reviewFindings";
+import { reviewDecision } from "../lib/reviewLog";
 import {
   buildReferenceQaHistory,
   detailsSummaryLabel,
@@ -19,9 +21,17 @@ import type { AcceptedLog, AskUserRecord, ChatTurn, Conversion, ModeTransition, 
 import { Md, RoleMark } from "./ui";
 
 function blockersOf(text: string): boolean | null {
-  const first = text.split("\n", 1)[0].trim();
-  return first === "Blockers: Yes" ? true : first === "Blockers: No" ? false : null;
+  const decision = reviewDecision(text);
+  return decision === null ? null : decision === "Yes";
 }
+
+export interface LogNavigation {
+  target: FindingSource;
+  request: number;
+  onComplete: (request: number) => void;
+}
+
+const LogContext = createContext<{ navigation?: LogNavigation; warnings?: FindingsWarning[] }>({});
 
 export function BlockerBadge({ value }: { value: boolean | null }) {
   if (value === null) return null;
@@ -34,12 +44,33 @@ export function BlockerBadge({ value }: { value: boolean | null }) {
 
 function LogCard({ entry, initiallyOpen, workspace }: { entry: LogEntry; initiallyOpen: boolean; workspace?: string }) {
   const [open, setOpen] = useState(initiallyOpen);
+  const { navigation, warnings } = useContext(LogContext);
+  const card = useRef<HTMLDivElement>(null);
+  const toggle = useRef<HTMLButtonElement>(null);
+  const number = entry.acceptedTurn ?? turnOfPath(entry.path);
+  const id = number === null ? undefined : logCardId({ turn_number: number, role: entry.role });
+  const request = navigation && logCardId(navigation.target) === id ? navigation.request : 0;
+  const onComplete = navigation?.onComplete;
+  const hasText = request !== 0 && !!entry.text.trim();
+  useLayoutEffect(() => {
+    if (!request || !hasText) return;
+    if (!open) {
+      setOpen(true);
+      return;
+    }
+    const frame = window.requestAnimationFrame(() => {
+      card.current?.scrollIntoView({ block: "start" });
+      toggle.current?.focus({ preventScroll: true });
+      onComplete?.(request);
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [request, open, hasText, onComplete]);
   const review = entry.role === "reviewer";
   const blockers = review ? blockersOf(entry.text) : null;
   const body = review && blockers !== null ? entry.text.split("\n").slice(1).join("\n").trim() : entry.text;
   return (
-    <div className={`role-${entry.role} my-3 rounded-lg border border-line bg-panel`}>
-      <button className="flex w-full items-center gap-2 px-3 py-2 text-left" onClick={() => setOpen(!open)} aria-expanded={open}>
+    <div ref={card} id={id} className={`role-${entry.role} my-3 scroll-mt-3 rounded-lg border border-line bg-panel`}>
+      <button ref={toggle} className="flex w-full items-center gap-2 px-3 py-2 text-left" onClick={() => setOpen(!open)} aria-expanded={open}>
         {open ? <ChevronDown size={15} className="text-faint" /> : <ChevronRight size={15} className="text-faint" />}
         <FileText size={15} className="text-(--role)" />
         <span className="font-bold">{review ? "Review log accepted" : "Implementation log accepted"}</span>
@@ -48,9 +79,12 @@ function LogCard({ entry, initiallyOpen, workspace }: { entry: LogEntry; initial
           {entry.path.split("/").pop()}
         </span>
       </button>
+      {warnings?.filter((warning) => warning.source.turn_number === number && warning.source.role === entry.role).map((warning, index) => (
+        <p key={index} className="border-t border-line px-4 py-2 text-[13px] text-muted">{warning.message}</p>
+      ))}
       {open && (
         <div className="border-t border-line px-4 py-3">
-          <Md text={body || "The log is empty."} workspace={workspace} />
+          <Md text={body || "The log is empty."} workspace={workspace} hideImages />
         </div>
       )}
     </div>
@@ -726,6 +760,8 @@ export function Timeline({
   busy = false,
   activeRequestId,
   outputMode = "focused",
+  logNavigation,
+  logWarnings,
 }: {
   entries: Entry[];
   logs: AcceptedLog[];
@@ -742,6 +778,8 @@ export function Timeline({
   busy?: boolean;
   activeRequestId?: number | null;
   outputMode?: TaskOutputMode;
+  logNavigation?: LogNavigation;
+  logWarnings?: FindingsWarning[];
 }) {
   const groups = useMemo(
     () => precomputedGroups ?? timelineGroups(entries, logs, chat, reopenings, modeTransitions),
@@ -773,7 +811,8 @@ export function Timeline({
   const workspace = summary?.workspace;
   const chatOutputMode: TaskOutputMode = summary && supportsOutputViewToggle(summary) ? outputMode : "focused";
 
-  return (
+  const logContext = useMemo(() => ({ navigation: logNavigation, warnings: logWarnings }), [logNavigation, logWarnings]);
+  const timeline = (
     <div className="flex flex-col gap-6">
       {restoredItems.length > 0 && <RestoredQaCard items={restoredItems} initiallyOpen={entries.length === 0} />}
       {groups.map((group, i) => {
@@ -863,4 +902,5 @@ export function Timeline({
       })}
     </div>
   );
+  return <LogContext.Provider value={logContext}>{timeline}</LogContext.Provider>;
 }

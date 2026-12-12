@@ -6,7 +6,7 @@ import type { AcceptedLog, ChatOutcome, ChatTurn, MashEvent, ModeTransition, Reo
 // One timeline entry. A stream entry stays open while text chunks arrive.
 export type Entry = MashEvent & { key: number; open?: boolean };
 export type TurnEntry = Extract<Entry, { type: "turn" }>;
-export type LogEntry = Extract<Entry, { type: "log" }>;
+export type LogEntry = Extract<Entry, { type: "log" }> & { acceptedTurn?: number };
 export type MessageEntry = Extract<Entry, { type: "message" }>;
 export type ReopenEntry = Extract<Entry, { type: "reopen" }>;
 export type ModeChangeEntry = Extract<Entry, { type: "mode_change" }>;
@@ -258,21 +258,24 @@ export function timelineGroups(
   const shown = new Set<string>();
   for (const group of groups) {
     if (isChatGroup(group)) continue;
-    group.entries = group.entries.map((entry) => {
-      if (entry.type !== "log") return entry;
+    group.entries = group.entries.flatMap((entry): Entry[] => {
+      if (entry.type !== "log") return [entry];
       const number = turnOfPath(entry.path) ?? group.turn?.number;
-      if (number == null) return entry;
+      if (number == null) return [entry];
       const key = `${number}:${entry.role}`;
+      if (shown.has(key)) return [];
       shown.add(key);
       const log = canonical.get(key);
-      return log && log.text !== entry.text ? { ...entry, text: log.text } : entry;
+      if (turnOfPath(entry.path) != null && (!log || log.text === entry.text)) return [entry];
+      const accepted: LogEntry = { ...entry, acceptedTurn: number, text: log?.text ?? entry.text };
+      return [accepted];
     });
   }
   for (const log of [...logs].sort((a, b) => a.turn_number - b.turn_number)) {
     if (shown.has(`${log.turn_number}:${log.role}`)) continue;
     // Negative keys do not conflict with the keys of live and saved events.
     const base = -(log.turn_number * 4 + (log.role === "reviewer" ? 2 : 0));
-    const entry: LogEntry = { type: "log", role: log.role, path: log.path, text: log.text, key: base - 1 };
+    const entry: LogEntry = { type: "log", role: log.role, path: log.path, text: log.text, key: base - 1, acceptedTurn: log.turn_number };
     let index = -1;
     for (let i = groups.length - 1; i > 0; i--) {
       if (groups[i].turn?.number === log.turn_number && !isChatGroup(groups[i])) {
@@ -330,10 +333,11 @@ function sameOptionalEntry<T extends Entry>(
 
 function sameGroupEntry(a: Entry, b: Entry): boolean {
   if (a === b) return true;
-  if (a.key >= 0 || b.key >= 0 || a.key !== b.key || a.type !== b.type) return false;
-  if (a.type === "log" && b.type === "log") {
-    return a.role === b.role && a.path === b.path && a.text === b.text;
+  if (a.type === "log" && b.type === "log" && a.key === b.key) {
+    return a.role === b.role && a.path === b.path && a.text === b.text
+      && (a as LogEntry).acceptedTurn === (b as LogEntry).acceptedTurn;
   }
+  if (a.key >= 0 || b.key >= 0 || a.key !== b.key || a.type !== b.type) return false;
   if (a.type === "message" && b.type === "message") {
     return a.number === b.number && a.text === b.text;
   }

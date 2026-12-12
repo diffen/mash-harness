@@ -11,6 +11,7 @@ Optional blocks:
 - Use `manual-implementer` for `/implementer` and `manual-reviewer` for `/reviewer`, with or without extra text.
 - Insert `user-follow-up` before the manual template's action instructions only when the command included extra text. Insert that user text unchanged; do not interpret it as template syntax.
 - Insert `continue-after-interrupt` after `log-paths` and before the manual template only when continuing the same interrupted or failed role.
+- After log paths and continuation instructions, before the selected turn block, insert `finding-reviewer` on every reviewer attempt. Follow it with `finding-scan-warning` only when the accepted review scan is incomplete. For an implementer attempt, insert `finding-implementer` there when an accepted review exists.
 - Insert `reopen-note` when this role still has unused follow-up instructions from `/reopen`. Place it like `clarify-note`, before `clarify-note`. Drop that role's copy only after the provider completes that turn. After a stop or a failure, insert it again in the next attempt of that role. Render `<reopen-context>` from the completion reason that the latest reopen record saved: `The reviewer reported no blocking issue.` or `The user accepted the result with blockers.`
 - Insert `clarify-note` when this role still has an unused `/clarify` note. In a manual template, place it before `user-follow-up`, or before the action instructions if that block is absent. Then drop that role's copy.
 - Insert `new-session-preamble` when mash starts a new provider session because exact continuation failed or the user changed this role's assignment.
@@ -27,6 +28,7 @@ Placeholders:
 - `<latest-review-log-path>` (latest accepted review `.md` file, if any)
 - `<assigned-log-path>` (current role's output `.md` file; separate from accepted inputs)
 - `<role>`
+- `<next-blocker>` and `<next-note>` (positive decimal numbers without the ID prefix)
 - `<previous-turn-context>` (fixed text from saved state, as defined below)
 - `<validation-error>`
 - `<user-follow-up>`
@@ -62,6 +64,38 @@ Assigned write file for this turn: `<assigned-log-path>`
 Active role: <role>. Complete only this role. Mash starts the other role separately. Create no other protocol log, including through helper agents.
 
 The accepted logs are inputs. Do not change them. You may inspect older turn logs from this same conversation in the history directory containing these files. Their presence alone does not establish acceptance. Write your protocol log only to the assigned write file, with your file-write tool and not with a shell command. That file is not an accepted log for this turn. Keep it when you finish; do not remove `.mash` or its older logs.
+
+---
+
+## finding-reviewer
+
+Read the latest accepted review if present. Use "### ID | Short title"
+for each open item. Keep existing IDs. Start new IDs at B<next-blocker>
+and N<next-note>, subject to any scan warning below. Never reuse an ID.
+Write "## Closed findings" before "## Message to implementer".
+List only this review's closures as
+"- ID | Verified", "- ID | Withdrawn", or "- ID | User decision".
+Add " | Short reason" when possible. Write None if there are no closures.
+The first line must be exactly "Blockers: Yes" or "Blockers: No".
+
+---
+
+## finding-scan-warning
+
+Mash could not identify all previous IDs. The next numbers above are
+lower bounds. Check the accepted logs available to you. Skip any ID that
+was already used. If an old finding has no clear ID and is still open,
+give it a fresh ID.
+
+---
+
+## finding-implementer
+
+If the latest accepted review has open items, reply to each open ID under
+"## Message to reviewer". Use "### ID | Fixed", "### ID | Partial",
+"### ID | Declined", or "### ID | User decision". Give current evidence
+or reasons, even if you already replied to this review. Do not copy replies
+to earlier reviews. If there are no open items, give general notes or None.
 
 ---
 

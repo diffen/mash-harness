@@ -63,6 +63,8 @@ export interface ConversationView {
   summary: Summary;
   entries: Entry[];
   logs: AcceptedLog[];
+  // Text from conversation.get takes precedence over event copies, even when empty.
+  canonicalLogs: AcceptedLog[];
   // Saved agent Q&A history from conversation.json.
   askUserHistory: AskUserRecord[];
   // The saved chat turns when the view loaded. Live turns arrive as events.
@@ -188,6 +190,7 @@ export interface State {
 // Recent live events for each conversation. A view that loads its saved
 // history adds the newer live events from here.
 const backlog = new Map<string, MashEvent[]>();
+const historyLoads = new Map<string, number>();
 const BACKLOG_LIMIT = 3000;
 const IDLE: WorkerStatus = { alive: false, busy: false, pending_request: null };
 // True while this tab restarts the backend. See onBackendStarted.
@@ -609,7 +612,28 @@ export const useStore = create<State>((set, get) => ({
   },
 
   async openConversation(id) {
-    const detail = await call<Detail>("conversation.get", { id });
+    historyLoads.set(id, (historyLoads.get(id) ?? 0) + 1);
+    const finish = () => {
+      const remaining = (historyLoads.get(id) ?? 1) - 1;
+      if (remaining) historyLoads.set(id, remaining);
+      else historyLoads.delete(id);
+      return remaining > 0;
+    };
+    set((s) => {
+      const view = s.views[id];
+      return view?.loaded ? { views: { ...s.views, [id]: { ...view, loaded: false } } } : s;
+    });
+    let detail: Detail;
+    try {
+      detail = await call<Detail>("conversation.get", { id });
+    } catch (error) {
+      if (!finish()) set((s) => {
+        const view = s.views[id];
+        return view ? { views: { ...s.views, [id]: { ...view, loaded: true } } } : s;
+      });
+      throw error;
+    }
+    const stillLoading = finish();
     let entries: Entry[] = [];
     let last = 0;
     for (const event of detail.events) {
@@ -636,6 +660,7 @@ export const useStore = create<State>((set, get) => ({
       const listed = Object.values(s.conversations).flat().find((c) => c.id === id);
       let current = newerSummary(s.views[id]?.summary, summary as Summary);
       current = newerSummary(listed, current);
+      const canonicalLogs = mergeLogs(s.views[id]?.canonicalLogs ?? [], logs);
       return {
         views: {
           ...s.views,
@@ -643,14 +668,15 @@ export const useStore = create<State>((set, get) => ({
           [id]: {
             summary: current,
             entries,
-            logs: loadedLogs(s.views[id]?.logs ?? [], detail.events, live, logs),
+            logs: loadedLogs(s.views[id]?.logs ?? [], detail.events, live, canonicalLogs),
+            canonicalLogs,
             askUserHistory,
             chat,
             conversions,
             reopenings,
             modeTransitions,
             chatOutcomes: recordChatOutcome(s.views[id]?.chatOutcomes ?? {}, current),
-            loaded: true,
+            loaded: !stillLoading,
           },
         },
         workers: { ...s.workers, [id]: newerWorker(s.workers[id], worker || IDLE) },
@@ -815,7 +841,9 @@ onNotification((method, params) => {
     let logs = view.logs;
     if (event.type === "log") {
       const number = turnOfPath(event.path) ?? view.summary.turn_number;
-      logs = mergeLogs(logs, [{ turn_number: number, role: event.role, path: event.path, text: event.text }]);
+      if (!logs.some((log) => log.turn_number === number && log.role === event.role)) {
+        logs = mergeLogs(logs, [{ turn_number: number, role: event.role, path: event.path, text: event.text }]);
+      }
     }
     let modeTransitions = view.modeTransitions;
     if (event.type === "mode_change" && !modeTransitions.some((m) => m.number === event.number)) {
