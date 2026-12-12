@@ -763,6 +763,7 @@ class Engine:
             if follow_up:
                 self.c.data.setdefault("user_instructions", []).append({"role": role, "text": follow_up})
                 self.c.save()
+                self.ui.user_instructions(role, follow_up)
             block = f"manual-{role}" if manual else "first-implementer"
             while self.c.incomplete:
                 continuation = self.c.prepare(role)

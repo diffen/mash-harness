@@ -32,6 +32,7 @@ import { patchSearchState, type ProjectSearchState } from "./lib/taskSearch";
 import { patchOutputModeOverride } from "./lib/timelineView";
 import { applyEvent, conversationState, loadedLogs, mergeLogs, newerSummary, newerWorker, recordChatOutcome, turnOfPath, type ChatOutcomes, type Entry } from "./lib/merge";
 import { failPendingChatDraft, syncComposerMode } from "./lib/composer";
+import { attachmentCopies, attachmentsLabel, withAttachments, type StagedAttachment } from "./lib/attachments";
 import type {
   AcceptedLog,
   AskUserRecord,
@@ -57,7 +58,7 @@ export { conversationState };
 export type { Entry };
 
 // The `mash serve` protocol version that this app supports (PROTOCOL.md).
-export const PROTOCOL_VERSION = 3;
+export const PROTOCOL_VERSION = 4;
 
 export interface ConversationView {
   summary: Summary;
@@ -207,6 +208,17 @@ function readSelection(): Selection {
   } catch {
     return null;
   }
+}
+
+// Remove the unsent pasted copies among `paths` (PROTOCOL.md 4.9). The
+// backend keeps a copy that a conversation uses. A failure only leaves a file
+// in the ignored `.mash/attachments/` folder, so it goes to the app log.
+export function discardAttachmentCopies(workspace: string, paths: readonly string[]) {
+  const copies = attachmentCopies(paths);
+  if (!copies.length) return;
+  call("attachments.discard", { workspace, paths: copies }).catch((e) =>
+    logMessage("warning", `Mash cannot remove unsent attachment copies in ${workspace}: ${(e as Error).message}`),
+  );
 }
 
 // Save the selection, so that a reload opens the same task or draft form. All
@@ -414,7 +426,7 @@ export const useStore = create<State>((set, get) => ({
     const project = draft.project;
     const saved = persistDrafts({ id, project });
     const name = projectName(project);
-    const title = clip(draftTitle(draft.task), 40);
+    const title = clip(draftTitle(draft.task) || attachmentsLabel(draft.attachments), 40);
     const what = title ? `Draft discarded in ${name}: "${title}"` : `Draft discarded in ${name}`;
     get().showToast({
       text: saved ? what : `${what}. But mash cannot save this change, so the old draft can come back after a reload.`,
@@ -422,7 +434,12 @@ export const useStore = create<State>((set, get) => ({
       logText: `Draft discarded in ${name}.${saved ? "" : " Mash cannot save this change."}`,
       action: { label: "Undo", ariaLabel: `Undo the discard of the draft in ${name}`, run: () => get().undoDiscard() },
       focusAction: byKeyboard,
-      onClose: returnFocus,
+      onClose: () => {
+        returnFocus();
+        // Remove the pasted copies only after the Undo time, and only if the
+        // user did not restore the draft.
+        if (get().drafts[id] !== draft) discardAttachmentCopies(project, draft.attachments ?? []);
+      },
     });
     // showToast cleared the earlier undo. Only this discard can be undone.
     set({ undo: { id, project, draft, returnFocus } });
@@ -447,10 +464,26 @@ export const useStore = create<State>((set, get) => ({
     const project = draft.project;
     const values = formValues(s.defaults, draft);
     if (!canStart(values)) return;
-    const task = values.task.trim();
+    let task = values.task.trim();
     const requestedAt = new Date().toISOString();
     const onForm = () => get().selection?.draft === id && !get().selection?.conversation;
     setStart(id, { project, state: "starting", task, requestedAt });
+    // Copy the attached files into the project first (PROTOCOL.md 4.9). No
+    // conversation exists yet, so each failure here is a failed start.
+    if (values.attachments.length) {
+      try {
+        const { attachments } = await call<{ attachments: StagedAttachment[] }>("attachments.stage", {
+          workspace: project,
+          items: values.attachments.map((path) => ({ path })),
+        });
+        task = withAttachments(task, attachments);
+      } catch (e) {
+        const message = `Mash cannot attach the files. ${(e as Error).message}`;
+        setStart(id, { project, state: "failed", error: message });
+        if (!onForm()) get().setToast(`Cannot start the task in ${projectName(project)}: ${message}`);
+        return;
+      }
+    }
     try {
       const { id: conversation } = await call<{ id: string }>("conversation.start", {
         workspace: project,

@@ -1,7 +1,27 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, MessageCircleQuestion, MessageSquare, Pencil, Send, Square, Trash2, UserPlus } from "lucide-react";
 import { call } from "../lib/backend";
-import { clearPendingChatDraft, composerText, continueDraftText, hasPendingChatSend, setComposerText, setContinueDraftText, setTaskDraftText, stageChatDraft, stageSentChatDraft, subscribeComposerText, syncComposerMode, taskDraftText } from "../lib/composer";
+import {
+  clearPendingChatDraft,
+  composerFiles,
+  composerText,
+  continueDraftFiles,
+  continueDraftText,
+  hasPendingChatSend,
+  setComposerFiles,
+  setComposerText,
+  setContinueDraftFiles,
+  setContinueDraftText,
+  setTaskDraftFiles,
+  setTaskDraftText,
+  stageChatDraft,
+  stageSentChatDraft,
+  subscribeComposerText,
+  syncComposerMode,
+  taskDraftFiles,
+  taskDraftText,
+} from "../lib/composer";
+import { splitAttachments } from "../lib/attachments";
 import { canReinstateOrAddReviewer, ledgerItems, reinstateInstructionsRequired, resumeRecoveryRoles, stabilizeGroups, timelineGroups, type Entry, type Group } from "../lib/merge";
 import { atStripEnd, stripEdges, stripStep, type StripEdges } from "../lib/turnStrip";
 import { resolvePendingScroll } from "../lib/taskSearch";
@@ -16,11 +36,14 @@ import {
   supportsOutputViewToggle,
   TASK_OUTPUT_MODES,
 } from "../lib/timelineView";
-import { conversationState, useStore, type ConversationView as View } from "../store";
+import { conversationState, discardAttachmentCopies, useStore, type ConversationView as View } from "../store";
 import { ROLES, type AcceptedLog, type ModeTransition, type Reopening, type Role, type RoleChoice, type Summary, type TaskOutputMode, type WorkerStatus } from "../lib/types";
 
 const IDLE: WorkerStatus = { alive: false, busy: false, pending_request: null };
+// Hide the per-conversation output selector for now. Users set the output mode in Preferences.
+const SHOW_CONVERSATION_OUTPUT_SELECTOR = false;
 import { RequestPanel } from "./RequestPanel";
+import { SentAttachments, useComposeMessage } from "./Attachments";
 import { DeleteTaskDialog } from "./DeleteTaskDialog";
 import { QaHistoryDialog } from "./QaHistoryDialog";
 import { ReviewFindings, type FindingsSelection } from "./ReviewFindings";
@@ -57,7 +80,9 @@ function useCommand(id: string) {
 // button shows the full text, and a second button shows only 3 lines again.
 // Both forms keep the line breaks that the user typed. Thus a task with many
 // short lines also gets the button.
-function TaskTitle({ task }: { task: string }) {
+function TaskTitle({ task: fullTask, workspace }: { task: string; workspace: string }) {
+  // The attached files show as chips below the title, not as the text list.
+  const { body: task, paths } = splitAttachments(fullTask);
   const ref = useRef<HTMLHeadingElement>(null);
   const [expanded, setExpanded] = useState(false);
   const [clamped, setClamped] = useState(false);
@@ -84,8 +109,9 @@ function TaskTitle({ task }: { task: string }) {
           expanded ? "max-h-[40vh] overflow-y-auto" : "line-clamp-3"
         }`}
       >
-        {task.trim()}
+        {task.trim() || (paths.length === 1 ? "Attached file" : "Attached files")}
       </h1>
+      <SentAttachments paths={paths} workspace={workspace} className="mt-1.5" />
       {clamped && (
         <button className="mt-1 flex items-center gap-1 text-[12px] text-faint hover:text-muted" onClick={() => setExpanded(!expanded)} aria-expanded={expanded}>
           {expanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
@@ -329,19 +355,33 @@ function ContinueBar({ summary, findingsControl }: { summary: Summary; findingsC
     setContinueDraftText(summary.id, value);
     setTextState(value);
   };
+  const [files, setFilesState] = useState(() => continueDraftFiles(summary.id));
+  const setFiles = (paths: string[]) => {
+    setContinueDraftFiles(summary.id, paths);
+    setFilesState(paths);
+  };
   useEffect(() => {
     setTextState(continueDraftText(summary.id));
+    setFilesState(continueDraftFiles(summary.id));
   }, [summary.id]);
+  const [compose, staging] = useComposeMessage(summary.workspace);
+  const [adding, setAdding] = useState(false);
+  const busy = pending || staging;
+  // No send while mash writes pasted files: they belong to this message.
+  const blocked = busy || adding;
   const [reviews, setReviews] = useState<number | null>(null);
   const count = reviews ?? defaultReviews;
-  const valid = text.trim() !== "" && Number.isInteger(count) && count > 0;
+  const valid = (text.trim() !== "" || files.length > 0) && Number.isInteger(count) && count > 0;
   const approved = summary.completion_reason === "reviewer_approved";
 
   const submit = async () => {
-    if (!valid || pending) return;
+    if (!valid || blocked) return;
+    const message = await compose(text, files);
+    if (message === null) return;
     clearPendingChatDraft(summary.id);
-    if (await command("reopen", { text, reviews: count })) {
+    if (await command("reopen", { text: message, reviews: count })) {
       setText("");
+      setFiles([]);
       setReviews(null);
     }
   };
@@ -357,24 +397,30 @@ function ContinueBar({ summary, findingsControl }: { summary: Summary; findingsC
           value={text}
           onChange={setText}
           onStart={submit}
-          readOnly={pending}
+          readOnly={busy}
           label="Follow-up instructions"
           placeholder="To continue this task, enter follow-up instructions. For example: Address the non-blocking feedback. Type @ to find a project file."
           variant="compact"
           autoFocus={false}
+          attachments={files}
+          onAttachmentsChange={setFiles}
+          onAddingChange={setAdding}
         />
         <div className="flex flex-wrap items-center gap-2">
           <span className="role-implementer">
-            <Button variant="role" disabled={!valid || pending} onClick={submit} title="Both roles get the instructions. The implementer starts.">
+            <Button variant="role" disabled={!valid || blocked} onClick={submit} title="Both roles get the instructions. The implementer starts.">
               Continue task
             </Button>
           </span>
           <Button
-            disabled={pending}
+            disabled={blocked}
             onClick={async () => {
+              if (blocked) return;
               const draft = text.trim();
-              if (draft) stageSentChatDraft(summary.id, draft, summary.chat_turn_count, worker.alive && summary.status !== "completed");
-              if (!(await command("enter_chat", { text: draft }))) {
+              const message = await compose(draft, files);
+              if (message === null) return;
+              stageSentChatDraft(summary.id, draft, summary.chat_turn_count, worker.alive && summary.status !== "completed", files);
+              if (!(await command("enter_chat", { text: message }))) {
                 clearPendingChatDraft(summary.id);
               }
             }}
@@ -406,19 +452,36 @@ function ChatComposer({ summary, findingsControl }: { summary: Summary; findings
   const setToast = useStore((s) => s.setToast);
   const [command, pending] = useCommand(summary.id);
   const [text, setTextState] = useState(() => composerText(summary.id));
+  const [files, setFilesState] = useState(() => composerFiles(summary.id));
   useEffect(() => {
     setTextState(composerText(summary.id));
-    return subscribeComposerText(summary.id, setTextState);
+    setFilesState(composerFiles(summary.id));
+    return subscribeComposerText(summary.id, (value) => {
+      setTextState(value);
+      setFilesState(composerFiles(summary.id));
+    });
   }, [summary.id]);
   const setText = (value: string) => {
     setComposerText(summary.id, value);
     setTextState(value);
   };
+  const setFiles = (paths: string[]) => {
+    setComposerFiles(summary.id, paths);
+    setFilesState(paths);
+  };
+  const [compose, staging] = useComposeMessage(summary.workspace);
+  const [adding, setAdding] = useState(false);
   const busy = worker.busy;
-  const canSend = !!text.trim() && !busy && !pending;
+  // No send while mash writes pasted files: they belong to this message.
+  const canSend = (!!text.trim() || files.length > 0) && !busy && !pending && !staging && !adding;
   const send = async () => {
     if (!canSend) return;
-    if (await command("message", { text })) setText("");
+    const message = await compose(text, files);
+    if (message === null) return;
+    if (await command("message", { text: message })) {
+      setText("");
+      setFiles([]);
+    }
   };
   const resumeErr = !busy && summary.has_saved_session?.implementer ? summary.resume_error?.implementer || null : null;
   return (
@@ -442,11 +505,15 @@ function ChatComposer({ summary, findingsControl }: { summary: Summary; findings
           value={text}
           onChange={setText}
           onStart={send}
-          readOnly={hasPendingChatSend(summary.id)}
+          // Also read-only while `message` runs, so that no chip removal deletes a copy that the message uses.
+          readOnly={hasPendingChatSend(summary.id) || staging || pending}
           label="Message"
           placeholder="Send a message to the implementer. Type @ to find a project file."
           enterSends
           variant="compact"
+          attachments={files}
+          onAttachmentsChange={setFiles}
+          onAddingChange={setAdding}
         />
         <div className="flex flex-wrap items-center gap-3">
           {busy ? (
@@ -486,7 +553,11 @@ function AddReviewer({ summary, modeTransitions, onClose }: { summary: Summary; 
   const [choice, setChoice] = useState<RoleChoice>(initialChoice);
   const [reviews, setReviews] = useState<number>(defaults?.max_reviews ?? 7);
   const [text, setText] = useState("");
-  const [command, pending] = useCommand(summary.id);
+  const [files, setFiles] = useState<string[]>([]);
+  const [command, commandPending] = useCommand(summary.id);
+  const [compose, staging] = useComposeMessage(summary.workspace);
+  const [adding, setAdding] = useState(false);
+  const pending = commandPending || staging;
   const instructions = useRef<TaskDescriptionHandle>(null);
   const sameAsPaused =
     taskDerived &&
@@ -495,16 +566,32 @@ function AddReviewer({ summary, modeTransitions, onClose }: { summary: Summary; 
     (suspended.model || null) === (choice.model || null) &&
     (suspended.effort || null) === (choice.effort || null);
   const instructionsRequired = reinstateInstructionsRequired(summary, modeTransitions);
-  const valid = !!choice.provider && Number.isInteger(reviews) && reviews > 0 && (!instructionsRequired || text.trim() !== "");
+  // No start while mash writes pasted files: they belong to these instructions.
+  const valid = !adding && !!choice.provider && Number.isInteger(reviews) && reviews > 0 && (!instructionsRequired || text.trim() !== "" || files.length > 0);
+  // True from the start of `submit` until it fails. A started command can
+  // still save the file paths, so a close in that time keeps the copies.
+  const started = useRef(false);
   const submit = async () => {
     if (!valid || pending) return;
+    started.current = true;
+    const message = await compose(text, files);
+    if (message === null) {
+      started.current = false;
+      return;
+    }
     const cmd = taskDerived ? "reinstate_review" : "add_reviewer";
-    if (await command(cmd, { choice, reviews, text })) onClose();
+    if (await command(cmd, { choice, reviews, text: message })) onClose();
+    else started.current = false;
+  };
+  // Without a start, remove the unsent pasted copies of the dialog.
+  const cancel = () => {
+    if (!started.current) discardAttachmentCopies(summary.workspace, files);
+    onClose();
   };
   return (
     <Modal
       open
-      onOpenChange={(v) => !v && onClose()}
+      onOpenChange={(v) => !v && cancel()}
       onEscapeKeyDown={(e) => {
         if (instructions.current?.dismissMention()) e.preventDefault();
       }}
@@ -556,10 +643,13 @@ function AddReviewer({ summary, modeTransitions, onClose }: { summary: Summary; 
           placeholder="For example: Check that the fix does not change the protocol. Type @ to find a project file."
           variant="field"
           autoFocus={false}
+          attachments={files}
+          onAttachmentsChange={setFiles}
+          onAddingChange={setAdding}
         />
       </div>
       <div className="mt-4 flex justify-end gap-2">
-        <Button onClick={onClose}>Cancel</Button>
+        <Button onClick={cancel}>Cancel</Button>
         <Button variant="primary" disabled={!valid || pending} onClick={submit}>
           {taskDerived ? "Bring back reviewer and start" : "Add reviewer and start"}
         </Button>
@@ -577,9 +667,20 @@ function ActionBar({ view, findingsControl }: { view: View; findingsControl: Rea
     setTaskDraftText(summary.id, value);
     setTextState(value);
   };
+  const [files, setFilesState] = useState(() => taskDraftFiles(summary.id));
+  const setFiles = (paths: string[]) => {
+    setTaskDraftFiles(summary.id, paths);
+    setFilesState(paths);
+  };
   useEffect(() => {
     setTextState(taskDraftText(summary.id));
+    setFilesState(taskDraftFiles(summary.id));
   }, [summary.id]);
+  const [compose, staging] = useComposeMessage(summary.workspace);
+  const [adding, setAdding] = useState(false);
+  const busy = pending || staging;
+  // No send while mash writes pasted files: they belong to this text.
+  const blocked = busy || adding;
   const [confirmAbort, setConfirmAbort] = useState(false);
   const [confirmChat, setConfirmChat] = useState(false);
   const setToast = useStore((s) => s.setToast);
@@ -618,9 +719,17 @@ function ActionBar({ view, findingsControl }: { view: View; findingsControl: Rea
     );
   }
 
-  const run = async (role: Role) => {
-    if (await command("run", { role, text })) setText("");
+  // Send the text and the files, then clear the box.
+  const send = async (name: string, params: Record<string, unknown>) => {
+    if (blocked) return;
+    const message = await compose(text, files);
+    if (message === null) return;
+    if (await command(name, { ...params, text: message })) {
+      setText("");
+      setFiles([]);
+    }
   };
+  const run = (role: Role) => send("run", { role });
   const recoveryRoles = summary.turn_phase === "finalizing" ? [] : resumeRecoveryRoles(summary);
 
   return (
@@ -631,7 +740,7 @@ function ActionBar({ view, findingsControl }: { view: View; findingsControl: Rea
             <span className="min-w-0 flex-1 break-words">{summary.resume_error?.[role]}</span>
             <Button
               className="ml-auto px-2 py-0.5 text-[12px]"
-              disabled={pending}
+              disabled={busy}
               onClick={() => command("reset_session", { role })}
             >
               Start fresh {role} session
@@ -643,34 +752,35 @@ function ActionBar({ view, findingsControl }: { view: View; findingsControl: Rea
           value={text}
           onChange={setText}
           onStart={() => {
-            if (!pending) run(next);
+            if (!blocked) run(next);
           }}
-          readOnly={pending}
+          readOnly={busy}
           label="Instructions for the next turn"
           placeholder={`Optional instructions for the next turn. The ${next} is next. Type @ to find a project file.`}
           variant="compact"
           autoFocus={false}
+          attachments={files}
+          onAttachmentsChange={setFiles}
+          onAddingChange={setAdding}
         />
         <div className="flex flex-wrap items-center gap-2">
           {[next, next === "implementer" ? "reviewer" : "implementer"].map((role, i) => (
             <span key={role} className={`role-${role}`}>
-              <Button variant={i === 0 ? "role" : "quiet"} disabled={pending} onClick={() => run(role as Role)}>
+              <Button variant={i === 0 ? "role" : "quiet"} disabled={blocked} onClick={() => run(role as Role)}>
                 {summary.turn_number === 0 ? "Start" : "Run"} {role}
               </Button>
             </span>
           ))}
           <Button
-            disabled={!text.trim() || pending}
+            disabled={(!text.trim() && !files.length) || blocked}
             title="Save the text as a note for the next turn of each role. No turn starts."
-            onClick={async () => {
-              if (await command("clarify", { text })) setText("");
-            }}
+            onClick={() => send("clarify", {})}
           >
             Save note for both roles
           </Button>
           {summary.turn_phase !== "finalizing" && (
             <Button
-              disabled={pending}
+              disabled={blocked}
               title="Pause the reviewer and chat directly with the implementer."
               onClick={() => setConfirmChat(true)}
             >
@@ -679,7 +789,7 @@ function ActionBar({ view, findingsControl }: { view: View; findingsControl: Rea
           )}
           <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
             {findingsControl}
-            <Button disabled={pending} onClick={() => setConfirmAbort(true)}>
+            <Button disabled={busy} onClick={() => setConfirmAbort(true)}>
               Abort task
             </Button>
           </div>
@@ -694,20 +804,25 @@ function ActionBar({ view, findingsControl }: { view: View; findingsControl: Rea
             The previous turn stopped before completion. The workspace may contain partial changes or temporary validation files.
           </p>
         )}
-        {text.trim() && (
+        {(text.trim() || files.length > 0) && (
           <p className="mb-3 text-[13px] text-muted">
-            Your typed text will move to the chat message box so you can review or send it.
+            {text.trim() && files.length
+              ? "Your typed text and attached files will move to the chat message box so you can review or send them."
+              : files.length
+                ? "Your attached files will move to the chat message box so you can review or send them."
+                : "Your typed text will move to the chat message box so you can review or send it."}
           </p>
         )}
         <div className="flex justify-end gap-2">
           <Button onClick={() => setConfirmChat(false)}>Cancel</Button>
           <Button
             variant="primary"
-            disabled={pending}
+            disabled={blocked}
             onClick={async () => {
+              if (blocked) return;
               setConfirmChat(false);
               const draft = text;
-              if (draft.trim()) stageChatDraft(summary.id, draft, worker.alive);
+              if (draft.trim() || files.length) stageChatDraft(summary.id, draft, worker.alive, files);
               if (!(await command("enter_chat", { text: "" }))) {
                 clearPendingChatDraft(summary.id);
               }
@@ -1011,6 +1126,7 @@ export function ConversationView({ id }: { id: string }) {
   const state = conversationState(summary, worker);
   const editable = summary.incomplete && !worker.busy && summary.turn_phase !== "finalizing";
   const chat = summary.chat;
+  const showOutputSelector = SHOW_CONVERSATION_OUTPUT_SELECTOR && supportsOutputViewToggle(summary);
   const loadingFindings = !view.loaded && (findings?.warnings.some((warning) => !warning.source.available) ?? false);
   const findingsControl = findings?.reviews.length ? (
     <Button
@@ -1031,7 +1147,7 @@ export function ConversationView({ id }: { id: string }) {
       <header className="border-b border-line bg-panel">
         <div className="mx-auto flex max-w-[900px] flex-col gap-3 px-8 pb-3 pt-5">
           <div className="flex items-start gap-3">
-            <TaskTitle task={summary.task} />
+            <TaskTitle task={summary.task} workspace={summary.workspace} />
             <IconButton label={chat ? "Delete chat" : "Delete task"} onClick={() => setConfirmDelete(true)} disabled={worker.busy}>
               <Trash2 size={15} />
             </IconButton>
@@ -1088,7 +1204,7 @@ export function ConversationView({ id }: { id: string }) {
                 Reviews {summary.review_count} of {summary.max_reviews}
               </button>
             )}
-            {(qaHistory.totalCount > 0 || supportsOutputViewToggle(summary)) && (
+            {(qaHistory.totalCount > 0 || showOutputSelector) && (
               <div className="ml-auto flex flex-wrap items-center gap-2">
                 {qaHistory.totalCount > 0 && (
                   <Button
@@ -1100,7 +1216,7 @@ export function ConversationView({ id }: { id: string }) {
                     Q&amp;A ({qaHistory.totalCount})
                   </Button>
                 )}
-                {supportsOutputViewToggle(summary) && (
+                {showOutputSelector && (
                   <label className="inline-flex items-center gap-1.5 text-[12px] text-muted">
                     <span>Output</span>
                     <Select

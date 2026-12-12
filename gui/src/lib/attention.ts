@@ -1,6 +1,7 @@
 // Decide when a task needs the user. Pure functions: notifications.ts shows
 // the notices, and `npm test` tests these rules.
 
+import { taskLabel } from "./attachments.ts";
 import type { RequestEvent, Role, Summary, WorkerStatus } from "./types";
 
 export interface Notice {
@@ -26,7 +27,7 @@ export function clip(text: string, max: number): string {
 const roleName = (role: Role | undefined) => (role === "reviewer" ? "Reviewer" : "Implementer");
 
 function taskLine(summary: Summary | undefined) {
-  return summary ? `Task: ${clip(summary.task, 90)}` : "";
+  return summary ? `Task: ${clip(taskLabel(summary.task), 90)}` : "";
 }
 
 function join(...lines: string[]) {
@@ -81,7 +82,7 @@ export function stoppedNotice(conversation: string, summary: Summary, stop: numb
       conversation,
       key: `stopped:${conversation}:${stop}`,
       title: replied ? "Reply ready" : "The chat turn stopped",
-      body: join(replied ? "The implementer replied." : "The reply is not complete.", `Chat: ${clip(summary.task, 90)}`),
+      body: join(replied ? "The implementer replied." : "The reply is not complete.", `Chat: ${clip(taskLabel(summary.task), 90)}`),
       urgent: !replied,
     };
   }

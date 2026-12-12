@@ -19,6 +19,8 @@ import {
 } from "../lib/timelineView";
 import type { AcceptedLog, AskUserRecord, ChatTurn, Conversion, ModeTransition, Reopening, Role, Summary, TaskOutputMode } from "../lib/types";
 import { Md, RoleMark } from "./ui";
+import { SentAttachments } from "./Attachments";
+import { splitAttachments } from "../lib/attachments";
 
 function blockersOf(text: string): boolean | null {
   const decision = reviewDecision(text);
@@ -228,7 +230,9 @@ function EntryView({ entry, lastLog, workspace }: { entry: Entry; lastLog: boole
     case "debug":
       return <Debug text={entry.text} />;
     case "message":
-      return <UserMessage text={entry.text} />;
+      return <UserMessage text={entry.text} workspace={workspace} />;
+    case "instructions":
+      return <UserInstructions role={entry.role} text={entry.text} workspace={workspace} />;
     case "answered":
       return (
         <p className="my-1 whitespace-pre-wrap text-[13px]">
@@ -465,11 +469,42 @@ const SectionEntries = memo(function SectionEntries({
   );
 });
 
-function UserMessage({ text }: { text: string }) {
+function UserMessage({ text, workspace }: { text: string; workspace?: string }) {
+  const { body, paths } = splitAttachments(text);
   return (
     <div className="flex justify-end">
-      <p className="max-w-[80%] whitespace-pre-wrap break-words rounded-2xl rounded-br-md bg-sunk px-4 py-2.5 text-[14px]">{text}</p>
+      <div className="flex max-w-[80%] flex-col gap-2 rounded-2xl rounded-br-md bg-sunk px-4 py-2.5 text-[14px]">
+        {body && <p className="whitespace-pre-wrap break-words">{body}</p>}
+        <SentAttachments paths={paths} workspace={workspace} className="justify-end" />
+      </div>
     </div>
+  );
+}
+
+// Instructions for the next turn of a role, or a note for both roles, with
+// the attached files below them.
+function UserInstructions({ role, text, workspace }: { role: "implementer" | "reviewer" | "both"; text: string; workspace?: string }) {
+  const { body, paths } = splitAttachments(text);
+  return (
+    <div className="my-2 rounded-lg border-l-[3px] border-l-user bg-user-soft px-4 py-2.5">
+      <p className="mb-1 text-[12px] font-bold text-user">
+        {role === "both" ? "Your note for both roles" : `Your instructions for the ${role}`}
+      </p>
+      {body && <p className="max-w-[76ch] whitespace-pre-wrap break-words text-[14px] text-ink">{body}</p>}
+      <SentAttachments paths={paths} workspace={workspace} className={body ? "mt-2" : ""} />
+    </div>
+  );
+}
+
+// Instructions in a centered divider, with the attached files below them.
+function DividerText({ label, text, workspace }: { label: string; text: string; workspace?: string }) {
+  const { body, paths } = splitAttachments(text);
+  return (
+    <>
+      {body && <p className="whitespace-pre-wrap text-center text-[13px] text-muted">{label}: {body}</p>}
+      {!body && paths.length > 0 && <p className="text-center text-[13px] text-muted">{label}: attached files</p>}
+      <SentAttachments paths={paths} workspace={workspace} className="justify-center" />
+    </>
   );
 }
 
@@ -525,7 +560,7 @@ function ChatTurnView({
       data-timeline-group={group.turn ? `chat-${group.turn.key}` : undefined}
       className="flex scroll-mt-4 flex-col gap-1"
     >
-      {message && <UserMessage text={message} />}
+      {message && <UserMessage text={message} workspace={workspace} />}
       <div className="role-implementer">
         <SectionEntries
           entries={nonMessageEntries}
@@ -554,7 +589,7 @@ function ChatTurnView({
   );
 }
 
-function ReviewerAdded({ conversion }: { conversion: Conversion }) {
+function ReviewerAdded({ conversion, workspace }: { conversion: Conversion; workspace?: string }) {
   return (
     <div className="flex flex-col gap-1">
       <div className="flex items-center gap-3 text-[12px] font-medium text-muted">
@@ -564,7 +599,7 @@ function ReviewerAdded({ conversion }: { conversion: Conversion }) {
         </span>
         <span className="h-px flex-1 bg-line" aria-hidden />
       </div>
-      {conversion.text && <p className="whitespace-pre-wrap text-center text-[13px] text-muted">Review instructions: {conversion.text}</p>}
+      {conversion.text && <DividerText label="Review instructions" text={conversion.text} workspace={workspace} />}
     </div>
   );
 }
@@ -605,7 +640,7 @@ function ModeChangeDivider({
         </span>
         <span className="h-px flex-1 bg-line" aria-hidden />
       </div>
-      {!paused && entry.text && <p className="whitespace-pre-wrap text-center text-[13px] text-muted">Follow-up instructions: {entry.text}</p>}
+      {!paused && entry.text && <DividerText label="Follow-up instructions" text={entry.text} workspace={workspace} />}
       {entries.length > 0 && (
         <div className="mt-1 pl-[19px]">
           <SectionEntries
@@ -641,6 +676,16 @@ function TurnHeader({ turn }: { turn: TurnEntry }) {
         </>
       )}
     </div>
+  );
+}
+
+function FollowUpText({ text, workspace }: { text: string; workspace?: string }) {
+  const { body, paths } = splitAttachments(text);
+  return (
+    <>
+      {body && <p className="max-w-[76ch] whitespace-pre-wrap break-words text-[15px] leading-relaxed text-ink">{body}</p>}
+      <SentAttachments paths={paths} workspace={workspace} className={body ? "mt-2" : ""} />
+    </>
   );
 }
 
@@ -685,7 +730,7 @@ function FollowUpSection({
           <span className="text-[12px] text-muted">Sent to both roles</span>
           {meta && <span className="ml-auto font-mono text-[11px] text-muted">{meta}</span>}
         </div>
-        <p className="max-w-[76ch] whitespace-pre-wrap break-words text-[15px] leading-relaxed text-ink">{reopen.text}</p>
+        <FollowUpText text={reopen.text} workspace={workspace} />
       </div>
       {entries.length > 0 && (
         <div className="mt-2 pl-[19px]">
@@ -831,7 +876,7 @@ export function Timeline({
               canonicalByQaKey={canonicalByQaKey}
               workspace={workspace}
             />
-            {initialConversion && group.chatAnchor && group.turn.number === initialConversion.chat_turns && <ReviewerAdded conversion={initialConversion} />}
+            {initialConversion && group.chatAnchor && group.turn.number === initialConversion.chat_turns && <ReviewerAdded conversion={initialConversion} workspace={workspace} />}
           </div>
         ) : group.modeChange ? (
           <ModeChangeDivider

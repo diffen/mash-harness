@@ -779,6 +779,7 @@ class Application:
             c.data["clarify_notes"] = {r: extra for r in ("implementer", "reviewer")}
             c.data.setdefault("user_instructions", []).append({"role": "both", "text": extra})
             c.save()
+            self.ui.user_instructions("both", extra)
             self.ui.show("Saved the note for both roles.")
         elif command in {"/implementer", "/reviewer"} and c:
             if c.data["turn_number"] == 0:
@@ -926,7 +927,11 @@ def main(argv=None):
                 if target.parent != root or target.is_symlink():
                     raise ValueError("Invalid conversation identifier.")
                 c = Conversation.load(target)
-                index = ui.choose(f"Delete canonical records: {target}\nDelete workspace logs: {c.exchange_root}\nTask: {c.data['task']}", ["Keep", "Delete"])
+                batches = sorted(c.attachment_batches())
+                files = (f"\nDelete attached file copies: {len(batches)} "
+                         f"{'folder' if len(batches) == 1 else 'folders'} in {Path(c.data['workspace']) / '.mash' / 'attachments'}"
+                         if batches else "")
+                index = ui.choose(f"Delete canonical records: {target}\nDelete workspace logs: {c.exchange_root}{files}\nTask: {c.data['task']}", ["Keep", "Delete"])
                 if index == 1:
                     c.delete()
                     ui.show("Conversation deleted.")

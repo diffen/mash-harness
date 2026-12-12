@@ -1,6 +1,10 @@
-import { useEffect, useId, useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from "react";
-import { call } from "../lib/backend";
+import { useEffect, useId, useImperativeHandle, useLayoutEffect, useRef, useState, type ClipboardEvent, type Ref } from "react";
+import { Paperclip } from "lucide-react";
+import { call, desktop, pickFiles } from "../lib/backend";
+import { isFilePaste, mergeAttachments, pastedName, removeAttachment } from "../lib/attachments";
 import { fileMentionAt, fileMatchesQuery, insertFileMention, type FileMention } from "../lib/fileMentions";
+import { discardAttachmentCopies, useStore } from "../store";
+import { AttachmentChips, DropOverlay, stagePastedFiles, useFileDrop } from "./Attachments";
 
 export interface TaskDescriptionHandle {
   // Focus the text box and put the caret at the end of the text.
@@ -11,18 +15,34 @@ export interface TaskDescriptionHandle {
 
 export type TaskDescriptionVariant = "task" | "compact" | "field";
 
-const INPUT_CLASS: Record<TaskDescriptionVariant, string> = {
-  task: "min-h-[170px] resize-y rounded-lg border border-line bg-panel p-3 text-[15px] leading-relaxed",
-  compact: "max-h-[40vh] min-h-[44px] resize-y rounded-lg border border-line bg-base px-3 py-2 text-[14px] leading-relaxed",
-  field: "min-h-[64px] resize-y rounded-md border border-line bg-panel px-3 py-2 text-[14px] leading-relaxed",
+// The border and background of the box.
+const FRAME_CLASS: Record<TaskDescriptionVariant, string> = {
+  task: "rounded-lg border border-line bg-panel",
+  compact: "rounded-lg border border-line bg-base",
+  field: "rounded-md border border-line bg-panel",
 };
+
+const TEXT_CLASS: Record<TaskDescriptionVariant, string> = {
+  task: "min-h-[170px] resize-y p-3 text-[15px] leading-relaxed",
+  compact: "max-h-[40vh] min-h-[44px] resize-y px-3 py-2 text-[14px] leading-relaxed",
+  field: "min-h-[64px] resize-y px-3 py-2 text-[14px] leading-relaxed",
+};
+
+// The limit of the files in one paste or one browser file choice.
+const MAX_PASTED_FILES = 20;
 
 // A text box with @ project file search: the new task form, conversation
 // instruction and chat boxes at the bottom of the window, and modal instruction
 // fields. With `enterSends`, Enter sends and Shift-Enter adds a new line, as in
 // chat apps. Enter still selects a file when the file list is open.
+//
+// With `onAttachmentsChange`, the box also takes files: the attach button
+// (the native file dialog, with multiple selection), a drop of files from
+// Finder anywhere on the box, or a paste of files. The attached files show as
+// chips in the box. `attachments` are absolute paths.
 export function TaskDescription({ workspace, value, onChange, onStart, readOnly, ref, label = "Task",
-  placeholder = "Describe the task. Type @ to find a project file.", enterSends = false, variant = "task", autoFocus = true }: {
+  placeholder = "Describe the task. Type @ to find a project file.", enterSends = false, variant = "task", autoFocus = true,
+  attachments, onAttachmentsChange, onAddingChange }: {
   workspace: string;
   value: string;
   onChange: (text: string) => void;
@@ -36,10 +56,48 @@ export function TaskDescription({ workspace, value, onChange, onStart, readOnly,
   // `field` is a modal form field (visible label, list above).
   variant?: TaskDescriptionVariant;
   autoFocus?: boolean;
+  attachments?: readonly string[];
+  onAttachmentsChange?: (paths: string[]) => void;
+  // Called with true while mash writes pasted files into the project, and
+  // with false when it is done. The parent must not send in that time.
+  onAddingChange?: (adding: boolean) => void;
 }) {
   const id = useId();
   const listId = id + "-files";
   const input = useRef<HTMLTextAreaElement>(null);
+  const frame = useRef<HTMLDivElement>(null);
+  const browserFiles = useRef<HTMLInputElement>(null);
+  const setToast = useStore((s) => s.setToast);
+  const attachable = !!onAttachmentsChange;
+  const attached = attachments ?? [];
+  // Paste and file dialog results arrive later. Add them to the newest list.
+  const latest = useRef({ attachments: attached, onAttachmentsChange });
+  latest.current = { attachments: attached, onAttachmentsChange };
+  const [adding, setAdding] = useState(0);
+  // Enter and Command-Enter do not send while a pasted file is not attached yet.
+  const start = () => {
+    if (adding === 0) onStart();
+  };
+  const reportAdding = useRef(onAddingChange);
+  reportAdding.current = onAddingChange;
+  const isAdding = adding > 0;
+  // Also report false when the box unmounts during a write.
+  useEffect(() => {
+    if (!isAdding) return;
+    reportAdding.current?.(true);
+    return () => reportAdding.current?.(false);
+  }, [isAdding]);
+  const addFiles = (paths: readonly string[]) => {
+    const { attachments: current, onAttachmentsChange: change } = latest.current;
+    if (!paths.length || !change) return;
+    const next = mergeAttachments(current, paths);
+    latest.current = { attachments: next, onAttachmentsChange: change };
+    change(next);
+  };
+  const dragging = useFileDrop(frame, attachable && !readOnly, (paths) => {
+    addFiles(paths);
+    input.current?.focus();
+  });
   const insertedCaret = useRef<number | null>(null);
   const dismissed = useRef<{ text: string; caret: number } | null>(null);
   const [mention, setMention] = useState<FileMention | null>(null);
@@ -137,84 +195,226 @@ export function TaskDescription({ workspace, value, onChange, onStart, readOnly,
     onChange(inserted.text);
   };
 
+  // Pasted files and files from the browser file input have no path. Mash
+  // writes them into the project at once (stagePastedFiles).
+  const addData = async (list: readonly File[]) => {
+    if (!list.length) return;
+    if (list.length > MAX_PASTED_FILES) {
+      setToast(`Mash can add at most ${MAX_PASTED_FILES} pasted files at one time.`);
+      return;
+    }
+    setAdding((n) => n + list.length);
+    try {
+      const named = list.map((file) => ({ file, name: pastedName(file.name, file.type) }));
+      addFiles(await stagePastedFiles(workspace, named));
+    } catch (e) {
+      setToast(`Mash cannot attach the pasted files. ${(e as Error).message}`);
+    } finally {
+      setAdding((n) => n - list.length);
+    }
+  };
+
+  const onPaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
+    if (!attachable || readOnly) return;
+    const pasted = Array.from(e.clipboardData.files);
+    if (!isFilePaste(pasted.length, e.clipboardData.getData("text/plain"))) return;
+    e.preventDefault();
+    addData(pasted);
+  };
+
+  const chooseFiles = async () => {
+    if (readOnly) return;
+    if (!desktop) {
+      browserFiles.current?.click();
+      return;
+    }
+    try {
+      addFiles(await pickFiles());
+    } catch (e) {
+      setToast(`Mash cannot open the file dialog. ${(e as Error).message}`);
+    }
+    input.current?.focus();
+  };
+
   const opensAbove = variant !== "task";
   const rows = variant === "compact" ? 2 : variant === "field" ? 3 : undefined;
+  const attachHint = "Attach files. You can also drop or paste files here.";
+
+  const textarea = (
+    <textarea
+      id={id}
+      ref={input}
+      className={attachable
+        ? `${TEXT_CLASS[variant]} composer-input min-w-0 flex-1 bg-transparent`
+        : `${TEXT_CLASS[variant]} ${FRAME_CLASS[variant]}`}
+      rows={rows}
+      placeholder={placeholder}
+      value={value}
+      readOnly={readOnly}
+      aria-readonly={readOnly || undefined}
+      autoFocus={autoFocus}
+      aria-autocomplete="list"
+      aria-controls={files?.length ? listId : undefined}
+      aria-activedescendant={option ? optionId(active) : undefined}
+      onChange={(e) => {
+        onChange(e.currentTarget.value);
+        updateMention(e.currentTarget);
+      }}
+      onFocus={(e) => updateMention(e.currentTarget)}
+      onSelect={(e) => updateMention(e.currentTarget)}
+      onBlur={() => setMention(null)}
+      onPaste={onPaste}
+      onKeyDown={(e) => {
+        if (e.nativeEvent.isComposing) return;
+        if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+          e.preventDefault();
+          start();
+        } else if (e.key === "Escape" && mention) {
+          e.preventDefault();
+          e.stopPropagation();
+          dismissed.current = { text: value, caret: e.currentTarget.selectionStart };
+          setMention(null);
+        } else if (files?.length && (e.key === "ArrowDown" || e.key === "ArrowUp") && !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey) {
+          e.preventDefault();
+          const step = e.key === "ArrowDown" ? 1 : -1;
+          const index = (active + step + files.length) % files.length;
+          setActiveFile(files[index]);
+          document.getElementById(optionId(index))?.scrollIntoView({ block: "nearest" });
+        } else if (option && e.key === "Enter" && !e.shiftKey) {
+          e.preventDefault();
+          choose(option);
+        } else if (enterSends && e.key === "Enter" && !e.shiftKey && !e.altKey) {
+          e.preventDefault();
+          start();
+        }
+      }}
+    />
+  );
+
+  const fileList = files !== undefined && (
+    <div className={`absolute inset-x-0 z-10 rounded-lg border border-line bg-panel p-1 shadow-lg ${opensAbove ? "bottom-full mb-1" : "top-full mt-1"}`}>
+      {files?.length ? (
+        <ul id={listId} role="listbox" aria-label="Project files" className="max-h-52 overflow-y-auto">
+          {files.map((file, index) => (
+            <li
+              id={optionId(index)}
+              key={file}
+              role="option"
+              aria-selected={index === active}
+              className={"cursor-pointer whitespace-pre-wrap break-all rounded-md px-2 py-1 font-mono text-[12px] " + (index === active ? "bg-side-active" : "")}
+              onMouseEnter={() => setActiveFile(file)}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => choose(file)}
+            >
+              {file}
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p role="status" className="px-2 py-1 text-[12px] text-muted">
+          {files === null ? `Cannot search project files. ${result?.error ?? ""}`.trim()
+            : fresh ? "No matching files." : "Searching..."}
+        </p>
+      )}
+    </div>
+  );
+
+  const labelElement = (
+    <label htmlFor={id} className={variant === "compact" ? "sr-only" : "text-[12px] font-medium text-muted"}>{label}</label>
+  );
+
+  if (!attachable) {
+    return (
+      <div className="flex min-w-0 flex-col gap-1">
+        {labelElement}
+        <div className="relative flex flex-col">
+          {textarea}
+          {fileList}
+        </div>
+      </div>
+    );
+  }
+
+  // Keep the focus in the text box when the user clicks the attach button.
+  const attachButton = variant === "task" ? (
+    <button
+      type="button"
+      disabled={readOnly}
+      title={attachHint}
+      className="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-[12px] font-medium text-muted hover:bg-sunk hover:text-ink disabled:cursor-not-allowed disabled:opacity-45"
+      onMouseDown={(e) => e.preventDefault()}
+      onClick={chooseFiles}
+    >
+      <Paperclip size={14} aria-hidden /> Attach files
+    </button>
+  ) : (
+    <button
+      type="button"
+      disabled={readOnly}
+      aria-label="Attach files"
+      title={attachHint}
+      className="mb-1.5 ml-1.5 inline-flex h-7 w-7 shrink-0 items-center justify-center self-end rounded-md text-muted hover:bg-sunk hover:text-ink disabled:cursor-not-allowed disabled:opacity-45"
+      onMouseDown={(e) => e.preventDefault()}
+      onClick={chooseFiles}
+    >
+      <Paperclip size={15} aria-hidden />
+    </button>
+  );
 
   return (
     <div className="flex min-w-0 flex-col gap-1">
-      <label htmlFor={id} className={variant === "compact" ? "sr-only" : "text-[12px] font-medium text-muted"}>{label}</label>
-      <div className="relative flex flex-col">
-        <textarea
-          id={id}
-          ref={input}
-          className={INPUT_CLASS[variant]}
-          rows={rows}
-          placeholder={placeholder}
-          value={value}
-          readOnly={readOnly}
-          aria-readonly={readOnly || undefined}
-          autoFocus={autoFocus}
-          aria-autocomplete="list"
-          aria-controls={files?.length ? listId : undefined}
-          aria-activedescendant={option ? optionId(active) : undefined}
-          onChange={(e) => {
-            onChange(e.currentTarget.value);
-            updateMention(e.currentTarget);
-          }}
-          onFocus={(e) => updateMention(e.currentTarget)}
-          onSelect={(e) => updateMention(e.currentTarget)}
-          onBlur={() => setMention(null)}
-          onKeyDown={(e) => {
-            if (e.nativeEvent.isComposing) return;
-            if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
-              e.preventDefault();
-              onStart();
-            } else if (e.key === "Escape" && mention) {
-              e.preventDefault();
-              e.stopPropagation();
-              dismissed.current = { text: value, caret: e.currentTarget.selectionStart };
-              setMention(null);
-            } else if (files?.length && (e.key === "ArrowDown" || e.key === "ArrowUp") && !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey) {
-              e.preventDefault();
-              const step = e.key === "ArrowDown" ? 1 : -1;
-              const index = (active + step + files.length) % files.length;
-              setActiveFile(files[index]);
-              document.getElementById(optionId(index))?.scrollIntoView({ block: "nearest" });
-            } else if (option && e.key === "Enter" && !e.shiftKey) {
-              e.preventDefault();
-              choose(option);
-            } else if (enterSends && e.key === "Enter" && !e.shiftKey && !e.altKey) {
-              e.preventDefault();
-              onStart();
-            }
-          }}
-        />
-        {files !== undefined && (
-          <div className={`absolute inset-x-0 z-10 rounded-lg border border-line bg-panel p-1 shadow-lg ${opensAbove ? "bottom-full mb-1" : "top-full mt-1"}`}>
-            {files?.length ? (
-              <ul id={listId} role="listbox" aria-label="Project files" className="max-h-52 overflow-y-auto">
-                {files.map((file, index) => (
-                  <li
-                    id={optionId(index)}
-                    key={file}
-                    role="option"
-                    aria-selected={index === active}
-                    className={"cursor-pointer whitespace-pre-wrap break-all rounded-md px-2 py-1 font-mono text-[12px] " + (index === active ? "bg-side-active" : "")}
-                    onMouseEnter={() => setActiveFile(file)}
-                    onMouseDown={(e) => e.preventDefault()}
-                    onClick={() => choose(file)}
-                  >
-                    {file}
-                  </li>
-                ))}
-              </ul>
-            ) : (
-              <p role="status" className="px-2 py-1 text-[12px] text-muted">
-                {files === null ? `Cannot search project files. ${result?.error ?? ""}`.trim()
-                  : fresh ? "No matching files." : "Searching..."}
-              </p>
-            )}
+      {labelElement}
+      <div
+        ref={frame}
+        className={`relative flex flex-col ${FRAME_CLASS[variant]} has-[textarea:focus-visible]:outline-2 has-[textarea:focus-visible]:outline-offset-2 has-[textarea:focus-visible]:outline-impl`}
+      >
+        {(attached.length > 0 || adding > 0) && (
+          <div className={variant === "task" ? "px-3 pt-3" : "px-2.5 pt-2"}>
+            <AttachmentChips
+              paths={attached}
+              adding={adding}
+              workspace={workspace}
+              disabled={readOnly}
+              onRemove={(path) => {
+                const next = removeAttachment(latest.current.attachments, path);
+                // An unsent pasted copy has no other use.
+                discardAttachmentCopies(workspace, [path]);
+                latest.current = { ...latest.current, attachments: next };
+                latest.current.onAttachmentsChange?.(next);
+                input.current?.focus();
+              }}
+            />
           </div>
+        )}
+        {variant === "task" ? (
+          <>
+            {textarea}
+            <div className="flex items-center gap-2 px-2 pb-1.5">
+              {attachButton}
+              <span className="text-[12px] text-faint">or drop or paste files here</span>
+            </div>
+          </>
+        ) : (
+          <div className="flex min-w-0 items-stretch">
+            {attachButton}
+            {textarea}
+          </div>
+        )}
+        {fileList}
+        <DropOverlay count={dragging} />
+        {!desktop && (
+          <input
+            ref={browserFiles}
+            type="file"
+            multiple
+            hidden
+            onChange={(e) => {
+              const list = Array.from(e.currentTarget.files ?? []);
+              e.currentTarget.value = "";
+              addData(list);
+              input.current?.focus();
+            }}
+          />
         )}
       </div>
     </div>

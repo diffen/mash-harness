@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { EyeOff, MessageSquare, Search, Star, X } from "lucide-react";
 import { call } from "../lib/backend";
 import { draftTitle, timeOf } from "../lib/drafts";
+import { taskLabel } from "../lib/attachments";
 import {
   ALL_SEARCH_SOURCES,
   SEARCH_SOURCES,
@@ -89,7 +90,8 @@ function ResultCard({
 }) {
   const { summary } = hit;
   const status = stateText(summary, worker);
-  const title = draftTitle(summary.task) || summary.task.trim() || "(Untitled task)";
+  const label = taskLabel(summary.task);
+  const title = draftTitle(label) || label.trim() || "(Untitled task)";
   const updated = formatUpdated(summary.updated_at);
   const shownHits = hit.matches.reduce((acc, m) => acc + m.count, 0);
   const extraMatches = Math.max(0, hit.total_matches - shownHits);

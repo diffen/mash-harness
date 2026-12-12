@@ -3,6 +3,7 @@ import { MessageSquare, Play, TriangleAlert } from "lucide-react";
 import { useStore } from "../store";
 import { addedReviewer, canStart, recordRemovedReviewer, clip, draftTitle, formValues, isBlank, isChat, reviewLimitFromInput, timeOf, type DraftPatch, type RemovedReviewer } from "../lib/drafts";
 import { ROLES, type Project, type RoleChoice, type Summary } from "../lib/types";
+import { taskLabel } from "../lib/attachments";
 import { focusIfLost, focusSoon } from "../focus";
 import { AddRole, RolePicker } from "./RolePicker";
 import { TaskDescription, type TaskDescriptionHandle } from "./TaskDescription";
@@ -52,7 +53,7 @@ function PossibleMatch({ summary, onOpen }: { summary: Summary; onOpen: () => vo
   return (
     <li className="flex flex-wrap items-center gap-x-3 gap-y-1">
       <span className="min-w-0 flex-1">
-        "{clip(draftTitle(summary.task), 60)}" · {roles} · {summary.max_reviews === null ? "chat" : `review limit ${summary.max_reviews}`} · {time}
+        "{clip(draftTitle(taskLabel(summary.task)), 60)}" · {roles} · {summary.max_reviews === null ? "chat" : `review limit ${summary.max_reviews}`} · {time}
       </span>
       <Button onClick={onOpen}>Open task</Button>
     </li>
@@ -78,13 +79,15 @@ export function NewTask({ project, draftId }: { project: Project; draftId: strin
   // The reviewer that the user removed in this form. "Add reviewer" puts it
   // back while the draft still has no reviewer (see addedReviewer).
   const [removedReviewer, setRemovedReviewer] = useState<RemovedReviewer | null>(null);
+  // True while mash writes pasted files. The task must not start without them.
+  const [adding, setAdding] = useState(false);
 
   const values = formValues(defaults, draft);
   const { task, roles, max_reviews: maxReviews, yolo } = values;
   const starting = start?.state === "starting";
   const update = (patch: DraftPatch) => updateDraft(draftId, project.path, patch);
 
-  const ready = canStart(values);
+  const ready = canStart(values) && !adding;
   // No reviewer: the conversation is a chat with the implementer only.
   const chat = isChat(values);
 
@@ -125,9 +128,19 @@ export function NewTask({ project, draftId }: { project: Project; draftId: strin
           <p className="mt-1 font-mono text-[12px] text-faint">{project.path}</p>
         </header>
 
-        <TaskDescription ref={text} workspace={project.path} value={task} readOnly={starting} onChange={(t) => update({ task: t })} onStart={() => {
-          if (ready && !starting) startTask(draftId);
-        }} />
+        <TaskDescription
+          ref={text}
+          workspace={project.path}
+          value={task}
+          readOnly={starting}
+          onChange={(t) => update({ task: t })}
+          attachments={values.attachments}
+          onAttachmentsChange={(paths) => update({ attachments: paths })}
+          onAddingChange={setAdding}
+          onStart={() => {
+            if (ready && !starting) startTask(draftId);
+          }}
+        />
 
         {/* The form does not show "Save roles as defaults" or "Use the implementer settings for the reviewer",
             so that it is compact. Preferences saves the default roles and has the copy link. */}

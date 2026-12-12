@@ -248,7 +248,7 @@ export function PreferencesDialog({ open, onOpenChange }: { open: boolean; onOpe
             <div className="flex flex-col gap-2.5 rounded-lg border border-line bg-panel p-3">
               <Field
                 label="Default task output"
-                hint="Used when you open a task conversation. You can switch any task conversation in its header."
+                hint="Used for task conversations."
               >
                 <Select
                   className="max-w-md"

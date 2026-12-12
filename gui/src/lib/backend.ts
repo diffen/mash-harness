@@ -167,6 +167,16 @@ export async function pickFolder(): Promise<string | null> {
   return typeof result === "string" ? result : null;
 }
 
+// The native file dialog, with multiple selection. Returns [] when the user
+// cancels or in a browser (development), which has no file paths.
+export async function pickFiles(title = "Attach files"): Promise<string[]> {
+  if (!isTauri) return [];
+  const { open } = await import("@tauri-apps/plugin-dialog");
+  const result = await open({ directory: false, multiple: true, title });
+  if (Array.isArray(result)) return result.filter((p): p is string => typeof p === "string");
+  return typeof result === "string" ? [result] : [];
+}
+
 export const desktop = isTauri;
 
 // A desktop menu item, for example "preferences" (Edit > Preferences). The

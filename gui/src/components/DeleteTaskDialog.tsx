@@ -1,9 +1,10 @@
 import { useState } from "react";
 import { call } from "../lib/backend";
 import type { Summary } from "../lib/types";
-import { useStore } from "../store";
-import { forgetAllDrafts } from "../lib/composer";
+import { discardAttachmentCopies, useStore } from "../store";
+import { allDraftFiles, forgetAllDrafts } from "../lib/composer";
 import { Button, Modal } from "./ui";
+import { taskLabel } from "../lib/attachments";
 
 // Wait until the worker of a conversation stops, at most `ms` milliseconds.
 async function workerStopped(id: string, ms = 15_000): Promise<boolean> {
@@ -31,6 +32,9 @@ export function DeleteTaskDialog({ summary, onClose }: { summary: Summary; onClo
         if (!(await workerStopped(id))) throw new Error("The conversation worker did not stop. Try again.");
       }
       await call("conversation.delete", { id });
+      // The backend removed the copies of the sent messages. Also remove the
+      // pasted copies in the unsent text boxes of this conversation.
+      discardAttachmentCopies(workspace, allDraftFiles(id));
       forgetAllDrafts(id);
       forgetConversationOutputMode(id);
       if (useStore.getState().selection?.conversation === id) {
@@ -47,8 +51,8 @@ export function DeleteTaskDialog({ summary, onClose }: { summary: Summary; onClo
 
   return (
     <Modal open onOpenChange={(open) => { if (!open && !deleting) onClose(); }} title={`Delete this ${what}?`}>
-      <p className="mb-2 text-[13px] text-muted">Mash deletes the saved conversation and its logs in the project. Project files that the agents changed stay.</p>
-      <p className="mb-2 line-clamp-4 break-words text-[13px]" title={summary.task}>{summary.task}</p>
+      <p className="mb-2 text-[13px] text-muted">Mash deletes the saved conversation, its logs in the project, and its copies of attached files. Project files that the agents changed stay.</p>
+      <p className="mb-2 line-clamp-4 break-words text-[13px]" title={taskLabel(summary.task)}>{taskLabel(summary.task)}</p>
       <p className="mb-4 break-all font-mono text-[11px] text-faint">{summary.directory}</p>
       <div className="flex justify-end gap-2">
         <Button onClick={onClose} disabled={deleting}>Keep {what}</Button>

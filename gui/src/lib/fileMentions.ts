@@ -42,9 +42,29 @@ function unescapeQuoted(text: string) {
       : ESCAPES[code] ?? code);
 }
 
+// The text of a file reference: `@path`, or `@"path"` with JSON string escapes
+// when the path has a space or another character that ends a simple reference.
+export function fileMentionText(path: string) {
+  return "@" + (SIMPLE_PATH.test(path) ? path : JSON.stringify(path));
+}
+
+// The path of a complete reference that fileMentionText wrote, or null.
+export function readFileMentionText(text: string): string | null {
+  if (!text.startsWith("@")) return null;
+  const body = text.slice(1);
+  if (SIMPLE_PATH.test(body)) return body;
+  if (!body.startsWith('"')) return null;
+  try {
+    const path: unknown = JSON.parse(body);
+    return typeof path === "string" && path ? path : null;
+  } catch {
+    return null;
+  }
+}
+
 export function insertFileMention(text: string, mention: FileMention, path: string) {
   const suffix = text.slice(mention.end);
   const space = !suffix || !/^[\s)\]}.,;:!?]/u.test(suffix) ? " " : "";
-  const prefix = text.slice(0, mention.start) + "@" + (SIMPLE_PATH.test(path) ? path : JSON.stringify(path)) + space;
+  const prefix = text.slice(0, mention.start) + fileMentionText(path) + space;
   return { text: prefix + suffix, caret: prefix.length };
 }

@@ -1,7 +1,8 @@
 // New task drafts. A project can have many drafts. Drafts are only a GUI
-// setting. The CLI does not use them. No runtime imports, so `npm test` can run
-// it in Node.
+// setting. The CLI does not use them. No runtime imports except other lib
+// files, so `npm test` can run it in Node.
 
+import { attachmentsLabel, readAttachments } from "./attachments.ts";
 import type { Defaults, Role, RoleChoice, Roles } from "./types";
 
 const ROLE_NAMES: readonly Role[] = ["implementer", "reviewer"];
@@ -13,6 +14,7 @@ const VERSION = 2;
 export interface Draft {
   project: string; // The project path.
   task?: string; // Absent when empty.
+  attachments?: string[]; // Absolute paths of the attached files. Absent when empty.
   roles?: Partial<Roles>; // Only the roles that the user changed. A reviewer of null: no reviewer (a chat).
   max_reviews?: number;
   yolo?: boolean;
@@ -81,6 +83,7 @@ export function parseSelection(text: string | null | undefined, id: () => string
 
 export interface FormValues {
   task: string;
+  attachments: string[];
   roles: Roles;
   max_reviews: number;
   yolo: boolean;
@@ -98,6 +101,7 @@ export function formValues(defaults: Defaults | null | undefined, draft: Draft |
   };
   return {
     task: draft?.task ?? "",
+    attachments: draft?.attachments ?? [],
     roles,
     max_reviews: draft?.max_reviews ?? defaults?.max_reviews ?? 7,
     yolo: draft?.yolo ?? defaults?.yolo ?? false,
@@ -149,10 +153,11 @@ export function addedReviewer(defaults: Defaults | null | undefined, draft: Draf
   return current?.choice ?? EMPTY_ROLE;
 }
 
-// True when the form values can start a task or a chat. A chat has no review limit.
+// True when the form values can start a task or a chat. A chat has no review
+// limit. Attached files without text are also a task.
 export function canStart(values: FormValues): boolean {
   const reviewer = values.roles.reviewer;
-  return !!values.task.trim()
+  return (!!values.task.trim() || values.attachments.length > 0)
     && !!values.roles.implementer.provider
     && (reviewer === null || (!!reviewer.provider && isReviewLimit(values.max_reviews) && values.max_reviews > 0));
 }
@@ -163,11 +168,13 @@ export function canStart(values: FormValues): boolean {
 export function editDraft(draft: Draft | undefined, patch: DraftPatch, now: string, project: string): Draft | undefined {
   const next: Draft = { ...draft, project: draft?.project ?? project, created_at: draft?.created_at ?? now, updated_at: now };
   if ("task" in patch) next.task = patch.task;
+  if ("attachments" in patch) next.attachments = patch.attachments;
   if (patch.roles) next.roles = { ...draft?.roles, ...patch.roles };
   if ("max_reviews" in patch) next.max_reviews = patch.max_reviews;
   if ("yolo" in patch) next.yolo = patch.yolo;
   if ("debug" in patch) next.debug = patch.debug;
   if (!next.task) delete next.task;
+  if (!next.attachments?.length) delete next.attachments;
   if (next.roles) {
     for (const role of ROLE_NAMES) if (next.roles[role] === undefined) delete next.roles[role];
     if (!Object.keys(next.roles).length) delete next.roles;
@@ -200,7 +207,7 @@ export function projectDrafts(drafts: Drafts, project: string): [string, Draft][
 
 // The name of a draft in the sidebar and in messages.
 export function draftLabel(draft: Draft | undefined): string {
-  return draftTitle(draft?.task) || "No task text";
+  return draftTitle(draft?.task) || attachmentsLabel(draft?.attachments) || "No task text";
 }
 
 function choiceText(choice: RoleChoice): string {
@@ -248,6 +255,8 @@ function readDraft(value: unknown, project: unknown): Draft | undefined {
   const updated = typeof v.updated_at === "string" ? v.updated_at : "";
   const draft: Draft = { project, created_at: typeof v.created_at === "string" ? v.created_at : updated, updated_at: updated };
   if (typeof v.task === "string" && v.task) draft.task = v.task;
+  const attachments = readAttachments(v.attachments);
+  if (attachments.length) draft.attachments = attachments;
   if (v.roles && typeof v.roles === "object" && !Array.isArray(v.roles)) {
     const roles: Partial<Roles> = {};
     for (const role of ROLE_NAMES) {

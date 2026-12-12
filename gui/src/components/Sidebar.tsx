@@ -29,6 +29,7 @@ import { PREFERENCES_SHORTCUT } from "./PreferencesDialog";
 import { SEARCH_SHORTCUT } from "./SearchTasks";
 import { desktop, pickFolder } from "../lib/backend";
 import { draftLabel, draftSettings, hasTaskText, projectDrafts } from "../lib/drafts";
+import { taskLabel } from "../lib/attachments";
 import { sidebarTasks } from "../lib/hiddenTasks";
 import { focusIfLost, focusSoon } from "../focus";
 import type { Project, Summary, WorkerStatus } from "../lib/types";
@@ -119,14 +120,14 @@ function TaskRow({
     >
       <button
         onClick={() => select({ project: summary.workspace, conversation: summary.id })}
-        title={`${summary.task}\n${status}${favorite ? "\nFavorite" : ""}${hidden ? "\nHidden" : ""}`}
+        title={`${taskLabel(summary.task)}\n${status}${favorite ? "\nFavorite" : ""}${hidden ? "\nHidden" : ""}`}
         aria-current={current ? "page" : undefined}
         className={"flex min-w-0 flex-1 items-center gap-2.5 rounded-lg py-1.5 pl-8 pr-1 text-left text-[13px]" + (hidden ? " text-faint" : "")}
       >
         <span className="flex w-3 justify-center" aria-label={status}>
           <StateMark summary={summary} worker={worker} />
         </span>
-        <span className="min-w-0 flex-1 truncate">{summary.task}</span>
+        <span className="min-w-0 flex-1 truncate">{taskLabel(summary.task)}</span>
         {favorite && (
           <span className={"shrink-0 " + (hidden ? "text-wait opacity-60" : "text-wait")} aria-label="Favorite">
             <Star size={12} className="fill-current" aria-hidden />
@@ -214,7 +215,10 @@ function DraftRow({ id, project, current, focusProjectRow }: { id: string; proje
   const hasText = hasTaskText(draft);
   const status = starting ? "Starting…" : warning;
   // The text, or the changed settings of a draft without text.
-  const body = hasText ? (draft?.task ?? "").slice(0, 500) : ["No task text.", ...draftSettings(draft)].join("\n");
+  const files = draft?.attachments?.length ? `${draft.attachments.length} attached ${draft.attachments.length === 1 ? "file" : "files"}` : null;
+  const body = hasText
+    ? [(draft?.task ?? "").slice(0, 500), files].filter(Boolean).join("\n")
+    : ["No task text.", files, ...draftSettings(draft)].filter(Boolean).join("\n");
   const tooltip = `${body}\nDraft. Not started.${status ? `\n${status}` : ""}`;
   return (
     <li

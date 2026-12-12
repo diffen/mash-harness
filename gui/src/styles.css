@@ -108,6 +108,11 @@ body {
   outline-offset: 2px;
 }
 
+/* A text box inside a composer frame. The frame shows the focus ring. */
+.composer-input:focus-visible {
+  outline: none;
+}
+
 .findings-dashboard {
   container: findings / inline-size;
 }

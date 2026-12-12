@@ -532,11 +532,23 @@ class Conversation:
         self.event("exchange_notice", message=message)
         self.notices.append(message)
 
+    def attachment_batches(self):
+        """Return the attachment batches that only this conversation uses."""
+        from .attachments import conversation_batches, workspace_batches
+        workspace = Path(self.data["workspace"])
+        others = workspace_batches(self.directory.parent, workspace, exclude=self.directory)
+        return conversation_batches(self.directory) - others
+
     def delete(self):
-        target = check_exchange(Path(self.data["workspace"]), self.data["id"])
+        workspace = Path(self.data["workspace"])
+        target = check_exchange(workspace, self.data["id"])
         saved = self.data.get("exchange_root")
         if saved and saved != str(target):
             raise ValueError("Exchange location does not match the saved conversation.")
+        # The canonical records name the batches, so remove the batches first.
+        # After a failure, the user can delete again.
+        from .attachments import remove_batches
+        remove_batches(workspace, self.attachment_batches())
         if target.exists():
             shutil.rmtree(target)
         shutil.rmtree(self.directory)

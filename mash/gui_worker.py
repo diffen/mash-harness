@@ -318,6 +318,12 @@ class RemoteUI(UI):
             self.end_stream()
             self.emit({"type": "message", "number": number, "text": safe_text(text)})
 
+    def user_instructions(self, role, text):
+        # User text is exact. Do not apply the GUI wording changes.
+        with self.lock:
+            self.end_stream()
+            self.emit({"type": "instructions", "role": role, "text": safe_text(text)})
+
     def show_log(self, path):
         path = Path(path)
         # Show the canonical accepted bytes. The workspace copy can change

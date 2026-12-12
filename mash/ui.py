@@ -234,6 +234,10 @@ class UI:
     def chat_message(self, number, text):
         """Show the user message of a chat turn. The terminal user typed it, so show nothing."""
 
+    def user_instructions(self, role, text):
+        """Show saved user instructions for the next turn of `role`, or a note
+        for both roles (`role` "both"). The terminal user typed them, so show nothing."""
+
     def show_log(self, path):
         body = path.read_text(encoding="utf-8", errors="replace")
         self.show(f"Log accepted: {path}")

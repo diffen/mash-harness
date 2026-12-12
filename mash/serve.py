@@ -18,6 +18,7 @@ from pathlib import Path
 
 from . import __version__
 from .config import config_path, positive, probe, read_config, save_defaults, settings
+from .attachments import AttachmentError, discard_copies, stage_attachments
 from .file_search import find_files
 from .task_search import ALL_SOURCES, DEFAULT_LIMIT, DEFAULT_SOURCES, MAX_LIMIT, search_project_tasks
 from .state import Conversation, atomic_write, list_conversations
@@ -26,7 +27,7 @@ from .output import Output, run_and_exit
 from .ui import safe_text
 from .usage import provider_usage
 
-PROTOCOL_VERSION = 3
+PROTOCOL_VERSION = 4
 # Commands of a chat (a conversation without a reviewer). See PROTOCOL.md 4.2.2.
 CHAT_COMMANDS = {"message", "add_reviewer", "reinstate_review", "set_role", "reset_session", "yolo"}
 
@@ -367,7 +368,7 @@ class Server:
     def m_hello(self, params):
         return {"protocol": PROTOCOL_VERSION, "version": __version__, "state_dir": str(self.state_dir),
                 "config_path": str(config_path()), "providers": list(gui_providers()), "home": str(Path.home()),
-                "features": {"chat": True, "task_chat": True}}
+                "features": {"chat": True, "task_chat": True, "attachments": True}}
 
     def read_preferences(self):
         """Return the GUI preferences. A missing or damaged file gives the defaults."""
@@ -705,6 +706,22 @@ class Server:
         if not isinstance(query, str):
             raise RpcError("The file search query must be text.")
         return find_files(workspace, query, self.state_dir)
+
+    def m_attachments_stage(self, params):
+        workspace = Path(self.workspace_param(params))
+        try:
+            return {"attachments": stage_attachments(workspace, params.get("items"))}
+        except AttachmentError as e:
+            raise RpcError(str(e)) from None
+        except (OSError, ValueError) as e:
+            raise RpcError(f"Mash cannot prepare the attachments folder in the project. {e}") from None
+
+    def m_attachments_discard(self, params):
+        workspace = Path(self.workspace_param(params))
+        try:
+            return {"removed": discard_copies(workspace, params.get("paths"), self.state_dir)}
+        except AttachmentError as e:
+            raise RpcError(str(e)) from None
 
     def _project_hidden_set(self, workspace):
         """Read hidden conversation identifiers for one project without modifying gui.json."""

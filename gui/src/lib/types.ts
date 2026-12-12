@@ -188,6 +188,8 @@ export type MashEvent = { seq?: number } & (
   | { type: "turn"; role: Role; provider: string; model: string | null; number: number; record: string; restored?: boolean; chat?: boolean }
   // The user message of a chat turn.
   | { type: "message"; number: number; text: string }
+  // Saved user instructions for the next turn of a role, or a note for both roles.
+  | { type: "instructions"; role: "implementer" | "reviewer" | "both"; text: string }
   // Follow-up instructions that continued a completed conversation.
   // `restored` is set only by the GUI, from saved `reopenings` when the journal has no `reopen` event.
   | { type: "reopen"; number: number; turn_number: number; text: string; reviews?: number; max_reviews?: number; restored?: boolean }
