@@ -1,11 +1,11 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, MessageCircleQuestion, MessageSquare, Pencil, Send, Square, Trash2, UserPlus } from "lucide-react";
 import { call } from "../lib/backend";
 import { clearPendingChatDraft, composerText, continueDraftText, hasPendingChatSend, setComposerText, setContinueDraftText, setTaskDraftText, stageChatDraft, stageSentChatDraft, subscribeComposerText, syncComposerMode, taskDraftText } from "../lib/composer";
 import { canReinstateOrAddReviewer, ledgerItems, reinstateInstructionsRequired, resumeRecoveryRoles, stabilizeGroups, timelineGroups, type Entry, type Group } from "../lib/merge";
 import { atStripEnd, stripEdges, stripStep, type StripEdges } from "../lib/turnStrip";
 import { resolvePendingScroll } from "../lib/taskSearch";
-import { acceptedFindingTurnsKey, buildFindingsHistory, createFindingLogCache, findingsRelevantEntriesKey, findingsSummary, logCardId, type FindingSource } from "../lib/reviewFindings";
+import { acceptedFindingTurnsKey, buildFindingsHistory, createFindingLogCache, findingsRelevantEntriesKey, logCardId, type FindingSource } from "../lib/reviewFindings";
 import { reviewDecision } from "../lib/reviewLog";
 import {
   buildReferenceQaHistory,
@@ -320,7 +320,7 @@ function ChangeRole({ view, role, onClose }: { view: View; role: Role; onClose: 
 // A completed task can continue with follow-up instructions (`/reopen TEXT`).
 // Both roles get the instructions. The implementer starts. The follow-up gets
 // its own number of reviews; the default is the saved review limit for new tasks.
-function ContinueBar({ summary }: { summary: Summary }) {
+function ContinueBar({ summary, findingsControl }: { summary: Summary; findingsControl: ReactNode }) {
   const worker = useStore((s) => s.workers[summary.id]) || IDLE;
   const [command, pending] = useCommand(summary.id);
   const defaultReviews = useStore((s) => s.defaults?.max_reviews) ?? summary.max_reviews ?? 7;
@@ -392,6 +392,7 @@ function ContinueBar({ summary }: { summary: Summary }) {
               onChange={(e) => setReviews(e.target.value === "" ? NaN : Number(e.target.value))}
             />
           </label>
+          {findingsControl && <div className="ml-auto">{findingsControl}</div>}
         </div>
       </div>
     </div>
@@ -400,7 +401,7 @@ function ContinueBar({ summary }: { summary: Summary }) {
 
 // The bottom of a chat: the message box. Enter sends, Shift-Enter adds a new line.
 // While a turn runs, the user can type the next message, but Send is Stop.
-function ChatComposer({ summary }: { summary: Summary }) {
+function ChatComposer({ summary, findingsControl }: { summary: Summary; findingsControl: ReactNode }) {
   const worker = useStore((s) => s.workers[summary.id]) || IDLE;
   const setToast = useStore((s) => s.setToast);
   const [command, pending] = useCommand(summary.id);
@@ -452,18 +453,22 @@ function ChatComposer({ summary }: { summary: Summary }) {
             <>
               <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-(--role) border-t-transparent" aria-hidden />
               <span className="text-[13px] text-muted">The implementer is working.</span>
-              <Button className="ml-auto" onClick={() => call("conversation.interrupt", { id: summary.id }).catch((e) => setToast(e.message))}>
-                <Square size={12} fill="currentColor" /> Stop
-              </Button>
             </>
           ) : (
-            <>
-              <span className="text-[12px] text-faint">Enter sends. Shift-Enter adds a new line.</span>
-              <Button variant="role" className="ml-auto" disabled={!canSend} onClick={send}>
+            <span className="text-[12px] text-faint">Enter sends. Shift-Enter adds a new line.</span>
+          )}
+          <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
+            {findingsControl}
+            {busy ? (
+              <Button onClick={() => call("conversation.interrupt", { id: summary.id }).catch((e) => setToast(e.message))}>
+                <Square size={12} fill="currentColor" /> Stop
+              </Button>
+            ) : (
+              <Button variant="role" disabled={!canSend} onClick={send}>
                 <Send size={13} /> Send
               </Button>
-            </>
-          )}
+            )}
+          </div>
         </div>
       </div>
     </div>
@@ -563,7 +568,7 @@ function AddReviewer({ summary, modeTransitions, onClose }: { summary: Summary; 
   );
 }
 
-function ActionBar({ view }: { view: View }) {
+function ActionBar({ view, findingsControl }: { view: View; findingsControl: ReactNode }) {
   const { summary } = view;
   const worker = useStore((s) => s.workers[summary.id]) || IDLE;
   const [command, pending] = useCommand(summary.id);
@@ -584,26 +589,30 @@ function ActionBar({ view }: { view: View }) {
     const role = summary.current_role ?? next;
     return (
       <div className={`role-${role} border-t border-line bg-panel`}>
-        <div className="mx-auto flex max-w-[900px] items-center gap-3 px-8 py-3">
+        <div className="mx-auto flex max-w-[900px] flex-wrap items-center gap-3 px-8 py-3">
           <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-(--role) border-t-transparent" aria-hidden />
           <span className="text-[13px]">
             <span className="font-bold text-(--role)">{roleName(role)}</span> is working on turn {summary.turn_number}.
           </span>
-          <Button className="ml-auto" onClick={() => call("conversation.interrupt", { id: summary.id }).catch((e) => setToast(e.message))}>
-            <Square size={12} fill="currentColor" /> Stop turn
-          </Button>
+          <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
+            {findingsControl}
+            <Button onClick={() => call("conversation.interrupt", { id: summary.id }).catch((e) => setToast(e.message))}>
+              <Square size={12} fill="currentColor" /> Stop turn
+            </Button>
+          </div>
         </div>
       </div>
     );
   }
 
-  if (summary.status === "completed") return <ContinueBar summary={summary} />;
+  if (summary.status === "completed") return <ContinueBar summary={summary} findingsControl={findingsControl} />;
 
   if (!summary.incomplete) {
     return (
       <div className="border-t border-line bg-panel">
-        <div className="mx-auto flex max-w-[900px] items-center gap-3 px-8 py-3 text-[13px]">
+        <div className="mx-auto flex max-w-[900px] flex-wrap items-center gap-3 px-8 py-3 text-[13px]">
           <span className="text-muted">You aborted this task.</span>
+          {findingsControl && <div className="ml-auto">{findingsControl}</div>}
         </div>
       </div>
     );
@@ -668,9 +677,12 @@ function ActionBar({ view }: { view: View }) {
               <MessageSquare size={13} /> Chat with implementer
             </Button>
           )}
-          <Button className="ml-auto" disabled={pending} onClick={() => setConfirmAbort(true)}>
-            Abort task
-          </Button>
+          <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
+            {findingsControl}
+            <Button disabled={pending} onClick={() => setConfirmAbort(true)}>
+              Abort task
+            </Button>
+          </div>
         </div>
       </div>
       <Modal open={confirmChat} onOpenChange={setConfirmChat} title="Chat with implementer?">
@@ -1000,6 +1012,18 @@ export function ConversationView({ id }: { id: string }) {
   const editable = summary.incomplete && !worker.busy && summary.turn_phase !== "finalizing";
   const chat = summary.chat;
   const loadingFindings = !view.loaded && (findings?.warnings.some((warning) => !warning.source.available) ?? false);
+  const findingsControl = findings?.reviews.length ? (
+    <Button
+      ref={findingsButton}
+      type="button"
+      className="whitespace-nowrap"
+      aria-expanded={findingsVisible}
+      aria-controls={findingsVisited ? "review-findings-pane" : undefined}
+      onClick={findingsVisible ? closeFindings : openFindings}
+    >
+      {findingsVisible ? "Back to conversation" : returningFromSource ? "Back to findings" : "Review findings"}
+    </Button>
+  ) : null;
   syncComposerMode(id, chat, worker.busy, summary.chat_turn_count);
 
   return (
@@ -1165,35 +1189,22 @@ export function ConversationView({ id }: { id: string }) {
         </div>
       )}
 
-      {request && worker.alive ? (
-        <RequestPanel conversation={id} request={request} onStop={worker.busy ? () => call("conversation.interrupt", { id }).catch((e) => setToast(e.message)) : undefined} />
-      ) : chat ? (
-        <ChatComposer summary={summary} />
-      ) : (
-        <ActionBar view={view} />
+      {missingSource && (
+        <p ref={missingSourceNotice} role="status" tabIndex={-1} className="mx-auto w-full max-w-[900px] px-8 py-2 text-[13px] text-muted">
+          The {roleName(missingSource.role).toLowerCase()} log for turn {missingSource.turn_number} is unavailable.
+        </p>
       )}
-      {!!findings?.reviews.length && (
-        <div className="shrink-0 border-t border-line bg-panel">
-          <div className="mx-auto flex max-w-[900px] flex-wrap items-center gap-x-4 gap-y-1.5 px-4 py-2 sm:px-8">
-            <p className="text-[12px] text-muted">Accepted reviews so far: {findings.reviews.length}.</p>
-            <div className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-x-3 gap-y-1.5 text-[13px]">
-              <p className="text-muted">{findingsSummary(findings, loadingFindings)}</p>
-              <Button
-                ref={findingsButton}
-                aria-expanded={findingsVisible}
-                aria-controls={findingsVisited ? "review-findings-pane" : undefined}
-                onClick={findingsVisible ? closeFindings : openFindings}
-              >
-                {findingsVisible ? "Back to conversation" : returningFromSource ? "Back to findings" : "Review findings"}
-              </Button>
-            </div>
-            {missingSource && (
-              <p ref={missingSourceNotice} role="status" tabIndex={-1} className="w-full text-[13px] text-muted">
-                The {roleName(missingSource.role).toLowerCase()} log for turn {missingSource.turn_number} is unavailable.
-              </p>
-            )}
-          </div>
-        </div>
+      {request && worker.alive ? (
+        <RequestPanel
+          conversation={id}
+          request={request}
+          findingsControl={findingsControl}
+          onStop={worker.busy ? () => call("conversation.interrupt", { id }).catch((e) => setToast(e.message)) : undefined}
+        />
+      ) : chat ? (
+        <ChatComposer summary={summary} findingsControl={findingsControl} />
+      ) : (
+        <ActionBar view={view} findingsControl={findingsControl} />
       )}
 
       {editRole && <ChangeRole view={view} role={editRole} onClose={() => setEditRole(null)} />}

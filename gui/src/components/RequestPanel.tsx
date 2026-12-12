@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { ShieldQuestion, MessageCircleQuestion, Square } from "lucide-react";
 import { call } from "../lib/backend";
 import { useStore } from "../store";
@@ -26,21 +26,18 @@ function useAnswer(conversation: string, request: RequestEvent) {
   };
 }
 
-// `onStop` stops the turn that waits for this answer, as Ctrl-C does at a terminal prompt.
-type FrameProps = { role: Role | null; icon: React.ReactNode; title: string; children: React.ReactNode; onStop?: () => void };
+type FrameProps = { role: Role | null; icon: ReactNode; title: string; children: ReactNode; actions: ReactNode };
 
-function Frame({ role, icon, title, children, onStop }: FrameProps) {
+function Frame({ role, icon, title, children, actions }: FrameProps) {
   return (
     <div className={`${role ? `role-${role}` : "role-implementer"} border-t-[3px] border-(--role) bg-panel`}>
       <div className="mx-auto max-w-[900px] px-8 py-4">
-        <div className="mb-3 flex items-center gap-2">
-          <span className="text-(--role)">{icon}</span>
-          <h2 className="min-w-0 text-[15px] font-bold">{title}</h2>
-          {onStop && (
-            <Button className="ml-auto shrink-0" onClick={onStop} title="Stop the turn. Mash does not send an answer.">
-              <Square size={12} fill="currentColor" /> Stop turn
-            </Button>
-          )}
+        <div className="mb-3 flex flex-wrap items-center gap-2">
+          <div className="flex min-w-0 items-center gap-2">
+            <span className="shrink-0 text-(--role)">{icon}</span>
+            <h2 className="min-w-0 text-[15px] font-bold">{title}</h2>
+          </div>
+          {actions}
         </div>
         {children}
       </div>
@@ -88,7 +85,12 @@ function QuestionField({ item, index, value, onChange, form }: { item: QuestionI
   );
 }
 
-export function RequestPanel({ conversation, request, onStop }: { conversation: string; request: RequestEvent; onStop?: () => void }) {
+export function RequestPanel({ conversation, request, findingsControl, onStop }: {
+  conversation: string;
+  request: RequestEvent;
+  findingsControl: ReactNode;
+  onStop?: () => void;
+}) {
   const { send, sending } = useAnswer(conversation, request);
   const [answers, setAnswers] = useState<Answer[]>([]);
   const [text, setText] = useState("");
@@ -99,11 +101,22 @@ export function RequestPanel({ conversation, request, onStop }: { conversation: 
     if (request.kind === "questions") setAnswers(request.items.map((item) => parseRaw(item, item.value || "")));
   }, [request]);
 
+  const actions = (findingsControl || onStop) && (
+    <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
+      {findingsControl}
+      {onStop && (
+        <Button onClick={onStop} title="Stop the turn. Mash does not send an answer.">
+          <Square size={12} fill="currentColor" /> Stop turn
+        </Button>
+      )}
+    </div>
+  );
+
   if (request.kind === "permission") {
     const lines = [...request.lines];
     if (lines[0]?.startsWith("Permission: ")) lines[0] = lines[0].split("\n").slice(1).join("\n");
     return (
-      <Frame role={request.role} icon={<ShieldQuestion size={18} />} title={`${roleName(request.role)} (${request.provider}) asks for permission`} onStop={onStop}>
+      <Frame role={request.role} icon={<ShieldQuestion size={18} />} title={`${roleName(request.role)} (${request.provider}) asks for permission`} actions={actions}>
         <pre className="mb-3 max-h-[34vh] overflow-auto whitespace-pre-wrap break-words rounded-md bg-sunk px-3 py-2 font-mono text-[12px] leading-relaxed">{lines.filter(Boolean).join("\n")}</pre>
         <div className="flex flex-wrap items-center gap-2">
           {request.choices.map((label, index) => (
@@ -124,7 +137,7 @@ export function RequestPanel({ conversation, request, onStop }: { conversation: 
     const complete = ready && (request.form || answers.every((a) => a.selected.length > 0 || a.text.trim()));
     const submit = () => send({ answers: request.items.map((item, i) => rawAnswer(item, answers[i], request.form)) });
     return (
-      <Frame role={request.role} icon={<MessageCircleQuestion size={18} />} title={`${roleName(request.role)} (${request.provider}) has a question`} onStop={onStop}>
+      <Frame role={request.role} icon={<MessageCircleQuestion size={18} />} title={`${roleName(request.role)} (${request.provider}) has a question`} actions={actions}>
         <div className="max-h-[50vh] overflow-y-auto pr-1">
           {request.message && <p className="mb-3 whitespace-pre-wrap text-muted">{request.message.split("\n").slice(request.form ? 1 : 0).join("\n")}</p>}
           {ready &&
@@ -160,7 +173,7 @@ export function RequestPanel({ conversation, request, onStop }: { conversation: 
 
   if (request.kind === "choose") {
     return (
-      <Frame role={null} icon={<MessageCircleQuestion size={18} />} title={request.prompt.split("\n")[0]} onStop={onStop}>
+      <Frame role={null} icon={<MessageCircleQuestion size={18} />} title={request.prompt.split("\n")[0]} actions={actions}>
         {request.prompt.includes("\n") && <p className="mb-3 whitespace-pre-wrap font-mono text-[12px] text-muted">{request.prompt.split("\n").slice(1).join("\n")}</p>}
         <div className="flex flex-wrap gap-2">
           {request.choices.map((label, index) => (
@@ -179,7 +192,7 @@ export function RequestPanel({ conversation, request, onStop }: { conversation: 
   }
 
   return (
-    <Frame role={null} icon={<MessageCircleQuestion size={18} />} title={request.prompt.replace(/[:>\s]+$/, "") || "Enter a value"} onStop={onStop}>
+    <Frame role={null} icon={<MessageCircleQuestion size={18} />} title={request.prompt.replace(/[:>\s]+$/, "") || "Enter a value"} actions={actions}>
       <form
         className="flex gap-2"
         onSubmit={(e) => {

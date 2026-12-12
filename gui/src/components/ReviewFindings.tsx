@@ -1,6 +1,6 @@
 import { Fragment, memo, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { ChevronDown, ChevronRight, CornerDownRight, FileText } from "lucide-react";
-import { filterFindings, findingStatus, type Finding, type FindingEvent, type FindingFilter, type FindingsHistory, type FindingSource, type FindingsWarning, type Review } from "../lib/reviewFindings";
+import { filterFindings, findingStatus, findingsSummary, type Finding, type FindingEvent, type FindingFilter, type FindingsHistory, type FindingSource, type FindingsWarning, type Review } from "../lib/reviewFindings";
 import type { Summary } from "../lib/types";
 import { Button, Md, Select, roleName } from "./ui";
 
@@ -307,16 +307,15 @@ export const ReviewFindings = memo(function ReviewFindings({ history, summary, s
         else onClose();
       }}
     >
-      <div className="flex flex-wrap items-start justify-between gap-2">
-        <div className="min-w-0">
-          <h2 id="review-findings-title" tabIndex={-1} className="text-[20px] font-bold">Review findings</h2>
-          <p className="text-[13px] text-muted">
-            {history.reviews.length} reviews · {history.followUps.length} follow-ups
-            {history.counts.findings > 0 || !partial ? (
-              <> · {history.counts.reports} {partial ? "identified reports" : "reports"} · {history.counts.verified} {partial ? "identified verified" : "verified"}</>
-            ) : null}
-          </p>
-        </div>
+      <div>
+        <h2 id="review-findings-title" tabIndex={-1} className="text-[20px] font-bold">Review findings</h2>
+        <p className="text-[13px] text-muted">{findingsSummary(history, loading)}</p>
+        <p className="text-[13px] text-muted">
+          {history.reviews.length} reviews · {history.followUps.length} follow-ups
+          {history.counts.findings > 0 || !partial ? (
+            <> · {history.counts.reports} {partial ? "identified reports" : "reports"} · {history.counts.verified} {partial ? "identified verified" : "verified"}</>
+          ) : null}
+        </p>
       </div>
       {history.reviews.length > summary.review_count && <p role="status" className="text-muted">The task summary is updating.</p>}
       <FindingsWarnings history={history} loading={loading} workspace={summary.workspace} onOpen={onOpen} />
