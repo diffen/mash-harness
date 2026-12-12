@@ -287,3 +287,11 @@ body {
 .pulse-wait {
   animation: pulse-ring 1.4s ease-out infinite;
 }
+
+/* While the user drags a project row in the sidebar. */
+body.project-drag,
+body.project-drag * {
+  cursor: grabbing !important;
+  user-select: none;
+  -webkit-user-select: none;
+}

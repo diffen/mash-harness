@@ -219,6 +219,8 @@ export interface Project {
   path: string;
   name: string;
   exists: boolean;
+  // A pinned project is at the top of the sidebar. Only the GUI uses this.
+  pinned: boolean;
   // Identifiers of tasks that the sidebar hides. Only the GUI uses this.
   hidden: string[];
   // Identifiers of favorite tasks in the sidebar. Only the GUI uses this.

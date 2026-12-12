@@ -36,8 +36,9 @@ snapshot "$DEST"
 [ "$TESTS" = 1 ] && check "$DEST"
 
 say "Building the app"
-build_backend "$DEST"
-(cd "$DEST/gui" && npm run --silent desktop:build -- --bundles app) || fail "The app build failed."
+# beforeBuildCommand in gui/src-tauri/tauri.conf.json builds mash.pyz and the GUI.
+# Incremental release compilation speeds up local rebuilds without changing release CI builds.
+(cd "$DEST/gui" && CARGO_PROFILE_RELEASE_INCREMENTAL="${CARGO_PROFILE_RELEASE_INCREMENTAL:-true}" npm run --silent desktop:build -- --bundles app) || fail "The app build failed."
 BUILT="$DEST/gui/src-tauri/target/release/bundle/macos/mash.app"
 [ -d "$BUILT" ] || fail "The build did not make $BUILT."
 

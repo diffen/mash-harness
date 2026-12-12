@@ -27,7 +27,7 @@ from .output import Output, run_and_exit
 from .ui import safe_text
 from .usage import provider_usage
 
-PROTOCOL_VERSION = 4
+PROTOCOL_VERSION = 5
 # Commands of a chat (a conversation without a reviewer). See PROTOCOL.md 4.2.2.
 CHAT_COMMANDS = {"message", "add_reviewer", "reinstate_review", "set_role", "reset_session", "yolo"}
 
@@ -368,7 +368,7 @@ class Server:
     def m_hello(self, params):
         return {"protocol": PROTOCOL_VERSION, "version": __version__, "state_dir": str(self.state_dir),
                 "config_path": str(config_path()), "providers": list(gui_providers()), "home": str(Path.home()),
-                "features": {"chat": True, "task_chat": True, "attachments": True}}
+                "features": {"chat": True, "task_chat": True, "attachments": True, "pinned_projects": True}}
 
     def read_preferences(self):
         """Return the GUI preferences. A missing or damaged file gives the defaults."""
@@ -628,11 +628,24 @@ class Server:
     def describe_project(self, project):
         path = project["path"]
         return {"path": path, "name": Path(path).name or path, "exists": Path(path).is_dir(),
+                "pinned": project.get("pinned") is True,
                 "hidden": self.hidden_ids(project), "favorites": self.favorite_ids(project)}
+
+    @staticmethod
+    def ordered_projects(projects):
+        """Return the projects in list order: the pinned projects first, then the others.
+
+        The order of gui.json is the order of the list in each group. The sort is
+        stable, so a file that an older mash wrote keeps its order.
+        """
+        return sorted(projects, key=lambda p: p.get("pinned") is not True)
+
+    def describe_projects(self, projects):
+        return [self.describe_project(p) for p in self.ordered_projects(projects)]
 
     def m_projects_list(self, params):
         with self.projects_locked():
-            return [self.describe_project(p) for p in self.read_projects()]
+            return self.describe_projects(self.read_projects())
 
     def m_projects_add(self, params):
         path = self.workspace_param({"workspace": params.get("path")})
@@ -652,6 +665,52 @@ class Server:
             projects = [p for p in self.read_projects() if p["path"] != params.get("path")]
             self.write_projects(projects)
         return {}
+
+    def m_projects_pin(self, params):
+        """Pin or unpin a project. Return all projects in list order.
+
+        A project that the user pins goes to the bottom of the pinned group. A
+        project that the user unpins goes to the top of the other group. The
+        pinned value is the same for all state directories.
+        """
+        pinned = params.get("pinned")
+        if not isinstance(pinned, bool):
+            raise RpcError("The pinned value must be true or false.")
+        with self.projects_locked():
+            projects = self.ordered_projects(self.read_projects())
+            project = next((p for p in projects if p["path"] == params.get("path")), None)
+            if project is None:
+                raise RpcError("The project is not in the list.")
+            if (project.get("pinned") is True) != pinned:
+                projects.remove(project)
+                if pinned:
+                    project["pinned"] = True
+                else:
+                    project.pop("pinned", None)
+                projects.insert(sum(p.get("pinned") is True for p in projects), project)
+                self.write_projects(projects)
+            return self.describe_projects(projects)
+
+    def m_projects_reorder(self, params):
+        """Put the projects in the order of `paths`. Return all projects in list order.
+
+        Pinned projects stay before the other projects. Projects that are not in
+        `paths`, for example a project that another `mash serve` process added,
+        go after the listed projects of their group. Mash ignores paths that are
+        not in the list.
+        """
+        paths = params.get("paths")
+        if not isinstance(paths, list) or not all(isinstance(p, str) for p in paths):
+            raise RpcError("The paths value must be a list of project paths.")
+        if len(set(paths)) != len(paths):
+            raise RpcError("The paths value must not contain a path two times.")
+        with self.projects_locked():
+            projects = self.read_projects()
+            rank = {path: index for index, path in enumerate(paths)}
+            unlisted = len(paths)
+            projects = self.ordered_projects(sorted(projects, key=lambda p: rank.get(p["path"], unlisted)))
+            self.write_projects(projects)
+            return self.describe_projects(projects)
 
     def _update_project_flag(self, params, field, param_key, type_error):
         enabled = params.get(param_key)

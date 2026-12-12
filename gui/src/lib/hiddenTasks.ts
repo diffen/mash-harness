@@ -1,5 +1,9 @@
 // Hidden and favorite tasks are sidebar settings of the GUI. The CLI does not use them.
 
+// The number of recent task rows that an expanded project shows before
+// "Show all N tasks".
+export const TASK_ROW_LIMIT = 5;
+
 export interface SidebarTasks<T> {
   tasks: T[];
   hiddenCount: number;

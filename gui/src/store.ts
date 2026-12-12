@@ -26,6 +26,8 @@ import {
   type Unsaved,
 } from "./lib/drafts";
 import { serialQueue } from "./lib/serial";
+import { ProjectOrder } from "./lib/projectOrder";
+import { EXPANDED_PROJECTS_KEY, parseExpandedProjects, withExpandedProject } from "./lib/expandedProjects";
 import { cachedPromise, groupByWorkspace } from "./lib/cache";
 import { EMPTY_USAGE, UsageController, type FetchUsageOptions, type UsageSnapshot } from "./lib/usage";
 import { patchSearchState, type ProjectSearchState } from "./lib/taskSearch";
@@ -58,7 +60,7 @@ export { conversationState };
 export type { Entry };
 
 // The `mash serve` protocol version that this app supports (PROTOCOL.md).
-export const PROTOCOL_VERSION = 4;
+export const PROTOCOL_VERSION = 5;
 
 export interface ConversationView {
   summary: Summary;
@@ -133,6 +135,9 @@ export interface State {
   catalogs: Record<string, Promise<Catalog>>;
   efforts: Record<string, Promise<EffortOptions>>;
   sidebarOpen: boolean;
+  // The paths of the projects that show their tasks in the sidebar. Saved in
+  // localStorage. Other projects are collapsed, also after a restart.
+  expandedProjects: readonly string[];
   // Projects that show their hidden tasks. This lasts until the app restarts.
   showHidden: Record<string, boolean>; // by project path
   // Projects that filter their list to favorites. This lasts until the app restarts.
@@ -173,6 +178,9 @@ export interface State {
   forgetConversationOutputMode(id: string): void;
   addProject(path: string): Promise<void>;
   removeProject(path: string): Promise<void>;
+  setProjectPinned(path: string, pinned: boolean): Promise<void>;
+  // Moves a project to a slot in its group. See moveProject in lib/projectOrder.
+  moveProject(path: string, slot: number): Promise<void>;
   setTaskHidden(project: string, id: string, hidden: boolean): Promise<void>;
   setShowHidden(project: string, show: boolean): void;
   setTaskFavorite(project: string, id: string, favorite: boolean): Promise<void>;
@@ -186,6 +194,7 @@ export interface State {
   catalog(provider: string, workspace: string): Promise<Catalog>;
   effortOptions(provider: string, workspace: string, model: string | null): Promise<EffortOptions>;
   setSidebarOpen(open: boolean): void;
+  setProjectExpanded(path: string, expanded: boolean): void;
 }
 
 // Recent live events for each conversation. A view that loads its saved
@@ -201,6 +210,14 @@ let restarting = false;
 // request starts. Thus the state gets the results in the order of the saved
 // changes, and an older project list cannot replace a newer hidden list.
 const projectRequest = serialQueue();
+// Requests that return the full project list, and the moves of the user. A
+// list from a request that started before a later move keeps the order on the
+// screen. See ProjectOrder.
+const projectOrder = new ProjectOrder<Project>(
+  projectRequest,
+  () => useStore.getState().projects,
+  (projects) => useStore.setState({ projects }),
+);
 
 function readSelection(): Selection {
   try {
@@ -236,6 +253,22 @@ function readSidebarOpen(): boolean {
     return localStorage.getItem("mash.sidebarOpen") !== "false";
   } catch {
     return true;
+  }
+}
+
+function readExpandedProjects(): string[] {
+  try {
+    return parseExpandedProjects(localStorage.getItem(EXPANDED_PROJECTS_KEY));
+  } catch {
+    return [];
+  }
+}
+
+function storeExpandedProjects(list: readonly string[]) {
+  try {
+    localStorage.setItem(EXPANDED_PROJECTS_KEY, JSON.stringify(list));
+  } catch {
+    // The setting is a convenience. It is not required.
   }
 }
 
@@ -278,6 +311,7 @@ export const useStore = create<State>((set, get) => ({
   catalogs: {},
   efforts: {},
   sidebarOpen: readSidebarOpen(),
+  expandedProjects: readExpandedProjects(),
   showHidden: {},
   showFavorites: {},
   searchPrefs: {},
@@ -307,13 +341,11 @@ export const useStore = create<State>((set, get) => ({
       });
       // The project list goes into the state in its queued operation, before a
       // later hide request can start. A later response for defaults.get does
-      // not apply an older project list.
+      // not apply an older project list. When the user moved a project during
+      // the request, the list keeps the order on the screen, and the rest of
+      // the start uses that list.
       const [projects, defaults] = await Promise.all([
-        projectRequest(async () => {
-          const list = await call<Project[]>("projects.list");
-          set({ projects: list });
-          return list;
-        }),
+        projectOrder.request(() => call<Project[]>("projects.list")),
         call<Defaults>("defaults.get"),
       ]);
       set({ defaults });
@@ -585,6 +617,8 @@ export const useStore = create<State>((set, get) => ({
       }));
       return added;
     });
+    // A project that the user adds shows its tasks.
+    get().setProjectExpanded(project.path, true);
     await get().refreshConversations(project.path);
   },
 
@@ -592,6 +626,7 @@ export const useStore = create<State>((set, get) => ({
     await projectRequest(async () => {
       await call("projects.remove", { path });
       if (get().selection?.project === path) storeSelection(null);
+      get().setProjectExpanded(path, false);
       set((s) => {
         const { [path]: _hidden, ...showHidden } = s.showHidden;
         const { [path]: _favorites, ...showFavorites } = s.showFavorites;
@@ -605,6 +640,20 @@ export const useStore = create<State>((set, get) => ({
         };
       });
     });
+  },
+
+  async setProjectPinned(path, pinned) {
+    await projectOrder.request(() => call<Project[]>("projects.pin", { path, pinned }));
+  },
+
+  async moveProject(path, slot) {
+    // The row goes to its new position at once. The saved order follows.
+    await projectOrder.move(
+      path,
+      slot,
+      (paths) => call<Project[]>("projects.reorder", { paths }),
+      () => call<Project[]>("projects.list"),
+    );
   },
 
   async setTaskHidden(project, id, hidden) {
@@ -776,6 +825,13 @@ export const useStore = create<State>((set, get) => ({
       // The setting is a convenience. It is not required.
     }
     set({ sidebarOpen: open });
+  },
+
+  setProjectExpanded(path, expanded) {
+    const list = withExpandedProject(get().expandedProjects, path, expanded);
+    if (list === get().expandedProjects) return;
+    storeExpandedProjects(list);
+    set({ expandedProjects: list });
   },
 }));
 

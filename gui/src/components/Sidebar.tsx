@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type RefObject } from "react";
 import {
   Check,
   ChevronDown,
@@ -13,6 +13,8 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Pause,
+  Pin,
+  PinOff,
   Plus,
   ScrollText,
   Search,
@@ -30,7 +32,8 @@ import { SEARCH_SHORTCUT } from "./SearchTasks";
 import { desktop, pickFolder } from "../lib/backend";
 import { draftLabel, draftSettings, hasTaskText, projectDrafts } from "../lib/drafts";
 import { taskLabel } from "../lib/attachments";
-import { sidebarTasks } from "../lib/hiddenTasks";
+import { sidebarTasks, TASK_ROW_LIMIT } from "../lib/hiddenTasks";
+import { dropSlot, moveProject, orderProjects } from "../lib/projectOrder";
 import { focusIfLost, focusSoon } from "../focus";
 import type { Project, Summary, WorkerStatus } from "../lib/types";
 import { DeleteTaskDialog } from "./DeleteTaskDialog";
@@ -295,7 +298,20 @@ function DraftRow({ id, project, current, focusProjectRow }: { id: string; proje
   );
 }
 
-function ProjectGroup({ project, onDelete }: { project: Project; onDelete: (task: Summary) => void }) {
+// Props of a project row for the reorder by drag and by keyboard.
+interface ProjectDragProps {
+  // The project row is in the drag.
+  dragging: boolean;
+  // The drop line before or after this project.
+  dropLine: "before" | "after" | null;
+  onPointerDown: (e: ReactPointerEvent<HTMLElement>) => void;
+  // True when a drag ended with this click. Then the click does nothing.
+  dragClick: (e: ReactMouseEvent) => boolean;
+  // Move the project one position up (-1) or down (1) in its group.
+  onKeyMove: (direction: -1 | 1) => void;
+}
+
+function ProjectGroup({ project, onDelete, drag }: { project: Project; onDelete: (task: Summary) => void; drag: ProjectDragProps }) {
   const conversations = useStore((s) => s.conversations[project.path]) || [];
   const drafts = useStore((s) => s.drafts);
   const unsavedDrafts = useStore((s) => s.unsavedDrafts);
@@ -305,6 +321,7 @@ function ProjectGroup({ project, onDelete }: { project: Project; onDelete: (task
   const selection = useStore((s) => s.selection);
   const select = useStore((s) => s.select);
   const removeProject = useStore((s) => s.removeProject);
+  const setProjectPinned = useStore((s) => s.setProjectPinned);
   const setTaskHidden = useStore((s) => s.setTaskHidden);
   const setTaskFavorite = useStore((s) => s.setTaskFavorite);
   const setToast = useStore((s) => s.setToast);
@@ -312,7 +329,11 @@ function ProjectGroup({ project, onDelete }: { project: Project; onDelete: (task
   const setShowHidden = useStore((s) => s.setShowHidden);
   const showFavorites = useStore((s) => !!s.showFavorites[project.path]);
   const setShowFavorites = useStore((s) => s.setShowFavorites);
-  const [open, setOpen] = useState(true);
+  // A project is collapsed until the user expands it. The app remembers the
+  // expanded projects after a restart.
+  const open = useStore((s) => s.expandedProjects.includes(project.path));
+  const setProjectExpanded = useStore((s) => s.setProjectExpanded);
+  const setOpen = (expanded: boolean) => setProjectExpanded(project.path, expanded);
   const [showAll, setShowAll] = useState(false);
   const [menu, setMenu] = useState(false);
   const newTaskHere = selection?.project === project.path && !selection.conversation && selection.view !== "search";
@@ -345,8 +366,15 @@ function ProjectGroup({ project, onDelete }: { project: Project; onDelete: (task
     showFavorites,
   );
   // When the user shows the hidden tasks, all tasks are in the list. Then no
-  // hidden task is after the first 8 rows and out of view.
-  const shown = showAll || showingHidden ? tasks : tasks.slice(0, 8);
+  // hidden task is after the first rows and out of view.
+  const shown = showAll || showingHidden ? tasks : tasks.slice(0, TASK_ROW_LIMIT);
+  // A collapsed project tells the user that one of its tasks waits for an answer.
+  // Hidden tasks count too: a hidden task can wait for the user.
+  const waitingCount = useStore((s) =>
+    open ? 0 : (s.conversations[project.path] ?? []).filter((c) => conversationState(c, s.workers[c.id]) === "waiting").length,
+  );
+  // A collapsed project has the highlight when the open task, draft, or search is in it.
+  const highlight = open ? (newTaskHere && !formHasRow) || searchHere : selection?.project === project.path;
 
   // When no hidden task remains, a task that the user hides later is not shown.
   useEffect(() => {
@@ -378,15 +406,37 @@ function ProjectGroup({ project, onDelete }: { project: Project; onDelete: (task
   };
 
   return (
-    <section className="mb-0.5">
+    <section className={"relative mb-0.5" + (drag.dragging ? " opacity-50" : "")}>
+      {drag.dropLine && (
+        <span
+          aria-hidden
+          className={"pointer-events-none absolute inset-x-1 z-10 h-0.5 rounded-full bg-muted " + (drag.dropLine === "before" ? "-top-0.5" : "-bottom-0.5")}
+        />
+      )}
       {/* When the open form has a draft row, the draft row has the highlight. */}
-      <div className={`group relative flex items-center rounded-lg ${(newTaskHere && !formHasRow) || searchHere ? "bg-side-active" : "hover:bg-side-hover"}`}>
+      <div
+        data-project-row={project.path}
+        data-pinned={project.pinned ? "true" : "false"}
+        className={`group relative flex items-center rounded-lg ${highlight ? "bg-side-active" : drag.dragging ? "" : "hover:bg-side-hover"}`}
+      >
         <button
           ref={projectRow}
           className="flex min-w-0 flex-1 items-center gap-2 py-1.5 pl-2 pr-1 text-left text-[13px] font-medium"
-          title={project.path}
+          title={`${project.path}${project.pinned ? "\nPinned" : ""}\nDrag to change the order.`}
           aria-expanded={open}
-          onClick={() => setOpen(!open)}
+          aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown"
+          onPointerDown={drag.onPointerDown}
+          onClick={(e) => {
+            if (drag.dragClick(e)) return;
+            setOpen(!open);
+          }}
+          onKeyDown={(e) => {
+            if (!e.altKey || e.metaKey || e.ctrlKey || e.shiftKey || (e.key !== "ArrowUp" && e.key !== "ArrowDown")) return;
+            e.preventDefault();
+            drag.onKeyMove(e.key === "ArrowUp" ? -1 : 1);
+            // The row moves in the list. The focus stays on it.
+            focusSoon(() => projectRow.current?.focus());
+          }}
         >
           <span className="relative h-4 w-4 shrink-0 text-muted">
             <Folder size={16} className="group-hover:invisible" />
@@ -397,6 +447,11 @@ function ProjectGroup({ project, onDelete }: { project: Project; onDelete: (task
             )}
           </span>
           <span className="truncate">{project.name}</span>
+          {project.pinned && (
+            <span className="shrink-0 text-faint" role="img" aria-label="Pinned">
+              <Pin size={12} aria-hidden />
+            </span>
+          )}
           {!project.exists && <span className="shrink-0 text-[11px] font-normal text-block">missing</span>}
           {projectWarning ? (
             <span className="shrink-0 text-wait" title={projectWarning} role="img" aria-label={projectWarning}>
@@ -419,6 +474,16 @@ function ProjectGroup({ project, onDelete }: { project: Project; onDelete: (task
               <Star size={12} className="fill-current" />
             </span>
           )}
+          {waitingCount > 0 && (
+            <span
+              className="flex w-3 shrink-0 justify-center"
+              title={waitingCount === 1 ? "A task in this project waits for you." : `${waitingCount} tasks in this project wait for you.`}
+              role="img"
+              aria-label={waitingCount === 1 ? "A task in this project waits for you." : `${waitingCount} tasks in this project wait for you.`}
+            >
+              <span className="pulse-wait h-2 w-2 rounded-full bg-wait" />
+            </span>
+          )}
         </button>
         <div className="flex shrink-0 items-center pr-1 opacity-0 group-focus-within:opacity-100 group-hover:opacity-100">
           <IconButton label={`More actions for ${project.name}`} className="h-6 w-6" onClick={() => setMenu(!menu)}>
@@ -437,6 +502,16 @@ function ProjectGroup({ project, onDelete }: { project: Project; onDelete: (task
             onMouseLeave={() => setMenu(false)}
           >
             <p className="truncate px-2 py-1 font-mono text-[11px] text-faint">{project.path}</p>
+            <button
+              className={menuItem}
+              title={project.pinned ? "Move this project out of the pinned group." : "Add this project to the pinned group at the top of the list."}
+              onClick={() => {
+                setMenu(false);
+                setProjectPinned(project.path, !project.pinned).catch((e) => setToast((e as Error).message));
+              }}
+            >
+              {project.pinned ? <PinOff size={14} /> : <Pin size={14} />} {project.pinned ? "Unpin project" : "Pin project"}
+            </button>
             <button
               className={menuItem}
               onClick={() => {
@@ -518,7 +593,7 @@ function ProjectGroup({ project, onDelete }: { project: Project; onDelete: (task
               onDelete={onDelete}
             />
           ))}
-          {tasks.length > 8 && !showingHidden && (
+          {tasks.length > TASK_ROW_LIMIT && !showingHidden && (
             <li>
               <button className="py-1 pl-8 text-[12px] text-muted hover:text-ink" onClick={() => setShowAll(!showAll)}>
                 {showAll ? "Show fewer" : showingFavorites ? `Show all ${tasks.length} favorites` : `Show all ${tasks.length} tasks`}
@@ -529,6 +604,114 @@ function ProjectGroup({ project, onDelete }: { project: Project; onDelete: (task
       )}
     </section>
   );
+}
+
+interface ProjectDrag {
+  path: string;
+  pinned: boolean;
+  // The drop slot in the group of the project. See moveProject in lib/projectOrder.
+  slot: number;
+}
+
+// Drag a project row to another position in its group. The drag uses pointer
+// events, not HTML drag and drop, so that it works the same in the desktop app,
+// which receives the file drops, and in a browser. A drag starts after the
+// pointer moves 4 pixels. Escape cancels it.
+function useProjectDrag(nav: RefObject<HTMLElement | null>) {
+  const move = useStore((s) => s.moveProject);
+  const setToast = useStore((s) => s.setToast);
+  const [drag, setDrag] = useState<ProjectDrag | null>(null);
+  const suppressClick = useRef(false);
+  const stop = useRef<(() => void) | null>(null);
+
+  useEffect(() => () => stop.current?.(), []);
+
+  const start = useCallback(
+    (e: ReactPointerEvent<HTMLElement>, project: Project) => {
+      suppressClick.current = false;
+      if (e.button !== 0 || !e.isPrimary) return;
+      stop.current?.();
+      const row = e.currentTarget;
+      const { pointerId, clientX: startX, clientY: startY } = e;
+      let active = false;
+      let slot: number | null = null;
+      const slotAt = (y: number) => {
+        const group = project.pinned ? "true" : "false";
+        const rows = nav.current?.querySelectorAll<HTMLElement>(`[data-project-row][data-pinned="${group}"]`) ?? [];
+        return dropSlot(
+          Array.from(rows, (r) => {
+            const box = r.getBoundingClientRect();
+            return box.top + box.height / 2;
+          }),
+          y,
+        );
+      };
+      const onMove = (ev: PointerEvent) => {
+        if (ev.pointerId !== pointerId) return;
+        if (!active) {
+          if (Math.abs(ev.clientX - startX) < 4 && Math.abs(ev.clientY - startY) < 4) return;
+          active = true;
+          suppressClick.current = true;
+          row.setPointerCapture?.(pointerId);
+          document.body.classList.add("project-drag");
+        }
+        ev.preventDefault();
+        // Scroll the list when the pointer is near its top or bottom edge.
+        const list = nav.current;
+        if (list) {
+          const box = list.getBoundingClientRect();
+          if (ev.clientY < box.top + 24) list.scrollBy(0, -12);
+          else if (ev.clientY > box.bottom - 24) list.scrollBy(0, 12);
+        }
+        const next = slotAt(ev.clientY);
+        if (next !== slot) {
+          slot = next;
+          setDrag({ path: project.path, pinned: project.pinned, slot });
+        }
+      };
+      const onUp = (ev: PointerEvent) => {
+        if (ev.pointerId !== pointerId) return;
+        const drop = active ? slot : null;
+        cleanup();
+        if (drop !== null) move(project.path, drop).catch((err) => setToast((err as Error).message));
+      };
+      const onCancel = (ev: PointerEvent) => {
+        if (ev.pointerId === pointerId) cleanup();
+      };
+      const onKey = (ev: KeyboardEvent) => {
+        if (ev.key !== "Escape" || !active) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        cleanup();
+      };
+      const cleanup = () => {
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onUp);
+        window.removeEventListener("pointercancel", onCancel);
+        window.removeEventListener("keydown", onKey, true);
+        if (row.hasPointerCapture?.(pointerId)) row.releasePointerCapture(pointerId);
+        document.body.classList.remove("project-drag");
+        stop.current = null;
+        setDrag(null);
+      };
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onUp);
+      window.addEventListener("pointercancel", onCancel);
+      window.addEventListener("keydown", onKey, true);
+      stop.current = cleanup;
+    },
+    [nav, move, setToast],
+  );
+
+  // A click that ends a drag does not open or close the project. A keyboard
+  // click (detail 0) always works.
+  const dragClick = useCallback((e: ReactMouseEvent) => {
+    if (!suppressClick.current || e.detail === 0) return false;
+    suppressClick.current = false;
+    return true;
+  }, []);
+
+  return { drag, start, dragClick };
 }
 
 function useAddProject() {
@@ -555,8 +738,15 @@ export function Sidebar({ onPreferences, onProviders, onLogs }: { onPreferences:
   const { add, typing, setTyping } = useAddProject();
   const [path, setPath] = useState("");
   const [deleteTask, setDeleteTask] = useState<Summary | null>(null);
+  const moveProjectTo = useStore((s) => s.moveProject);
+  const nav = useRef<HTMLElement>(null);
+  const { drag, start: startDrag, dragClick } = useProjectDrag(nav);
+  const ordered = useMemo(() => orderProjects(projects), [projects]);
+  const pinnedCount = ordered.filter((p) => p.pinned).length;
+  // The drop line shows only for a slot that changes the order.
+  const dropChanges = !!drag && moveProject(projects, drag.path, drag.slot) !== null;
 
-  const currentProject = selection?.project ?? projects[0]?.path;
+  const currentProject = selection?.project ?? ordered[0]?.path;
 
   // New task always opens a blank form. The sidebar shows the drafts.
   const newTask = () => {
@@ -644,7 +834,8 @@ export function Sidebar({ onPreferences, onProviders, onLogs }: { onPreferences:
         </IconButton>
       </div>
 
-      <nav className="min-h-0 flex-1 overflow-y-auto px-2 pb-4" aria-label="Projects and tasks">
+      {/* The top padding keeps the drop line above the first project in view. */}
+      <nav ref={nav} className="min-h-0 flex-1 overflow-y-auto px-2 pb-4 pt-0.5" aria-label="Projects and tasks">
         {typing && (
           <form
             className="mb-2 flex flex-col gap-2 rounded-lg bg-panel p-2"
@@ -681,9 +872,31 @@ export function Sidebar({ onPreferences, onProviders, onLogs }: { onPreferences:
             Add a project folder. Each task runs in one folder.
           </button>
         )}
-        {projects.map((p) => (
-          <ProjectGroup key={p.path} project={p} onDelete={setDeleteTask} />
-        ))}
+        {ordered.map((p, index) => {
+          const groupSize = p.pinned ? pinnedCount : ordered.length - pinnedCount;
+          const position = p.pinned ? index : index - pinnedCount;
+          const lineHere = dropChanges && drag.pinned === p.pinned;
+          const dropLine = lineHere && drag.slot === position ? "before" : lineHere && drag.slot === groupSize && position === groupSize - 1 ? "after" : null;
+          return (
+            <Fragment key={p.path}>
+              {/* A line separates the pinned projects from the other projects. */}
+              {index === pinnedCount && pinnedCount > 0 && <div role="separator" className="mx-2 my-1.5 border-t border-line" />}
+              <ProjectGroup
+                project={p}
+                onDelete={setDeleteTask}
+                drag={{
+                  dragging: drag?.path === p.path,
+                  dropLine,
+                  onPointerDown: (e) => startDrag(e, p),
+                  dragClick,
+                  onKeyMove: (direction) => {
+                    moveProjectTo(p.path, direction < 0 ? position - 1 : position + 2).catch((e) => setToast((e as Error).message));
+                  },
+                }}
+              />
+            </Fragment>
+          );
+        })}
       </nav>
 
       <div className="border-t border-line p-2">

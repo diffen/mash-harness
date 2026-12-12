@@ -206,7 +206,7 @@ In the desktop app, `Enter` sends a chat message and `Shift-Enter` inserts a new
 The desktop app and CLI share your saved conversations. You can continue a task or chat in either interface. Open each conversation in only one interface at a time.
 
 Highlights:
-- **Multi-project sidebar** with concurrent conversations across projects, favorites (stars), hide/show filtering, and persistent multi-drafts.
+- **Multi-project sidebar** with concurrent conversations across projects, pinned projects that you can drag to reorder, favorites (stars), hide/show filtering, and persistent multi-drafts.
 - **Live timeline + single-line turn strip** showing streaming agent activity, blocker status pills, formatted Markdown logs, and configurable local file links (**Show in Finder** by default, **Visual Studio Code**, **Cursor**, **Zed**, **Windsurf**, **Sublime Text**, or **Copy path** — editors jump straight to the cited line for regular files, while Finder reveals the file and handles folders, app bundles, or unavailable editors as fallback).
 - **Review findings** in the conversation controls after the first accepted review. In chat with review history, it appears beside **Send**. Open it to see counts and filter by severity, repeated reports, open findings, or review. Select a finding to read its reports, replies, and closure. **Back to conversation** returns to the timeline. **Open source log** takes you to the accepted log. Older logs can have gaps or omit closure reasons. Using the view makes zero model calls and uses zero model tokens. The log format adds text to normal task turns.
 - **Inline prompts & `@file` mentions** for tool permissions, native user questions, and workspace file references.
