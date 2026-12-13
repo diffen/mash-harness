@@ -273,18 +273,36 @@ export type FileLinkHandler = "finder" | "vscode" | "cursor" | "zed" | "windsurf
 export type TaskOutputMode = "focused" | "compact" | "verbose";
 export type SpeechProvider = "none" | "apple_speech" | "azure_mai";
 
+export type AzureMaiModel = "MAI-Transcribe-2.5" | "MAI-Transcribe-2-Streaming";
+
+export interface SpeechProfile {
+  endpoint: string;
+  has_api_key: boolean;
+  deployment?: string;
+}
+
+export interface SpeechProfileSavePatch {
+  endpoint?: string;
+  api_key?: string;
+  deployment?: string;
+}
+
 export interface SpeechPreferences {
   provider: SpeechProvider;
   endpoint: string;
   model: string | null;
+  deployment?: string;
   has_api_key: boolean;
+  profiles?: Record<AzureMaiModel, SpeechProfile>;
 }
 
 export interface SpeechSavePatch {
   provider?: SpeechProvider;
   endpoint?: string;
   model?: string | null;
+  deployment?: string;
   api_key?: string;
+  profiles?: Partial<Record<AzureMaiModel, SpeechProfileSavePatch>>;
 }
 
 export interface Defaults {
@@ -308,6 +326,13 @@ export interface SpeechTranscribeResult {
   text: string;
   provider: SpeechProvider;
   model: string;
+}
+
+export interface SpeechStreamStartResult {
+  stream_id: string;
+  provider: SpeechProvider;
+  model: string;
+  sample_rate: number;
 }
 
 export type SearchSource =

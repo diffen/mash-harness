@@ -1,17 +1,41 @@
-// Speech-to-text helpers: configuration validation, transcript insertion, and
-// 16 kHz mono 16-bit PCM WAV encoding. No runtime DOM imports, so `npm test`
-// can run all logic directly in Node.
+// Speech-to-text helpers: configuration validation, transcript insertion,
+// 16 kHz / 24 kHz mono resampling, raw PCM16 and WAV encoding. No runtime DOM
+// imports, so `npm test` can run all logic directly in Node.
 
-import type { SpeechPreferences, SpeechProvider, SpeechSavePatch } from "./types";
+import type {
+  AzureMaiModel,
+  SpeechPreferences,
+  SpeechProfile,
+  SpeechProfileSavePatch,
+  SpeechProvider,
+  SpeechSavePatch,
+} from "./types";
 
 export const SPEECH_PROVIDERS: readonly SpeechProvider[] = ["none", "apple_speech", "azure_mai"];
-export const AZURE_MAI_MODEL = "MAI-Transcribe-2.5";
+export const AZURE_MAI_MODEL: AzureMaiModel = "MAI-Transcribe-2.5";
+export const AZURE_MAI_STREAMING_MODEL: AzureMaiModel = "MAI-Transcribe-2-Streaming";
+export const AZURE_MAI_DEFAULT_DEPLOYMENT = "MAI-Transcribe-2-Streaming";
+export const AZURE_MAI_MODELS: readonly AzureMaiModel[] = [AZURE_MAI_MODEL, AZURE_MAI_STREAMING_MODEL];
+export const AZURE_MAI_MODEL_OPTIONS: readonly { value: AzureMaiModel; label: string }[] = [
+  { value: AZURE_MAI_STREAMING_MODEL, label: "MAI-Transcribe-2.0 Streaming (live)" },
+  { value: AZURE_MAI_MODEL, label: "MAI-Transcribe-2.5 (full audio on Stop)" },
+];
+
 export const TARGET_SAMPLE_RATE = 16_000;
-export const MAX_RECORDING_SECONDS = 300; // 5 minutes (~9.6 MB as 16 kHz mono 16-bit WAV)
+export const MAX_RECORDING_SECONDS = 300; // 5 minutes (~9.6 MB as 16 kHz mono WAV; ~14.4 MB at 24 kHz PCM)
 export const APPLE_SERVER_MAX_RECORDING_SECONDS = 60; // Apple limits server-based recognition to ~1 minute
 export const WAV_LEAD_SILENCE_MS = 250;
 export const WAV_TAIL_SILENCE_MS = 250;
 export const WAV_FADE_IN_MS = 10;
+const MAX_DEPLOYMENT_CHARS = 128;
+
+export function isAzureMaiModel(model: unknown): model is AzureMaiModel {
+  return model === AZURE_MAI_MODEL || model === AZURE_MAI_STREAMING_MODEL;
+}
+
+export function isStreamingSpeechConfig(speech?: SpeechPreferences | null): boolean {
+  return speech?.provider === "azure_mai" && speech.model === AZURE_MAI_STREAMING_MODEL;
+}
 
 export function recordingLimitSeconds(provider: SpeechProvider, appleOnDevice?: boolean): number {
   if (provider === "apple_speech" && appleOnDevice === false) {
@@ -20,11 +44,24 @@ export function recordingLimitSeconds(provider: SpeechProvider, appleOnDevice?: 
   return MAX_RECORDING_SECONDS;
 }
 
+export function defaultSpeechProfiles(): Record<AzureMaiModel, SpeechProfile> {
+  return {
+    "MAI-Transcribe-2.5": { endpoint: "", has_api_key: false },
+    "MAI-Transcribe-2-Streaming": {
+      endpoint: "",
+      deployment: AZURE_MAI_DEFAULT_DEPLOYMENT,
+      has_api_key: false,
+    },
+  };
+}
+
 export const DEFAULT_SPEECH_PREFERENCES: SpeechPreferences = {
   provider: "none",
   endpoint: "",
   model: null,
+  deployment: "",
   has_api_key: false,
+  profiles: defaultSpeechProfiles(),
 };
 
 export interface SpeechProviderOption {
@@ -69,6 +106,8 @@ export interface SpeechKeyDraft {
   clearApiKey: boolean;
 }
 
+export type SpeechProfileKeyDrafts = Partial<Record<AzureMaiModel, SpeechKeyDraft>>;
+
 export const EMPTY_SPEECH_KEY_DRAFT: SpeechKeyDraft = {
   apiKey: "",
   clearApiKey: false,
@@ -77,16 +116,136 @@ export const EMPTY_SPEECH_KEY_DRAFT: SpeechKeyDraft = {
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
 const CONTROL_OR_SPACE_RE = /[\x00-\x20\x7f]/;
 
+export function normalizeSpeechProfiles(raw?: SpeechPreferences | null): Record<AzureMaiModel, SpeechProfile> {
+  const profiles = defaultSpeechProfiles();
+  if (!raw) return profiles;
+
+  const rawProfiles = raw.profiles;
+  if (rawProfiles && typeof rawProfiles === "object") {
+    const p25 = rawProfiles[AZURE_MAI_MODEL];
+    if (p25 && typeof p25 === "object") {
+      profiles[AZURE_MAI_MODEL] = {
+        endpoint: typeof p25.endpoint === "string" ? p25.endpoint : "",
+        has_api_key: Boolean(p25.has_api_key),
+      };
+    }
+    const p2s = rawProfiles[AZURE_MAI_STREAMING_MODEL];
+    if (p2s && typeof p2s === "object") {
+      profiles[AZURE_MAI_STREAMING_MODEL] = {
+        endpoint: typeof p2s.endpoint === "string" ? p2s.endpoint : "",
+        deployment:
+          typeof p2s.deployment === "string" && p2s.deployment.trim()
+            ? p2s.deployment
+            : AZURE_MAI_DEFAULT_DEPLOYMENT,
+        has_api_key: Boolean(p2s.has_api_key),
+      };
+    }
+    return profiles;
+  }
+
+  // Legacy flat payload without `profiles`: populate the active model's profile.
+  const owner: AzureMaiModel = raw.model === AZURE_MAI_STREAMING_MODEL ? AZURE_MAI_STREAMING_MODEL : AZURE_MAI_MODEL;
+  profiles[owner] = {
+    endpoint: typeof raw.endpoint === "string" ? raw.endpoint : "",
+    has_api_key: Boolean(raw.has_api_key),
+    ...(owner === AZURE_MAI_STREAMING_MODEL
+      ? {
+          deployment:
+            typeof raw.deployment === "string" && raw.deployment.trim()
+              ? raw.deployment
+              : AZURE_MAI_DEFAULT_DEPLOYMENT,
+        }
+      : {}),
+  };
+  return profiles;
+}
+
 export function normalizeSpeechPreferences(raw?: SpeechPreferences | null): SpeechPreferences {
   if (!raw || !SPEECH_PROVIDERS.includes(raw.provider)) {
-    return { ...DEFAULT_SPEECH_PREFERENCES };
+    return { ...DEFAULT_SPEECH_PREFERENCES, profiles: defaultSpeechProfiles() };
   }
   const provider = raw.provider;
+  const profiles = normalizeSpeechProfiles(raw);
+  if (provider === "azure_mai") {
+    const model: AzureMaiModel = isAzureMaiModel(raw.model) ? raw.model : AZURE_MAI_MODEL;
+    const active = profiles[model];
+    const endpoint = typeof raw.endpoint === "string" ? raw.endpoint : active.endpoint;
+    const deployment =
+      model === AZURE_MAI_STREAMING_MODEL
+        ? typeof raw.deployment === "string"
+          ? raw.deployment
+          : active.deployment ?? AZURE_MAI_DEFAULT_DEPLOYMENT
+        : "";
+    const has_api_key = raw.profiles ? Boolean(active.has_api_key) : Boolean(raw.has_api_key);
+    profiles[model] = {
+      ...active,
+      endpoint,
+      has_api_key,
+      ...(model === AZURE_MAI_STREAMING_MODEL ? { deployment } : {}),
+    };
+    return {
+      provider,
+      endpoint,
+      model,
+      deployment,
+      has_api_key,
+      profiles,
+    };
+  }
+  const anySavedKey = Boolean(raw.has_api_key) || profiles[AZURE_MAI_MODEL].has_api_key || profiles[AZURE_MAI_STREAMING_MODEL].has_api_key;
   return {
     provider,
     endpoint: typeof raw.endpoint === "string" ? raw.endpoint : "",
-    model: provider === "azure_mai" ? AZURE_MAI_MODEL : null,
-    has_api_key: Boolean(raw.has_api_key),
+    model: null,
+    deployment: "",
+    has_api_key: anySavedKey,
+    profiles,
+  };
+}
+
+export function selectAzureMaiModel(speech: SpeechPreferences, nextModel: AzureMaiModel): SpeechPreferences {
+  const normalized = normalizeSpeechPreferences(speech);
+  const profiles = normalizeSpeechProfiles(normalized);
+  if (normalized.provider === "azure_mai" && isAzureMaiModel(normalized.model)) {
+    profiles[normalized.model] = {
+      ...profiles[normalized.model],
+      endpoint: normalized.endpoint,
+      ...(normalized.model === AZURE_MAI_STREAMING_MODEL ? { deployment: normalized.deployment ?? "" } : {}),
+    };
+  }
+  const target = profiles[nextModel];
+  return {
+    provider: "azure_mai",
+    model: nextModel,
+    endpoint: target.endpoint,
+    deployment: nextModel === AZURE_MAI_STREAMING_MODEL ? target.deployment ?? AZURE_MAI_DEFAULT_DEPLOYMENT : "",
+    has_api_key: target.has_api_key,
+    profiles,
+  };
+}
+
+export function updateAzureMaiProfileField(
+  speech: SpeechPreferences,
+  model: AzureMaiModel,
+  patch: { endpoint?: string; deployment?: string },
+): SpeechPreferences {
+  const normalized = normalizeSpeechPreferences(speech);
+  const profiles = normalizeSpeechProfiles(normalized);
+  const updatedProfile: SpeechProfile = {
+    ...profiles[model],
+    ...(patch.endpoint !== undefined ? { endpoint: patch.endpoint } : {}),
+    ...(model === AZURE_MAI_STREAMING_MODEL && patch.deployment !== undefined ? { deployment: patch.deployment } : {}),
+  };
+  profiles[model] = updatedProfile;
+  return {
+    ...normalized,
+    ...(normalized.provider === "azure_mai" && normalized.model === model
+      ? {
+          endpoint: updatedProfile.endpoint,
+          deployment: model === AZURE_MAI_STREAMING_MODEL ? updatedProfile.deployment ?? "" : "",
+        }
+      : {}),
+    profiles,
   };
 }
 
@@ -99,12 +258,15 @@ export function isSpeechConfigured(
     return env.isMac && env.isDesktop;
   }
   if (speech.provider === "azure_mai") {
-    return validateSpeechEndpoint(speech.endpoint) === null && speech.has_api_key;
+    const streaming = speech.model === AZURE_MAI_STREAMING_MODEL;
+    if (validateSpeechEndpoint(speech.endpoint, streaming) !== null) return false;
+    if (streaming && validateSpeechDeployment(speech.deployment) !== null) return false;
+    return speech.has_api_key;
   }
   return false;
 }
 
-export function validateSpeechEndpoint(endpoint: string): string | null {
+export function validateSpeechEndpoint(endpoint: string, allowWebsocket = false): string | null {
   const cleaned = endpoint.trim();
   if (!cleaned) return "Enter an endpoint URL for Azure Speech / MAI.";
   if (CONTROL_OR_SPACE_RE.test(cleaned)) {
@@ -114,12 +276,17 @@ export function validateSpeechEndpoint(endpoint: string): string | null {
   try {
     parsed = new URL(cleaned);
   } catch {
-    return "Enter a valid HTTPS endpoint URL for Azure Speech / MAI.";
+    return allowWebsocket
+      ? "Enter a valid HTTPS or WSS endpoint URL for Azure Speech / MAI."
+      : "Enter a valid HTTPS endpoint URL for Azure Speech / MAI.";
   }
   const scheme = parsed.protocol.toLowerCase();
   const host = parsed.hostname.toLowerCase();
-  if (scheme !== "https:" && scheme !== "http:") {
-    return "The speech endpoint URL must start with https://.";
+  const allowedSchemes = allowWebsocket ? ["https:", "http:", "wss:", "ws:"] : ["https:", "http:"];
+  if (!allowedSchemes.includes(scheme)) {
+    return allowWebsocket
+      ? "The speech endpoint URL must start with https:// or wss://."
+      : "The speech endpoint URL must start with https://.";
   }
   if (!host) {
     return "The speech endpoint URL must include a host name.";
@@ -127,8 +294,46 @@ export function validateSpeechEndpoint(endpoint: string): string | null {
   if (parsed.username || parsed.password) {
     return "The speech endpoint URL must not include a user name or password.";
   }
-  if (scheme === "http:" && !LOOPBACK_HOSTS.has(host)) {
-    return "The speech endpoint URL must use https://.";
+  if ((scheme === "http:" || scheme === "ws:") && !LOOPBACK_HOSTS.has(host)) {
+    return allowWebsocket
+      ? "The speech endpoint URL must use https:// or wss://."
+      : "The speech endpoint URL must use https://.";
+  }
+  return null;
+}
+
+export function validateSpeechDeployment(deployment?: string | null): string | null {
+  if (deployment == null) return null;
+  const cleaned = deployment.trim();
+  if (!cleaned) return null;
+  if (cleaned.length > MAX_DEPLOYMENT_CHARS) {
+    return `The Foundry deployment name must be at most ${MAX_DEPLOYMENT_CHARS} characters.`;
+  }
+  if (CONTROL_OR_SPACE_RE.test(cleaned)) {
+    return "The Foundry deployment name must not contain spaces or control characters.";
+  }
+  return null;
+}
+
+// Non-blocking guidance when the entered host looks meant for the other Azure model.
+export function speechEndpointWarning(model: string | null | undefined, endpoint: string): string | null {
+  const cleaned = endpoint.trim();
+  if (!cleaned) return null;
+  let host: string;
+  try {
+    host = new URL(cleaned).hostname.toLowerCase();
+  } catch {
+    return null;
+  }
+  if (!host || LOOPBACK_HOSTS.has(host)) return null;
+  if (model === AZURE_MAI_STREAMING_MODEL) {
+    if (host.endsWith(".stt.speech.microsoft.com") || host.endsWith(".api.cognitive.microsoft.com")) {
+      return "MAI-Transcribe-2.0 Streaming requires a Microsoft Foundry endpoint (https://<resource>.services.ai.azure.com), not a regional Speech host.";
+    }
+  } else if (model === AZURE_MAI_MODEL) {
+    if (host.endsWith(".services.ai.azure.com")) {
+      return "MAI-Transcribe-2.5 normally uses an Azure Speech endpoint (https://<region>.api.cognitive.microsoft.com or *.cognitiveservices.azure.com), not a Foundry *.services.ai.azure.com host.";
+    }
   }
   return null;
 }
@@ -138,6 +343,7 @@ export function speechPreferenceChanges(
   formRaw: SpeechPreferences | undefined,
   keyDraft: SpeechKeyDraft = EMPTY_SPEECH_KEY_DRAFT,
   env?: SpeechEnvironment,
+  profileKeyDrafts?: SpeechProfileKeyDrafts,
 ): { patch: SpeechSavePatch | null; error: string | null } {
   const saved = normalizeSpeechPreferences(savedRaw);
   const form = normalizeSpeechPreferences(formRaw);
@@ -146,38 +352,127 @@ export function speechPreferenceChanges(
     return { patch: null, error: "Select a valid speech-to-text provider." };
   }
 
-  const trimmedEndpoint = form.endpoint.trim();
-  const trimmedSavedEndpoint = saved.endpoint.trim();
-  const trimmedKey = keyDraft.apiKey.trim();
-  const clearingKey = keyDraft.clearApiKey && !trimmedKey && saved.has_api_key;
-  const effectiveHasKey = Boolean(trimmedKey) || (saved.has_api_key && !clearingKey);
+  const savedProfiles = normalizeSpeechProfiles(saved);
+  const formProfiles = normalizeSpeechProfiles(form);
 
-  const providerChanged = form.provider !== saved.provider;
-  const endpointChanged = trimmedEndpoint !== trimmedSavedEndpoint;
-  const keyChanged = Boolean(trimmedKey) || clearingKey;
-  const modelChanged = formRaw.provider === "azure_mai" && formRaw.model !== null && formRaw.model !== "" && formRaw.model !== AZURE_MAI_MODEL;
-
-  if (modelChanged) {
-    return { patch: null, error: `Azure Speech / MAI supports only the ${AZURE_MAI_MODEL} model.` };
+  if (formRaw.provider === "azure_mai") {
+    const rawModel = formRaw.model;
+    if (rawModel !== null && rawModel !== undefined && rawModel !== "" && !isAzureMaiModel(rawModel)) {
+      return {
+        patch: null,
+        error: `Azure Speech / MAI supports only ${AZURE_MAI_MODEL} or ${AZURE_MAI_STREAMING_MODEL}.`,
+      };
+    }
   }
 
-  if (!providerChanged && !endpointChanged && !keyChanged) {
-    return { patch: null, error: null };
-  }
+  const activeModel: AzureMaiModel | null =
+    form.provider === "azure_mai" ? (isAzureMaiModel(form.model) ? form.model : AZURE_MAI_MODEL) : null;
 
-  if (form.provider === "azure_mai") {
-    const endpointError = validateSpeechEndpoint(trimmedEndpoint);
+  const keyFor = (model: AzureMaiModel): SpeechKeyDraft => {
+    if (profileKeyDrafts && profileKeyDrafts[model]) {
+      return profileKeyDrafts[model]!;
+    }
+    if (activeModel === model) {
+      return keyDraft;
+    }
+    return EMPTY_SPEECH_KEY_DRAFT;
+  };
+
+  // Compute any changes to the non-active profile only when the caller passed
+  // explicit `profiles` or per-profile key drafts (flat callers leave inactive profiles untouched).
+  const hasExplicitFormProfiles = Boolean(formRaw.profiles && typeof formRaw.profiles === "object");
+  const inactiveProfilePatches: Partial<Record<AzureMaiModel, SpeechProfileSavePatch>> = {};
+  for (const m of AZURE_MAI_MODELS) {
+    if (m === activeModel) continue;
+    const sp = savedProfiles[m];
+    const fp = hasExplicitFormProfiles ? formProfiles[m] : sp;
+    const kd = keyFor(m);
+    const epTrim = fp.endpoint.trim();
+    const savedEpTrim = sp.endpoint.trim();
+    const depTrim = m === AZURE_MAI_STREAMING_MODEL ? (fp.deployment ?? "").trim() || AZURE_MAI_DEFAULT_DEPLOYMENT : "";
+    const savedDepTrim =
+      m === AZURE_MAI_STREAMING_MODEL ? (sp.deployment ?? "").trim() || AZURE_MAI_DEFAULT_DEPLOYMENT : "";
+    const keyTrim = kd.apiKey.trim();
+    const clearing = kd.clearApiKey && !keyTrim && sp.has_api_key;
+    const pPatch: SpeechProfileSavePatch = {};
+    if (hasExplicitFormProfiles && epTrim !== savedEpTrim) {
+      if (epTrim) {
+        const epErr = validateSpeechEndpoint(epTrim, m === AZURE_MAI_STREAMING_MODEL);
+        if (epErr) return { patch: null, error: epErr };
+      }
+      pPatch.endpoint = epTrim;
+    }
+    if (hasExplicitFormProfiles && m === AZURE_MAI_STREAMING_MODEL && depTrim !== savedDepTrim) {
+      const depErr = validateSpeechDeployment(fp.deployment);
+      if (depErr) return { patch: null, error: depErr };
+      pPatch.deployment = depTrim;
+    }
+    if (keyTrim) {
+      pPatch.api_key = keyTrim;
+    } else if (clearing) {
+      pPatch.api_key = "";
+    }
+    if (Object.keys(pPatch).length > 0) {
+      inactiveProfilePatches[m] = pPatch;
+    }
+  }
+  const hasInactiveProfileChanges = Object.keys(inactiveProfilePatches).length > 0;
+
+  if (form.provider === "azure_mai" && activeModel !== null) {
+    const isStreaming = activeModel === AZURE_MAI_STREAMING_MODEL;
+    const savedProf = savedProfiles[activeModel];
+    const kd = keyFor(activeModel);
+    const trimmedEndpoint = form.endpoint.trim();
+    const savedEndpoint = savedProf.endpoint.trim();
+    const trimmedDeployment = isStreaming ? (form.deployment ?? "").trim() || AZURE_MAI_DEFAULT_DEPLOYMENT : "";
+    const savedDeployment = isStreaming ? (savedProf.deployment ?? "").trim() || AZURE_MAI_DEFAULT_DEPLOYMENT : "";
+    const trimmedKey = kd.apiKey.trim();
+    const clearingKey = kd.clearApiKey && !trimmedKey && savedProf.has_api_key;
+    const effectiveHasKey = Boolean(trimmedKey) || (savedProf.has_api_key && !clearingKey);
+
+    const providerChanged = form.provider !== saved.provider;
+    const modelChanged = activeModel !== saved.model;
+    const endpointChanged = trimmedEndpoint !== savedEndpoint;
+    const deploymentChanged = isStreaming && trimmedDeployment !== savedDeployment;
+    const keyChanged = Boolean(trimmedKey) || clearingKey;
+
+    if (!providerChanged && !modelChanged && !endpointChanged && !deploymentChanged && !keyChanged && !hasInactiveProfileChanges) {
+      return { patch: null, error: null };
+    }
+
+    const endpointError = validateSpeechEndpoint(trimmedEndpoint, isStreaming);
     if (endpointError) return { patch: null, error: endpointError };
+    if (isStreaming) {
+      const depError = validateSpeechDeployment(form.deployment);
+      if (depError) return { patch: null, error: depError };
+    }
     if (!effectiveHasKey) {
       return { patch: null, error: "Enter an API key for Azure Speech / MAI." };
     }
     const patch: SpeechSavePatch = {
       provider: "azure_mai",
       endpoint: trimmedEndpoint,
-      model: AZURE_MAI_MODEL,
+      model: activeModel,
     };
-    if (trimmedKey) patch.api_key = trimmedKey;
+    if (isStreaming) {
+      patch.deployment = trimmedDeployment;
+    }
+    if (trimmedKey) {
+      patch.api_key = trimmedKey;
+    }
+    if (hasInactiveProfileChanges) {
+      patch.profiles = inactiveProfilePatches;
+    }
     return { patch, error: null };
+  }
+
+  const trimmedKey = keyDraft.apiKey.trim();
+  const clearingKey = keyDraft.clearApiKey && !trimmedKey && saved.has_api_key;
+  const providerChanged = form.provider !== saved.provider;
+  const keyChanged = Boolean(trimmedKey) || clearingKey;
+
+  if (!providerChanged && !keyChanged && !hasInactiveProfileChanges) {
+    return { patch: null, error: null };
   }
 
   if (form.provider === "apple_speech") {
@@ -187,26 +482,18 @@ export function speechPreferenceChanges(
     if (env && !env.isDesktop && providerChanged) {
       return { patch: null, error: "Apple Speech requires the macOS desktop app." };
     }
-    if (endpointChanged && trimmedEndpoint) {
-      const endpointError = validateSpeechEndpoint(trimmedEndpoint);
-      if (endpointError) return { patch: null, error: endpointError };
-    }
     const patch: SpeechSavePatch = { provider: "apple_speech" };
-    if (endpointChanged) patch.endpoint = trimmedEndpoint;
     if (trimmedKey) patch.api_key = trimmedKey;
     else if (clearingKey) patch.api_key = "";
+    if (hasInactiveProfileChanges) patch.profiles = inactiveProfilePatches;
     return { patch, error: null };
   }
 
   // Provider is "none".
-  if (endpointChanged && trimmedEndpoint) {
-    const endpointError = validateSpeechEndpoint(trimmedEndpoint);
-    if (endpointError) return { patch: null, error: endpointError };
-  }
   const patch: SpeechSavePatch = { provider: "none" };
-  if (endpointChanged) patch.endpoint = trimmedEndpoint;
   if (trimmedKey) patch.api_key = trimmedKey;
   else if (clearingKey) patch.api_key = "";
+  if (hasInactiveProfileChanges) patch.profiles = inactiveProfilePatches;
   return { patch, error: null };
 }
 
@@ -316,7 +603,7 @@ export type StreamFinalizeDecision =
   | { kind: "keep_user_edit"; notice: "edited" }
   | { kind: "noop"; notice: "no_speech" | null };
 
-// Decide the final text update when a live Apple Speech stream stops.
+// Decide the final text update when a live speech stream stops.
 // Never duplicates streamed words if the user manually edited the text box
 // after live words were already inserted.
 export function finalizeStreamDraft(
@@ -399,8 +686,8 @@ export function mergeFloat32Chunks(chunks: readonly Float32Array[]): Float32Arra
 }
 
 // Downsample mono Float32 PCM to targetSampleRate using box-filter averaging
-// when reducing sample rate (e.g. 48 kHz / 44.1 kHz -> 16 kHz), or linear
-// interpolation if upsampling.
+// when reducing sample rate (e.g. 48 kHz / 44.1 kHz -> 16 kHz or 24 kHz), or
+// linear interpolation if upsampling.
 export function resampleMono(samples: Float32Array, inputSampleRate: number, targetSampleRate = TARGET_SAMPLE_RATE): Float32Array {
   if (samples.length === 0 || inputSampleRate <= 0 || targetSampleRate <= 0) {
     return new Float32Array(0);
@@ -431,6 +718,18 @@ export function resampleMono(samples: Float32Array, inputSampleRate: number, tar
     }
   }
   return out;
+}
+
+// Encode mono Float32 PCM samples ([-1, 1]) as raw 16-bit signed little-endian PCM bytes.
+export function encodePcm16Bytes(samples: Float32Array): Uint8Array {
+  const buffer = new ArrayBuffer(samples.length * 2);
+  const view = new DataView(buffer);
+  for (let i = 0; i < samples.length; i++) {
+    const clamped = Math.max(-1, Math.min(1, samples[i]));
+    const pcm = clamped < 0 ? Math.round(clamped * 0x8000) : Math.round(clamped * 0x7fff);
+    view.setInt16(i * 2, Math.max(-32768, Math.min(32767, pcm)), true);
+  }
+  return new Uint8Array(buffer);
 }
 
 // Encode mono Float32 PCM samples ([-1, 1]) as a standard 16-bit signed

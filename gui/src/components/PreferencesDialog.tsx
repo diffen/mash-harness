@@ -6,10 +6,32 @@ import { playCompletionChime, playInputChime } from "../lib/chime";
 import { reviewLimitFromInput } from "../lib/drafts";
 import { FILE_LINK_HANDLERS, fileLinkHandlerLabel } from "../lib/links";
 import { preferenceChanges } from "../lib/preferences";
-import { AZURE_MAI_MODEL, normalizeSpeechPreferences, speechProviderOptions } from "../lib/speech";
+import {
+  AZURE_MAI_DEFAULT_DEPLOYMENT,
+  AZURE_MAI_MODEL,
+  AZURE_MAI_MODEL_OPTIONS,
+  AZURE_MAI_STREAMING_MODEL,
+  EMPTY_SPEECH_KEY_DRAFT,
+  isAzureMaiModel,
+  normalizeSpeechPreferences,
+  selectAzureMaiModel,
+  speechEndpointWarning,
+  speechProviderOptions,
+  updateAzureMaiProfileField,
+  type SpeechKeyDraft,
+} from "../lib/speech";
 import { ALL_SEARCH_SOURCES, DEFAULT_SEARCH_SOURCES, SEARCH_SOURCES, sameSources, toggleSearchSource } from "../lib/taskSearch";
 import { OUTPUT_MODE_PREFERENCE_LABELS, TASK_OUTPUT_MODES } from "../lib/timelineView";
-import { ROLES, type Defaults, type FileLinkHandler, type Role, type RoleChoice, type SpeechProvider, type TaskOutputMode } from "../lib/types";
+import {
+  ROLES,
+  type AzureMaiModel,
+  type Defaults,
+  type FileLinkHandler,
+  type Role,
+  type RoleChoice,
+  type SpeechProvider,
+  type TaskOutputMode,
+} from "../lib/types";
 import { focusSoon } from "../focus";
 import { AddRole, RolePicker } from "./RolePicker";
 import { Button, Field, Modal, Select, Toggle } from "./ui";
@@ -40,8 +62,11 @@ export function PreferencesDialog({
   const savePreferences = useStore((s) => s.savePreferences);
   const setToast = useStore((s) => s.setToast);
   const [form, setForm] = useState<Defaults | null>(null);
-  const [speechApiKey, setSpeechApiKey] = useState("");
-  const [clearSpeechApiKey, setClearSpeechApiKey] = useState(false);
+  const [profileKeys, setProfileKeys] = useState<Record<AzureMaiModel, SpeechKeyDraft>>({
+    "MAI-Transcribe-2.5": { ...EMPTY_SPEECH_KEY_DRAFT },
+    "MAI-Transcribe-2-Streaming": { ...EMPTY_SPEECH_KEY_DRAFT },
+  });
+  const [clearAllSpeechKeys, setClearAllSpeechKeys] = useState(false);
   const [showSpeechApiKey, setShowSpeechApiKey] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -56,8 +81,11 @@ export function PreferencesDialog({
   useEffect(() => {
     if (!open) return;
     setForm(defaults ? { ...defaults, speech: normalizeSpeechPreferences(defaults.speech) } : null);
-    setSpeechApiKey("");
-    setClearSpeechApiKey(false);
+    setProfileKeys({
+      "MAI-Transcribe-2.5": { ...EMPTY_SPEECH_KEY_DRAFT },
+      "MAI-Transcribe-2-Streaming": { ...EMPTY_SPEECH_KEY_DRAFT },
+    });
+    setClearAllSpeechKeys(false);
     setShowSpeechApiKey(false);
     setError(null);
     setRemovedReviewer(null);
@@ -85,11 +113,22 @@ export function PreferencesDialog({
   // The model lists of a provider can depend on the folder. Use the open project.
   const workspace = project ?? home;
   const speechEnv = { isMac: IS_MAC, isDesktop: desktop };
+  const activeAzureModel: AzureMaiModel =
+    form?.speech.provider === "azure_mai" && isAzureMaiModel(form.speech.model)
+      ? form.speech.model
+      : AZURE_MAI_MODEL;
+  const activeKeyDraft =
+    form?.speech.provider === "azure_mai"
+      ? profileKeys[activeAzureModel]
+      : { apiKey: "", clearApiKey: clearAllSpeechKeys };
   const result = form && defaults
-    ? preferenceChanges(defaults, form, { apiKey: speechApiKey, clearApiKey: clearSpeechApiKey }, speechEnv)
+    ? preferenceChanges(defaults, form, activeKeyDraft, speechEnv, profileKeys)
     : null;
   const changed = !!result && Object.keys(result.changes).length > 0;
   const providerOptions = form ? speechProviderOptions(speechEnv, form.speech.provider) : [];
+  const isAzureStreaming = form?.speech.provider === "azure_mai" && activeAzureModel === AZURE_MAI_STREAMING_MODEL;
+  const endpointWarning =
+    form?.speech.provider === "azure_mai" ? speechEndpointWarning(activeAzureModel, form.speech.endpoint) : null;
 
   const save = async () => {
     if (!result || result.error || !changed) return;
@@ -122,6 +161,7 @@ export function PreferencesDialog({
         <p className="text-muted">Mash shows the preferences when the backend runs.</p>
       ) : (
         <form
+          noValidate
           className="flex flex-col gap-6"
           onSubmit={(e) => {
             e.preventDefault();
@@ -429,14 +469,26 @@ export function PreferencesDialog({
                   disabled={saving}
                   onChange={(e) => {
                     const provider = e.target.value as SpeechProvider;
-                    setForm({
-                      ...form,
-                      speech: {
-                        ...form.speech,
-                        provider,
-                        model: provider === "azure_mai" ? AZURE_MAI_MODEL : null,
-                      },
-                    });
+                    if (provider === "azure_mai") {
+                      const nextModel: AzureMaiModel = isAzureMaiModel(defaults?.speech.model)
+                        ? defaults!.speech.model
+                        : AZURE_MAI_MODEL;
+                      setForm({
+                        ...form,
+                        speech: selectAzureMaiModel(form.speech, nextModel),
+                      });
+                    } else {
+                      setForm({
+                        ...form,
+                        speech: {
+                          ...form.speech,
+                          provider,
+                          model: null,
+                          deployment: "",
+                        },
+                      });
+                    }
+                    setShowSpeechApiKey(false);
                   }}
                 >
                   {providerOptions.map((option) => (
@@ -466,49 +518,98 @@ export function PreferencesDialog({
                 <>
                   <Field
                     label="Model"
-                    hint="Azure Speech / MAI currently supports only the MAI-Transcribe-2.5 model."
+                    hint={
+                      isAzureStreaming
+                        ? "Streams live words as you speak through your Microsoft Foundry deployment. Each Azure model keeps its own saved endpoint and API key."
+                        : "Records full audio and transcribes on Stop for full context. Each Azure model keeps its own saved endpoint and API key."
+                    }
                   >
                     <Select
                       className="max-w-xs"
-                      value={AZURE_MAI_MODEL}
+                      value={activeAzureModel}
                       disabled={saving}
-                      onChange={() =>
+                      onChange={(e) => {
+                        const nextModel = e.target.value as AzureMaiModel;
                         setForm({
                           ...form,
-                          speech: { ...form.speech, model: AZURE_MAI_MODEL },
-                        })
-                      }
+                          speech: selectAzureMaiModel(form.speech, nextModel),
+                        });
+                        setShowSpeechApiKey(false);
+                      }}
                     >
-                      <option value={AZURE_MAI_MODEL}>{AZURE_MAI_MODEL}</option>
+                      {AZURE_MAI_MODEL_OPTIONS.map((option) => (
+                        <option key={option.value} value={option.value}>
+                          {option.label}
+                        </option>
+                      ))}
                     </Select>
                   </Field>
 
                   <Field
                     label="Endpoint"
-                    hint="Enter your Azure Speech endpoint URL. Regional *.stt.speech.microsoft.com URLs are converted automatically."
+                    hint={
+                      isAzureStreaming
+                        ? "Enter your Microsoft Foundry resource endpoint (https://<resource>.services.ai.azure.com) or the full Realtime WebSocket URL (wss://<resource>.services.ai.azure.com/mai/v1/realtime?intent=transcription). /mai/v1/realtime?intent=transcription is added automatically when omitted."
+                        : "Enter your Azure Speech endpoint URL. Regional *.stt.speech.microsoft.com URLs are converted automatically."
+                    }
                   >
                     <input
-                      type="url"
+                      type="text"
+                      inputMode="url"
                       autoComplete="off"
                       spellCheck={false}
-                      placeholder="https://eastus.api.cognitive.microsoft.com"
+                      placeholder={
+                        isAzureStreaming
+                          ? "https://your-resource.services.ai.azure.com or wss://.../mai/v1/realtime?intent=transcription"
+                          : "https://eastus.api.cognitive.microsoft.com"
+                      }
                       className="w-full rounded-md border border-line bg-panel px-2.5 py-1.5 font-mono text-[12px] text-ink disabled:opacity-50"
                       value={form.speech.endpoint}
                       disabled={saving}
                       onChange={(e) =>
                         setForm({
                           ...form,
-                          speech: { ...form.speech, endpoint: e.target.value },
+                          speech: updateAzureMaiProfileField(form.speech, activeAzureModel, {
+                            endpoint: e.target.value,
+                          }),
                         })
                       }
                     />
+                    {endpointWarning && (
+                      <p className="mt-1 text-[12px] text-wait">{endpointWarning}</p>
+                    )}
                   </Field>
+
+                  {isAzureStreaming && (
+                    <Field
+                      label="Deployment name"
+                      hint={`Enter the exact deployment name from your Microsoft Foundry project (default: ${AZURE_MAI_DEFAULT_DEPLOYMENT}).`}
+                    >
+                      <input
+                        type="text"
+                        autoComplete="off"
+                        spellCheck={false}
+                        placeholder={AZURE_MAI_DEFAULT_DEPLOYMENT}
+                        className="max-w-xs rounded-md border border-line bg-panel px-2.5 py-1.5 font-mono text-[12px] text-ink disabled:opacity-50"
+                        value={form.speech.deployment ?? AZURE_MAI_DEFAULT_DEPLOYMENT}
+                        disabled={saving}
+                        onChange={(e) =>
+                          setForm({
+                            ...form,
+                            speech: updateAzureMaiProfileField(form.speech, AZURE_MAI_STREAMING_MODEL, {
+                              deployment: e.target.value,
+                            }),
+                          })
+                        }
+                      />
+                    </Field>
+                  )}
 
                   <Field
                     label="API key"
                     hint={
-                      form.speech.has_api_key && !clearSpeechApiKey && !speechApiKey
-                        ? "An API key is saved in ~/.mash/gui-preferences.json. Leave this field blank to keep it, or enter a new key to replace it."
+                      form.speech.has_api_key && !activeKeyDraft.clearApiKey && !activeKeyDraft.apiKey
+                        ? `An API key is saved for ${activeAzureModel} in ~/.mash/gui-preferences.json. Leave this field blank to keep it, or enter a new key to replace it.`
                         : "Saved with owner-only permissions in ~/.mash/gui-preferences.json."
                     }
                   >
@@ -518,19 +619,27 @@ export function PreferencesDialog({
                         autoComplete="off"
                         spellCheck={false}
                         placeholder={
-                          form.speech.has_api_key && !clearSpeechApiKey
+                          form.speech.has_api_key && !activeKeyDraft.clearApiKey
                             ? "Saved API key (leave blank to keep)"
-                            : "Enter your Azure Speech API key"
+                            : isAzureStreaming
+                              ? "Enter your Microsoft Foundry API key"
+                              : "Enter your Azure Speech API key"
                         }
                         className="min-w-0 flex-1 rounded-md border border-line bg-panel px-2.5 py-1.5 font-mono text-[12px] text-ink disabled:opacity-50"
-                        value={speechApiKey}
+                        value={activeKeyDraft.apiKey}
                         disabled={saving}
                         onChange={(e) => {
-                          setSpeechApiKey(e.target.value);
-                          if (e.target.value) setClearSpeechApiKey(false);
+                          const nextVal = e.target.value;
+                          setProfileKeys((prev) => ({
+                            ...prev,
+                            [activeAzureModel]: {
+                              apiKey: nextVal,
+                              clearApiKey: nextVal ? false : prev[activeAzureModel].clearApiKey,
+                            },
+                          }));
                         }}
                       />
-                      {speechApiKey && (
+                      {activeKeyDraft.apiKey && (
                         <Button
                           type="button"
                           className="px-2 py-1.5 text-[12px]"
@@ -542,14 +651,22 @@ export function PreferencesDialog({
                           {showSpeechApiKey ? <EyeOff size={14} aria-hidden /> : <Eye size={14} aria-hidden />}
                         </Button>
                       )}
-                      {form.speech.has_api_key && !speechApiKey && (
+                      {form.speech.has_api_key && !activeKeyDraft.apiKey && (
                         <Button
                           type="button"
                           className="px-2.5 py-1.5 text-[12px]"
                           disabled={saving}
-                          onClick={() => setClearSpeechApiKey((v) => !v)}
+                          onClick={() =>
+                            setProfileKeys((prev) => ({
+                              ...prev,
+                              [activeAzureModel]: {
+                                ...prev[activeAzureModel],
+                                clearApiKey: !prev[activeAzureModel].clearApiKey,
+                              },
+                            }))
+                          }
                         >
-                          {clearSpeechApiKey ? "Keep saved key" : "Clear key"}
+                          {activeKeyDraft.clearApiKey ? "Keep saved key" : "Clear key"}
                         </Button>
                       )}
                     </div>
@@ -560,17 +677,17 @@ export function PreferencesDialog({
               {form.speech.provider !== "azure_mai" && form.speech.has_api_key && (
                 <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line pt-2.5 text-[12px] text-muted">
                   <span>
-                    {clearSpeechApiKey
-                      ? "The saved speech API key will be removed when you save."
+                    {clearAllSpeechKeys
+                      ? "Saved speech API keys will be removed when you save."
                       : "A speech API key is saved in ~/.mash/gui-preferences.json."}
                   </span>
                   <Button
                     type="button"
                     className="px-2.5 py-1 text-[12px]"
                     disabled={saving}
-                    onClick={() => setClearSpeechApiKey((v) => !v)}
+                    onClick={() => setClearAllSpeechKeys((v) => !v)}
                   >
-                    {clearSpeechApiKey ? "Keep saved key" : "Clear saved key"}
+                    {clearAllSpeechKeys ? "Keep saved keys" : "Clear saved keys"}
                   </Button>
                 </div>
               )}

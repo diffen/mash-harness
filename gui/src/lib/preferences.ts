@@ -6,7 +6,13 @@
 // local file link handler, the default search checkboxes, and speech-to-text
 // settings go to ~/.mash/gui-preferences.json: only the app uses them. See PROTOCOL.md 4.6.
 
-import { EMPTY_SPEECH_KEY_DRAFT, speechPreferenceChanges, type SpeechEnvironment, type SpeechKeyDraft } from "./speech.ts";
+import {
+  EMPTY_SPEECH_KEY_DRAFT,
+  speechPreferenceChanges,
+  type SpeechEnvironment,
+  type SpeechKeyDraft,
+  type SpeechProfileKeyDrafts,
+} from "./speech.ts";
 import { ALL_SEARCH_SOURCES, normalizeSearchSources, sameSources } from "./taskSearch.ts";
 import type { Defaults, DefaultsSavePatch, FileLinkHandler, Role, RoleChoice, Roles, TaskOutputMode } from "./types";
 
@@ -45,6 +51,7 @@ export function preferenceChanges(
   form: Defaults,
   speechKey: SpeechKeyDraft = EMPTY_SPEECH_KEY_DRAFT,
   speechEnv?: SpeechEnvironment,
+  speechProfileKeys?: SpeechProfileKeyDrafts,
 ): PreferenceChanges {
   const changes: DefaultsSavePatch = {};
   let error: string | null = null;
@@ -83,7 +90,7 @@ export function preferenceChanges(
   if (form.search_include_hidden !== saved.search_include_hidden) {
     changes.search_include_hidden = form.search_include_hidden;
   }
-  const speechResult = speechPreferenceChanges(saved.speech, form.speech, speechKey, speechEnv);
+  const speechResult = speechPreferenceChanges(saved.speech, form.speech, speechKey, speechEnv, speechProfileKeys);
   if (speechResult.error) {
     error ??= speechResult.error;
   } else if (speechResult.patch) {

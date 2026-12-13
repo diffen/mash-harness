@@ -5,7 +5,7 @@
 import { DesktopTransport, type DesktopMessage, type ExitInfo } from "./desktop";
 import { PendingCalls } from "./pending";
 import { Reporter, describeError, type Level } from "./logging";
-import type { FileLinkHandler, SpeechTranscribeResult } from "./types";
+import type { FileLinkHandler, SpeechStreamStartResult, SpeechTranscribeResult } from "./types";
 
 export type { ExitInfo };
 
@@ -299,4 +299,36 @@ export async function onSpeechError(listener: (event: SpeechErrorEvent) => void)
   if (!isTauri) return () => undefined;
   const { listen } = await import("@tauri-apps/api/event");
   return listen<SpeechErrorEvent>("speech://error", (e) => listener(e.payload));
+}
+
+export type BackendSpeechEvent =
+  | { kind: "partial"; stream_id: string; text: string; is_final: boolean }
+  | { kind: "error"; stream_id: string; error: string };
+
+export function onBackendSpeech(listener: (event: BackendSpeechEvent) => void): () => void {
+  return onNotification((method, params) => {
+    if (method !== "speech" || !params || typeof params !== "object") return;
+    const p = params as Record<string, unknown>;
+    if (p.kind === "partial" && typeof p.stream_id === "string" && typeof p.text === "string") {
+      listener({ kind: "partial", stream_id: p.stream_id, text: p.text, is_final: Boolean(p.is_final) });
+    } else if (p.kind === "error" && typeof p.stream_id === "string" && typeof p.error === "string") {
+      listener({ kind: "error", stream_id: p.stream_id, error: p.error });
+    }
+  });
+}
+
+export function startBackendSpeechStream(): Promise<SpeechStreamStartResult> {
+  return call<SpeechStreamStartResult>("speech.stream.start");
+}
+
+export function appendBackendSpeechStream(streamId: string, audioBase64: string): Promise<{ ok: boolean }> {
+  return call<{ ok: boolean }>("speech.stream.append", { stream_id: streamId, audio: audioBase64 });
+}
+
+export function stopBackendSpeechStream(streamId: string): Promise<SpeechTranscribeResult> {
+  return call<SpeechTranscribeResult>("speech.stream.stop", { stream_id: streamId });
+}
+
+export function cancelBackendSpeechStream(streamId?: string): Promise<{ ok: boolean }> {
+  return call<{ ok: boolean }>("speech.stream.cancel", streamId ? { stream_id: streamId } : {}).catch(() => ({ ok: false }));
 }

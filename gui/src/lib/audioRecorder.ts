@@ -1,11 +1,16 @@
-// Microphone recording via Web Audio API, encoded to 16 kHz mono 16-bit PCM WAV.
+// Microphone recording via Web Audio API:
+// - Full-audio mode: encodes 16 kHz mono 16-bit PCM WAV on Stop (for MAI-Transcribe-2.5).
+// - Live streaming mode: emits resampled mono 16-bit PCM chunks (e.g. 24 kHz)
+//   for MAI-Transcribe-2-Streaming while avoiding full-buffer retention.
 // Ensures only one recording runs at a time and releases the microphone immediately
 // when stopped or cancelled.
 
 import {
   MAX_RECORDING_SECONDS,
   TARGET_SAMPLE_RATE,
+  WAV_FADE_IN_MS,
   bytesToBase64,
+  encodePcm16Bytes,
   encodeWavPcm16,
   mergeFloat32Chunks,
   prepareSpeechPcm,
@@ -29,6 +34,12 @@ interface StartRecordingOptions {
   maxSeconds?: number;
   onAutoStop?: () => void;
   onPreempted?: () => void;
+  // Optional live PCM16 chunk callback (base64-encoded mono 16-bit little-endian PCM).
+  onPcmChunk?: (pcmBase64: string) => void;
+  // Set false when streaming chunks live so full audio is not retained in memory.
+  retainFullAudio?: boolean;
+  // Target sample rate for resampled PCM/WAV output (defaults to 16 kHz).
+  targetSampleRate?: number;
 }
 
 const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.userAgent);
@@ -37,6 +48,9 @@ const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(naviga
 const FIRST_FRAME_TIMEOUT_MS = 1500;
 // Capture a short tail after Stop is clicked so the final syllable is not cut off.
 const STOP_TAIL_FLUSH_MS = 120;
+// Emit live streaming chunks roughly every 100 ms.
+const STREAM_CHUNK_MS = 100;
+const STREAM_LEAD_SILENCE_MS = 100;
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -118,7 +132,16 @@ export async function startAudioRecording(options: StartRecordingOptions = {}): 
     throw new Error(describeMicrophoneError(err));
   }
 
+  const retainFullAudio = options.retainFullAudio ?? true;
+  const onPcmChunk = options.onPcmChunk;
+  const targetSampleRate = options.targetSampleRate ?? TARGET_SAMPLE_RATE;
+
   const chunks: Float32Array[] = [];
+  const streamPending: Float32Array[] = [];
+  let streamPendingSamples = 0;
+  let sentFirstStreamChunk = false;
+  let totalStreamedSamples = 0;
+
   let source: MediaStreamAudioSourceNode | null = null;
   let captureNode: AudioNode | null = null;
   let sinkGain: GainNode | null = null;
@@ -135,6 +158,39 @@ export async function startAudioRecording(options: StartRecordingOptions = {}): 
       resolveFirstFrame = null;
       done();
     }
+  };
+
+  const inputSampleRate = ctx.sampleRate || 48_000;
+  const streamBatchSamples = Math.max(256, Math.round((inputSampleRate * STREAM_CHUNK_MS) / 1000));
+
+  const flushStreamPending = (force: boolean) => {
+    if (!onPcmChunk || streamPendingSamples === 0) return;
+    if (!force && streamPendingSamples < streamBatchSamples) return;
+    const raw = mergeFloat32Chunks(streamPending);
+    streamPending.length = 0;
+    streamPendingSamples = 0;
+    let resampled = resampleMono(raw, inputSampleRate, targetSampleRate);
+    if (resampled.length === 0) return;
+    if (!sentFirstStreamChunk) {
+      sentFirstStreamChunk = true;
+      resampled = prepareSpeechPcm(resampled, targetSampleRate, STREAM_LEAD_SILENCE_MS, 0, WAV_FADE_IN_MS);
+    }
+    totalStreamedSamples += resampled.length;
+    const pcmBytes = encodePcm16Bytes(resampled);
+    onPcmChunk(bytesToBase64(pcmBytes));
+  };
+
+  const handleFrame = (frame: Float32Array) => {
+    if (closed || frame.length === 0) return;
+    if (retainFullAudio) {
+      chunks.push(frame);
+    }
+    if (onPcmChunk) {
+      streamPending.push(frame);
+      streamPendingSamples += frame.length;
+      flushStreamPending(false);
+    }
+    markFirstFrame();
   };
 
   const cleanup = () => {
@@ -173,6 +229,8 @@ export async function startAudioRecording(options: StartRecordingOptions = {}): 
 
   const cancel = () => {
     chunks.length = 0;
+    streamPending.length = 0;
+    streamPendingSamples = 0;
     cleanup();
   };
 
@@ -195,8 +253,7 @@ export async function startAudioRecording(options: StartRecordingOptions = {}): 
         });
         worklet.port.onmessage = (event: MessageEvent<Float32Array>) => {
           if (!closed && event.data instanceof Float32Array && event.data.length > 0) {
-            chunks.push(event.data);
-            markFirstFrame();
+            handleFrame(event.data);
           }
         };
         captureNode = worklet;
@@ -213,8 +270,7 @@ export async function startAudioRecording(options: StartRecordingOptions = {}): 
         if (closed) return;
         const channel = event.inputBuffer.getChannelData(0);
         if (channel && channel.length > 0) {
-          chunks.push(new Float32Array(channel));
-          markFirstFrame();
+          handleFrame(new Float32Array(channel));
         }
       };
       captureNode = processor;
@@ -225,7 +281,7 @@ export async function startAudioRecording(options: StartRecordingOptions = {}): 
     sinkGain.connect(ctx.destination);
 
     // Wait until the audio pipeline actually delivers its first live PCM frame
-    // (keeping every frame in `chunks`) so the UI never shows "Recording" early.
+    // so the UI never shows "Recording" early.
     await Promise.race([firstFrameReady, delay(FIRST_FRAME_TIMEOUT_MS)]);
   } catch (err) {
     cleanup();
@@ -240,28 +296,36 @@ export async function startAudioRecording(options: StartRecordingOptions = {}): 
     }, maxSeconds * 1000);
   }
 
-  const inputSampleRate = ctx.sampleRate || 48_000;
-
   return {
     async stop(): Promise<RecordedAudio> {
       if (!closed) {
         await delay(STOP_TAIL_FLUSH_MS);
       }
+      flushStreamPending(true);
       const captured = chunks.slice();
       chunks.length = 0;
       cleanup();
+      if (!retainFullAudio) {
+        return {
+          wavBase64: "",
+          mimeType: "audio/wav",
+          filename: "recording.wav",
+          durationSeconds: totalStreamedSamples / targetSampleRate,
+          sampleCount: totalStreamedSamples,
+        };
+      }
       const merged = mergeFloat32Chunks(captured);
       if (merged.length === 0) {
         throw new Error("No audio was recorded.");
       }
-      const resampled = resampleMono(merged, inputSampleRate, TARGET_SAMPLE_RATE);
-      const padded = prepareSpeechPcm(resampled, TARGET_SAMPLE_RATE);
-      const wavBytes = encodeWavPcm16(padded, TARGET_SAMPLE_RATE);
+      const resampled = resampleMono(merged, inputSampleRate, targetSampleRate);
+      const padded = prepareSpeechPcm(resampled, targetSampleRate);
+      const wavBytes = encodeWavPcm16(padded, targetSampleRate);
       return {
         wavBase64: bytesToBase64(wavBytes),
         mimeType: "audio/wav",
         filename: "recording.wav",
-        durationSeconds: resampled.length / TARGET_SAMPLE_RATE,
+        durationSeconds: resampled.length / targetSampleRate,
         sampleCount: padded.length,
       };
     },

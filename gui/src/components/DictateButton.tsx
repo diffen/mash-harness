@@ -1,13 +1,18 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { Loader2, Mic, Square, X } from "lucide-react";
 import {
+  appendBackendSpeechStream,
   call,
   cancelAppleSpeechStream,
+  cancelBackendSpeechStream,
   desktop,
+  onBackendSpeech,
   onSpeechError,
   onSpeechPartial,
   startAppleSpeechStream,
+  startBackendSpeechStream,
   stopAppleSpeechStream,
+  stopBackendSpeechStream,
 } from "../lib/backend";
 import { startAudioRecording, type AudioRecordingSession } from "../lib/audioRecorder";
 import {
@@ -19,6 +24,7 @@ import {
   formatRecordingDuration,
   insertTranscript,
   isSpeechConfigured,
+  isStreamingSpeechConfig,
   normalizeTranscript,
   recordingLimitSeconds,
   type StreamDraftState,
@@ -60,6 +66,9 @@ export function DictateButton({
 
   const sessionRef = useRef<AudioRecordingSession | null>(null);
   const streamSessionIdRef = useRef<number | null>(null);
+  const backendStreamIdRef = useRef<string | null>(null);
+  const backendOpenIdRef = useRef<string | null>(null);
+  const backendAppendChainRef = useRef<Promise<void>>(Promise.resolve());
   const streamDraftRef = useRef<StreamDraftState | null>(null);
   const streamTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const streamUnlistenRef = useRef<(() => void)[]>([]);
@@ -148,6 +157,13 @@ export function DictateButton({
       void cancelAppleSpeechStream(streamId);
     }
 
+    const backendStreamId = backendStreamIdRef.current ?? backendOpenIdRef.current;
+    backendStreamIdRef.current = null;
+    backendOpenIdRef.current = null;
+    if (backendStreamId !== null) {
+      void cancelBackendSpeechStream(backendStreamId);
+    }
+
     const draft = streamDraftRef.current;
     streamDraftRef.current = null;
     if (draft && latestRef.current.value === draft.lastAppliedText && draft.lastAppliedText !== draft.baseText) {
@@ -179,6 +195,11 @@ export function DictateButton({
       if (streamId !== null) {
         void cancelAppleSpeechStream(streamId);
       }
+      const backendStreamId = backendStreamIdRef.current;
+      backendStreamIdRef.current = null;
+      if (backendStreamId !== null) {
+        void cancelBackendSpeechStream(backendStreamId);
+      }
       streamDraftRef.current = null;
     };
   }, [clearStreamListeners]);
@@ -206,8 +227,9 @@ export function DictateButton({
   const stopAndTranscribe = useCallback(
     async (autoStopped = false) => {
       const streamId = streamSessionIdRef.current;
+      const backendStreamId = backendStreamIdRef.current;
       const session = sessionRef.current;
-      if (streamId === null && !session) return;
+      if (streamId === null && backendStreamId === null && !session) return;
 
       if (activeDictationCancel === cancelRef.current) {
         activeDictationCancel = null;
@@ -215,6 +237,7 @@ export function DictateButton({
       clearStreamListeners();
       sessionRef.current = null;
       streamSessionIdRef.current = null;
+      backendStreamIdRef.current = null;
 
       const draft = streamDraftRef.current;
       streamDraftRef.current = null;
@@ -225,6 +248,16 @@ export function DictateButton({
         let result: SpeechTranscribeResult;
         if (streamId !== null) {
           result = await stopAppleSpeechStream(streamId);
+        } else if (backendStreamId !== null) {
+          if (session) {
+            await session.stop();
+          }
+          await backendAppendChainRef.current.catch(() => undefined);
+          if (backendOpenIdRef.current === backendStreamId) {
+            backendOpenIdRef.current = null;
+          }
+          if (!mountedRef.current || requestSeqRef.current !== seq) return;
+          result = await stopBackendSpeechStream(backendStreamId);
         } else {
           const recorded = await session!.stop();
           if (!mountedRef.current || requestSeqRef.current !== seq) return;
@@ -310,7 +343,8 @@ export function DictateButton({
       prevCancel();
     }
 
-    const provider = useStore.getState().defaults?.speech.provider ?? "none";
+    const speechConfig = useStore.getState().defaults?.speech;
+    const provider = speechConfig?.provider ?? "none";
     providerRef.current = provider;
     const el = inputRef.current;
     const singleLine = el instanceof HTMLInputElement;
@@ -390,6 +424,106 @@ export function DictateButton({
         if (!mountedRef.current || requestSeqRef.current !== seq) return;
         setPhase("idle");
         setToast((err as Error).message || "Cannot start Apple Speech Recognition.");
+      }
+      return;
+    }
+
+    if (isStreamingSpeechConfig(speechConfig)) {
+      streamDraftRef.current = createStreamDraft(latestRef.current.value, start, end, singleLine);
+      backendAppendChainRef.current = Promise.resolve();
+      let openedStreamId: string | null = null;
+      const unlistenBackend = onBackendSpeech((event) => {
+        if (!openedStreamId || event.stream_id !== openedStreamId) return;
+        if (!mountedRef.current || requestSeqRef.current !== seq) return;
+        if (event.kind === "partial") {
+          const draft = streamDraftRef.current;
+          if (draft) {
+            const applied = applyStreamPartial(draft, latestRef.current.value, event.text);
+            if (applied) {
+              streamDraftRef.current = applied.draft;
+              pendingCaretRef.current = applied.caret;
+              latestRef.current = { ...latestRef.current, value: applied.text };
+              latestRef.current.onChange(applied.text);
+            }
+          }
+        } else if (event.kind === "error") {
+          clearStreamListeners();
+          const sess = sessionRef.current;
+          sessionRef.current = null;
+          sess?.cancel();
+          backendStreamIdRef.current = null;
+          backendOpenIdRef.current = null;
+          streamDraftRef.current = null;
+          if (activeDictationCancel === cancelRef.current) {
+            activeDictationCancel = null;
+          }
+          setPhase("idle");
+          setToast(event.error || "Live speech transcription failed.");
+        }
+      });
+      streamUnlistenRef.current = [unlistenBackend];
+
+      try {
+        const started = await startBackendSpeechStream();
+        if (!mountedRef.current || requestSeqRef.current !== seq) {
+          clearStreamListeners();
+          void cancelBackendSpeechStream(started.stream_id);
+          return;
+        }
+        openedStreamId = started.stream_id;
+        backendStreamIdRef.current = started.stream_id;
+        backendOpenIdRef.current = started.stream_id;
+
+        const maxSeconds = recordingLimitSeconds(provider);
+        maxSecondsRef.current = maxSeconds;
+        const activeId = started.stream_id;
+        const session = await startAudioRecording({
+          maxSeconds,
+          retainFullAudio: false,
+          targetSampleRate: started.sample_rate,
+          onPcmChunk: (pcmBase64) => {
+            if (backendOpenIdRef.current !== activeId) return;
+            backendAppendChainRef.current = backendAppendChainRef.current
+              .then(async () => {
+                if (backendOpenIdRef.current !== activeId) return;
+                await appendBackendSpeechStream(activeId, pcmBase64);
+              })
+              .catch(() => undefined);
+          },
+          onAutoStop: () => {
+            void stopAndTranscribe(true);
+          },
+          onPreempted: () => {
+            if (mountedRef.current) {
+              sessionRef.current = null;
+              setPhase("idle");
+            }
+          },
+        });
+        if (!mountedRef.current || requestSeqRef.current !== seq) {
+          session.cancel();
+          clearStreamListeners();
+          backendStreamIdRef.current = null;
+          backendOpenIdRef.current = null;
+          void cancelBackendSpeechStream(activeId);
+          return;
+        }
+        sessionRef.current = session;
+        setPhase("recording");
+      } catch (err) {
+        clearStreamListeners();
+        if (openedStreamId) {
+          backendStreamIdRef.current = null;
+          backendOpenIdRef.current = null;
+          void cancelBackendSpeechStream(openedStreamId);
+        }
+        streamDraftRef.current = null;
+        if (activeDictationCancel === cancelRef.current) {
+          activeDictationCancel = null;
+        }
+        if (!mountedRef.current || requestSeqRef.current !== seq) return;
+        setPhase("idle");
+        setToast((err as Error).message || "Cannot start live speech transcription.");
       }
       return;
     }

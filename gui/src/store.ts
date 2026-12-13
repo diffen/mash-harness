@@ -61,7 +61,7 @@ export { conversationState };
 export type { Entry };
 
 // The `mash serve` protocol version that this app supports (PROTOCOL.md).
-export const PROTOCOL_VERSION = 6;
+export const PROTOCOL_VERSION = 7;
 
 export interface ConversationView {
   summary: Summary;
@@ -808,12 +808,17 @@ export const useStore = create<State>((set, get) => ({
           const { speech: speechPatch, ...rest } = values;
           const nextSpeech = speechPatch
             ? {
+                ...s.defaults.speech,
                 provider: speechPatch.provider ?? s.defaults.speech.provider,
                 endpoint: speechPatch.endpoint !== undefined ? speechPatch.endpoint : s.defaults.speech.endpoint,
                 model:
                   (speechPatch.provider ?? s.defaults.speech.provider) === "azure_mai"
                     ? (speechPatch.model ?? s.defaults.speech.model)
                     : null,
+                deployment:
+                  (speechPatch.provider ?? s.defaults.speech.provider) === "azure_mai"
+                    ? (speechPatch.deployment ?? s.defaults.speech.deployment ?? "")
+                    : "",
                 has_api_key: speechPatch.api_key !== undefined ? Boolean(speechPatch.api_key.trim()) : s.defaults.speech.has_api_key,
               }
             : s.defaults.speech;

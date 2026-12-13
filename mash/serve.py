@@ -14,13 +14,20 @@ import subprocess
 import sys
 import threading
 import traceback
+import uuid
 from pathlib import Path
 
 from . import __version__
 from .config import config_path, positive, probe, read_config, save_defaults, settings
 from .attachments import AttachmentError, discard_copies, stage_attachments
 from .file_search import find_files
-from .speech import SpeechError, merge_speech_preferences, public_speech_preferences, transcribe_audio
+from .speech import (
+    SpeechError,
+    merge_speech_preferences,
+    public_speech_preferences,
+    start_speech_stream,
+    transcribe_audio,
+)
 from .task_search import ALL_SOURCES, DEFAULT_LIMIT, DEFAULT_SOURCES, MAX_LIMIT, search_project_tasks
 from .state import Conversation, atomic_write, list_conversations
 from .gui_worker import JOURNAL, gui_providers, read_gui_settings, summary
@@ -28,7 +35,7 @@ from .output import Output, run_and_exit
 from .ui import safe_text
 from .usage import provider_usage
 
-PROTOCOL_VERSION = 6
+PROTOCOL_VERSION = 7
 # Commands of a chat (a conversation without a reviewer). See PROTOCOL.md 4.2.2.
 CHAT_COMMANDS = {"message", "add_reviewer", "reinstate_review", "set_role", "reset_session", "yolo"}
 
@@ -264,6 +271,8 @@ class Server:
         self.versions_lock = threading.Lock()
         # Methods run on separate threads. See projects_locked().
         self.projects_lock = threading.Lock()
+        self.speech_streams = {}
+        self.speech_streams_lock = threading.Lock()
 
     @contextlib.contextmanager
     def projects_locked(self):
@@ -369,7 +378,7 @@ class Server:
     def m_hello(self, params):
         return {"protocol": PROTOCOL_VERSION, "version": __version__, "state_dir": str(self.state_dir),
                 "config_path": str(config_path()), "providers": list(gui_providers()), "home": str(Path.home()),
-                "features": {"chat": True, "task_chat": True, "attachments": True, "pinned_projects": True, "speech": True}}
+                "features": {"chat": True, "task_chat": True, "attachments": True, "pinned_projects": True, "speech": True, "speech_stream": True}}
 
     def read_preferences(self):
         """Return the GUI preferences. A missing or damaged file gives the defaults."""
@@ -528,6 +537,85 @@ class Server:
             )
         except SpeechError as exc:
             raise RpcError(str(exc)) from None
+
+    def _cancel_all_speech_streams(self):
+        with self.speech_streams_lock:
+            streams = list(self.speech_streams.values())
+            self.speech_streams.clear()
+        for stream in streams:
+            try:
+                stream.cancel()
+            except Exception:
+                pass
+
+    def m_speech_stream_start(self, params):
+        self._cancel_all_speech_streams()
+        preferences = self.read_preferences()
+        stream_id = uuid.uuid4().hex
+
+        def on_partial(text):
+            self.notify("speech", {"kind": "partial", "stream_id": stream_id, "text": text, "is_final": False})
+
+        def on_error(error):
+            with self.speech_streams_lock:
+                self.speech_streams.pop(stream_id, None)
+            self.notify("speech", {"kind": "error", "stream_id": stream_id, "error": error})
+
+        try:
+            stream, info = start_speech_stream(
+                preferences.get("speech"),
+                on_partial=on_partial,
+                on_error=on_error,
+            )
+        except SpeechError as exc:
+            raise RpcError(str(exc)) from None
+
+        with self.speech_streams_lock:
+            self.speech_streams[stream_id] = stream
+        return {"stream_id": stream_id, **info}
+
+    def m_speech_stream_append(self, params):
+        stream_id = params.get("stream_id")
+        if not isinstance(stream_id, str) or not stream_id:
+            raise RpcError("A valid stream_id is required.")
+        with self.speech_streams_lock:
+            stream = self.speech_streams.get(stream_id)
+        if stream is None:
+            raise RpcError("No active speech stream matches that stream_id.")
+        try:
+            stream.append_audio(params.get("audio"))
+        except SpeechError as exc:
+            raise RpcError(str(exc)) from None
+        return {"ok": True}
+
+    def m_speech_stream_stop(self, params):
+        stream_id = params.get("stream_id")
+        if not isinstance(stream_id, str) or not stream_id:
+            raise RpcError("A valid stream_id is required.")
+        with self.speech_streams_lock:
+            stream = self.speech_streams.pop(stream_id, None)
+        if stream is None:
+            raise RpcError("No active speech stream matches that stream_id.")
+        try:
+            return stream.stop()
+        except SpeechError as exc:
+            raise RpcError(str(exc)) from None
+
+    def m_speech_stream_cancel(self, params):
+        stream_id = params.get("stream_id")
+        if stream_id is None:
+            self._cancel_all_speech_streams()
+            return {"ok": True}
+        if not isinstance(stream_id, str) or not stream_id:
+            raise RpcError("A valid stream_id is required.")
+        with self.speech_streams_lock:
+            stream = self.speech_streams.pop(stream_id, None)
+        if stream is not None:
+            try:
+                stream.cancel()
+            except Exception:
+                pass
+        return {"ok": True}
 
     def m_providers_probe(self, params):
         results = {}
@@ -1064,6 +1152,7 @@ class Server:
                 break
             # Requests can take time (provider checks, model lists). Run each one separately.
             threading.Thread(target=self.dispatch, args=(msg,), daemon=True).start()
+        self._cancel_all_speech_streams()
         with self.workers_lock:
             workers = list(self.workers.values())
         for worker in workers:
