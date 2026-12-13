@@ -16,6 +16,7 @@ use tauri::webview::{NewWindowResponse, WebviewWindowBuilder};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, Runtime, State, Url};
 
 mod log;
+mod speech;
 
 #[derive(Default)]
 struct Backend {
@@ -663,6 +664,31 @@ async fn open_local_file(path: String, handler: String, line: Option<u32>, colum
         .map_err(|e| format!("Cannot open the file: {e}"))?
 }
 
+#[tauri::command]
+async fn start_apple_speech_stream(
+    app: AppHandle,
+    session_id: u64,
+) -> Result<speech::AppleSpeechStreamStart, String> {
+    tauri::async_runtime::spawn_blocking(move || speech::start_apple_speech_stream(app, session_id))
+        .await
+        .map_err(|e| format!("Apple Speech Recognition failed: {e}"))?
+}
+
+#[tauri::command]
+async fn stop_apple_speech_stream(session_id: u64) -> Result<speech::AppleSpeechResult, String> {
+    tauri::async_runtime::spawn_blocking(move || speech::stop_apple_speech_stream(session_id))
+        .await
+        .map_err(|e| format!("Apple Speech Recognition failed: {e}"))?
+}
+
+#[tauri::command]
+async fn cancel_apple_speech_stream(session_id: u64) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || speech::cancel_apple_speech_stream(session_id))
+        .await
+        .map_err(|e| format!("Apple Speech Recognition failed: {e}"))?;
+    Ok(())
+}
+
 /// The menu item that opens the preferences.
 const PREFERENCES_ID: &str = "preferences";
 
@@ -753,12 +779,16 @@ pub fn run() {
             logs_read,
             logs_reveal,
             open_external_url,
-            open_local_file
+            open_local_file,
+            start_apple_speech_stream,
+            stop_apple_speech_stream,
+            cancel_apple_speech_stream
         ])
         .build(tauri::generate_context!())
         .expect("error while building the mash app")
         .run(|app, event| {
             if let RunEvent::Exit = event {
+                speech::cancel_apple_speech_stream(0);
                 // Let mash stop the agent sessions and save state before the app exits.
                 stop_backend(&app.state::<Shared>(), Duration::from_secs(20), "the app quits");
                 log::write("app", &format!("Quit (pid {}).", std::process::id()));

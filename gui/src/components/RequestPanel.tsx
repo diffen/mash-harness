@@ -1,9 +1,10 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { ShieldQuestion, MessageCircleQuestion, Square } from "lucide-react";
 import { call } from "../lib/backend";
 import { useStore } from "../store";
 import { parseRaw, rawAnswer, type Answer } from "../lib/answers";
 import type { QuestionItem, RequestEvent, Role } from "../lib/types";
+import { DictateButton } from "./DictateButton";
 import { Button, roleName } from "./ui";
 
 const NEGATIVE = /\b(deny|reject|decline|cancel|abort|no)\b/i;
@@ -45,9 +46,26 @@ function Frame({ role, icon, title, children, actions }: FrameProps) {
   );
 }
 
-function QuestionField({ item, index, value, onChange, form }: { item: QuestionItem; index: number; value: Answer; onChange: (a: Answer) => void; form: boolean }) {
+function QuestionField({
+  item,
+  index,
+  value,
+  onChange,
+  form,
+  disabled,
+  onDictatingChange,
+}: {
+  item: QuestionItem;
+  index: number;
+  value: Answer;
+  onChange: (a: Answer) => void;
+  form: boolean;
+  disabled?: boolean;
+  onDictatingChange?: (busy: boolean) => void;
+}) {
   const freeText = form ? item.other || item.options.length === 0 : true;
   const name = `q-${index}`;
+  const textInput = useRef<HTMLInputElement>(null);
   return (
     <fieldset className="mb-4">
       {item.header && <legend className="mb-0.5 text-[12px] font-medium text-muted">{item.header}</legend>}
@@ -73,12 +91,23 @@ function QuestionField({ item, index, value, onChange, form }: { item: QuestionI
         })}
       </div>
       {freeText && (
-        <input
-          className="mt-2 w-full rounded-md border border-line bg-panel px-3 py-2"
-          placeholder={item.options.length ? (item.other_adds && item.multi ? "Add your own answer" : "Or type your own answer") : "Type your answer"}
-          value={value.text}
-          onChange={(e) => onChange({ selected: e.target.value && !item.multi ? [] : value.selected, text: e.target.value })}
-        />
+        <div className="mt-2 flex items-center gap-1.5">
+          <input
+            ref={textInput}
+            className="min-w-0 flex-1 rounded-md border border-line bg-panel px-3 py-2"
+            placeholder={item.options.length ? (item.other_adds && item.multi ? "Add your own answer" : "Or type your own answer") : "Type your answer"}
+            value={value.text}
+            disabled={disabled}
+            onChange={(e) => onChange({ selected: e.target.value && !item.multi ? [] : value.selected, text: e.target.value })}
+          />
+          <DictateButton
+            inputRef={textInput}
+            value={value.text}
+            disabled={disabled}
+            onBusyChange={onDictatingChange}
+            onChange={(nextText) => onChange({ selected: nextText && !item.multi ? [] : value.selected, text: nextText })}
+          />
+        </div>
       )}
       {item.error && <p className="mt-1 text-[13px] text-block">{item.error}</p>}
     </fieldset>
@@ -94,6 +123,10 @@ export function RequestPanel({ conversation, request, findingsControl, onStop }:
   const { send, sending } = useAnswer(conversation, request);
   const [answers, setAnswers] = useState<Answer[]>([]);
   const [text, setText] = useState("");
+  const [dictatingCount, setDictatingCount] = useState(0);
+  const askInput = useRef<HTMLInputElement>(null);
+  const onDictatingChange = (busy: boolean) => setDictatingCount((n) => Math.max(0, n + (busy ? 1 : -1)));
+  const dictating = dictatingCount > 0;
 
   useEffect(() => {
     setText("");
@@ -147,13 +180,15 @@ export function RequestPanel({ conversation, request, findingsControl, onStop }:
                 item={item}
                 index={i}
                 form={request.form}
+                disabled={sending}
+                onDictatingChange={onDictatingChange}
                 value={answers[i]}
                 onChange={(a) => setAnswers(answers.map((old, j) => (j === i ? a : old)))}
               />
             ))}
         </div>
         <div className="flex gap-2">
-          <Button variant="role" disabled={sending || !complete} onClick={submit}>
+          <Button variant="role" disabled={sending || dictating || !complete} onClick={submit}>
             Send answers
           </Button>
           {request.form && (
@@ -194,14 +229,23 @@ export function RequestPanel({ conversation, request, findingsControl, onStop }:
   return (
     <Frame role={null} icon={<MessageCircleQuestion size={18} />} title={request.prompt.replace(/[:>\s]+$/, "") || "Enter a value"} actions={actions}>
       <form
-        className="flex gap-2"
+        className="flex items-center gap-2"
         onSubmit={(e) => {
           e.preventDefault();
+          if (sending || dictating) return;
           send({ text });
         }}
       >
-        <input autoFocus className="flex-1 rounded-md border border-line bg-panel px-3 py-2" value={text} onChange={(e) => setText(e.target.value)} />
-        <Button type="submit" variant="primary" disabled={sending}>
+        <input
+          ref={askInput}
+          autoFocus
+          disabled={sending}
+          className="min-w-0 flex-1 rounded-md border border-line bg-panel px-3 py-2"
+          value={text}
+          onChange={(e) => setText(e.target.value)}
+        />
+        <DictateButton inputRef={askInput} value={text} onChange={setText} disabled={sending} onBusyChange={onDictatingChange} />
+        <Button type="submit" variant="primary" disabled={sending || dictating}>
           Send
         </Button>
       </form>

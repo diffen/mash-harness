@@ -5,6 +5,7 @@ import { isFilePaste, mergeAttachments, pastedName, removeAttachment } from "../
 import { fileMentionAt, fileMatchesQuery, insertFileMention, type FileMention } from "../lib/fileMentions";
 import { discardAttachmentCopies, useStore } from "../store";
 import { AttachmentChips, DropOverlay, stagePastedFiles, useFileDrop } from "./Attachments";
+import { DictateButton } from "./DictateButton";
 
 export interface TaskDescriptionHandle {
   // Focus the text box and put the caret at the end of the text.
@@ -74,13 +75,14 @@ export function TaskDescription({ workspace, value, onChange, onStart, readOnly,
   const latest = useRef({ attachments: attached, onAttachmentsChange });
   latest.current = { attachments: attached, onAttachmentsChange };
   const [adding, setAdding] = useState(0);
-  // Enter and Command-Enter do not send while a pasted file is not attached yet.
+  const [dictating, setDictating] = useState(false);
+  // Enter and Command-Enter do not send while pasted files or dictation are in progress.
   const start = () => {
-    if (adding === 0) onStart();
+    if (adding === 0 && !dictating) onStart();
   };
   const reportAdding = useRef(onAddingChange);
   reportAdding.current = onAddingChange;
-  const isAdding = adding > 0;
+  const isAdding = adding > 0 || dictating;
   // Also report false when the box unmounts during a write.
   useEffect(() => {
     if (!isAdding) return;
@@ -244,9 +246,7 @@ export function TaskDescription({ workspace, value, onChange, onStart, readOnly,
     <textarea
       id={id}
       ref={input}
-      className={attachable
-        ? `${TEXT_CLASS[variant]} composer-input min-w-0 flex-1 bg-transparent`
-        : `${TEXT_CLASS[variant]} ${FRAME_CLASS[variant]}`}
+      className={`${TEXT_CLASS[variant]} composer-input min-w-0 flex-1 bg-transparent`}
       rows={rows}
       placeholder={placeholder}
       value={value}
@@ -323,12 +323,37 @@ export function TaskDescription({ workspace, value, onChange, onStart, readOnly,
     <label htmlFor={id} className={variant === "compact" ? "sr-only" : "text-[12px] font-medium text-muted"}>{label}</label>
   );
 
+  const dictateButton = (
+    <DictateButton
+      inputRef={input}
+      value={value}
+      onChange={onChange}
+      disabled={readOnly}
+      variant={variant === "task" ? "labeled" : "icon"}
+      onBusyChange={setDictating}
+    />
+  );
+
   if (!attachable) {
     return (
       <div className="flex min-w-0 flex-col gap-1">
         {labelElement}
-        <div className="relative flex flex-col">
-          {textarea}
+        <div className={`relative flex flex-col ${FRAME_CLASS[variant]} has-[textarea:focus-visible]:outline-2 has-[textarea:focus-visible]:outline-offset-2 has-[textarea:focus-visible]:outline-impl`}>
+          {variant === "task" ? (
+            <>
+              {textarea}
+              <div className="flex items-center justify-end gap-2 px-2 pb-1.5">
+                {dictateButton}
+              </div>
+            </>
+          ) : (
+            <div className="flex min-w-0 items-stretch">
+              {textarea}
+              <div className="mb-1.5 mr-1.5 flex shrink-0 items-end self-end">
+                {dictateButton}
+              </div>
+            </div>
+          )}
           {fileList}
         </div>
       </div>
@@ -389,15 +414,21 @@ export function TaskDescription({ workspace, value, onChange, onStart, readOnly,
         {variant === "task" ? (
           <>
             {textarea}
-            <div className="flex items-center gap-2 px-2 pb-1.5">
+            <div className="flex flex-wrap items-center gap-2 px-2 pb-1.5">
               {attachButton}
               <span className="text-[12px] text-faint">or drop or paste files here</span>
+              <div className="ml-auto flex items-center gap-1">
+                {dictateButton}
+              </div>
             </div>
           </>
         ) : (
           <div className="flex min-w-0 items-stretch">
             {attachButton}
             {textarea}
+            <div className="mb-1.5 mr-1.5 flex shrink-0 items-end self-end">
+              {dictateButton}
+            </div>
           </div>
         )}
         {fileList}

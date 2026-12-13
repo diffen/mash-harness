@@ -17,6 +17,7 @@ import {
 import type { Project, SearchSnippet, Summary, TaskSearchHit, TaskSearchResponse, WorkerStatus } from "../lib/types";
 import { useStore } from "../store";
 import { IS_MAC } from "./PreferencesDialog";
+import { DictateButton } from "./DictateButton";
 import { StateMark, stateText } from "./Sidebar";
 import { Button } from "./ui";
 
@@ -277,8 +278,8 @@ export function SearchTasks({ project }: { project: Project }) {
             setSubmitCount((n) => n + 1);
           }}
         >
-          <div className="relative flex items-center">
-            <Search size={16} className="pointer-events-none absolute left-3.5 text-faint" aria-hidden />
+          <div className="flex items-center gap-1.5 rounded-lg border border-line bg-panel px-3 focus-within:border-impl">
+            <Search size={16} className="shrink-0 text-faint" aria-hidden />
             <input
               ref={inputRef}
               type="text"
@@ -286,7 +287,7 @@ export function SearchTasks({ project }: { project: Project }) {
               onChange={(e) => setSearchPrefs(project.path, { query: e.target.value })}
               placeholder='Search tasks and chats... (use "quotes" for exact phrases)'
               aria-label={`Search tasks in ${project.name}`}
-              className="w-full rounded-lg border border-line bg-panel py-2.5 pl-10 pr-10 text-[14px] text-ink placeholder:text-faint focus:border-impl focus:outline-none"
+              className="composer-input min-w-0 flex-1 bg-transparent py-2.5 text-[14px] text-ink placeholder:text-faint focus:outline-none"
             />
             {prefs.query && (
               <button
@@ -297,11 +298,16 @@ export function SearchTasks({ project }: { project: Project }) {
                   setSearchPrefs(project.path, { query: "" });
                   inputRef.current?.focus();
                 }}
-                className="absolute right-2.5 inline-flex h-6 w-6 items-center justify-center rounded-md text-faint hover:bg-sunk hover:text-ink"
+                className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-faint hover:bg-sunk hover:text-ink"
               >
-                <X size={14} />
+                <X size={14} aria-hidden />
               </button>
             )}
+            <DictateButton
+              inputRef={inputRef}
+              value={prefs.query}
+              onChange={(nextQuery) => setSearchPrefs(project.path, { query: nextQuery })}
+            />
           </div>
         </form>
 

@@ -1,13 +1,15 @@
 import { useEffect, useRef, useState } from "react";
-import { Play } from "lucide-react";
+import { Eye, EyeOff, Play } from "lucide-react";
 import { useStore } from "../store";
+import { desktop } from "../lib/backend";
 import { playCompletionChime, playInputChime } from "../lib/chime";
 import { reviewLimitFromInput } from "../lib/drafts";
 import { FILE_LINK_HANDLERS, fileLinkHandlerLabel } from "../lib/links";
 import { preferenceChanges } from "../lib/preferences";
+import { AZURE_MAI_MODEL, normalizeSpeechPreferences, speechProviderOptions } from "../lib/speech";
 import { ALL_SEARCH_SOURCES, DEFAULT_SEARCH_SOURCES, SEARCH_SOURCES, sameSources, toggleSearchSource } from "../lib/taskSearch";
 import { OUTPUT_MODE_PREFERENCE_LABELS, TASK_OUTPUT_MODES } from "../lib/timelineView";
-import { ROLES, type Defaults, type FileLinkHandler, type Role, type RoleChoice, type TaskOutputMode } from "../lib/types";
+import { ROLES, type Defaults, type FileLinkHandler, type Role, type RoleChoice, type SpeechProvider, type TaskOutputMode } from "../lib/types";
 import { focusSoon } from "../focus";
 import { AddRole, RolePicker } from "./RolePicker";
 import { Button, Field, Modal, Select, Toggle } from "./ui";
@@ -23,24 +25,40 @@ const DEFAULT_ROLE_LABELS: Record<Role, string> = {
 // Edit > Preferences: the defaults for new tasks, editor links, and search
 // screens. A draft keeps the values that the user changed in it, and follows
 // the defaults for the other values.
-export function PreferencesDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (v: boolean) => void }) {
+export function PreferencesDialog({
+  open,
+  onOpenChange,
+  initialSection = "general",
+}: {
+  open: boolean;
+  onOpenChange: (v: boolean) => void;
+  initialSection?: "general" | "speech" | null;
+}) {
   const defaults = useStore((s) => s.defaults);
   const home = useStore((s) => s.home);
   const project = useStore((s) => s.selection?.project ?? s.projects[0]?.path ?? null);
   const savePreferences = useStore((s) => s.savePreferences);
   const setToast = useStore((s) => s.setToast);
   const [form, setForm] = useState<Defaults | null>(null);
+  const [speechApiKey, setSpeechApiKey] = useState("");
+  const [clearSpeechApiKey, setClearSpeechApiKey] = useState(false);
+  const [showSpeechApiKey, setShowSpeechApiKey] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   // The default reviewer that the user removed in this dialog. "Add default reviewer" puts it back.
   const [removedReviewer, setRemovedReviewer] = useState<RoleChoice | null>(null);
   const addReviewerButton = useRef<HTMLButtonElement>(null);
   const reviewerProvider = useRef<HTMLSelectElement>(null);
+  const speechSection = useRef<HTMLElement>(null);
+  const speechProviderSelect = useRef<HTMLSelectElement>(null);
 
   // Each opening starts from the saved defaults.
   useEffect(() => {
     if (!open) return;
-    setForm(defaults);
+    setForm(defaults ? { ...defaults, speech: normalizeSpeechPreferences(defaults.speech) } : null);
+    setSpeechApiKey("");
+    setClearSpeechApiKey(false);
+    setShowSpeechApiKey(false);
     setError(null);
     setRemovedReviewer(null);
     // Only `open`: do not reset the form when the defaults change while the
@@ -49,13 +67,29 @@ export function PreferencesDialog({ open, onOpenChange }: { open: boolean; onOpe
 
   // The defaults can arrive after the dialog opened.
   useEffect(() => {
-    if (open && !form && defaults) setForm(defaults);
+    if (open && !form && defaults) {
+      setForm({ ...defaults, speech: normalizeSpeechPreferences(defaults.speech) });
+    }
   }, [open, form, defaults]);
+
+  // Scroll to and focus the speech section when opened from a dictation control.
+  useEffect(() => {
+    if (!open || !form || initialSection !== "speech") return;
+    const frame = window.requestAnimationFrame(() => {
+      speechSection.current?.scrollIntoView({ block: "start" });
+      speechProviderSelect.current?.focus();
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [open, !!form, initialSection]);
 
   // The model lists of a provider can depend on the folder. Use the open project.
   const workspace = project ?? home;
-  const result = form && defaults ? preferenceChanges(defaults, form) : null;
+  const speechEnv = { isMac: IS_MAC, isDesktop: desktop };
+  const result = form && defaults
+    ? preferenceChanges(defaults, form, { apiKey: speechApiKey, clearApiKey: clearSpeechApiKey }, speechEnv)
+    : null;
   const changed = !!result && Object.keys(result.changes).length > 0;
+  const providerOptions = form ? speechProviderOptions(speechEnv, form.speech.provider) : [];
 
   const save = async () => {
     if (!result || result.error || !changed) return;
@@ -376,8 +410,180 @@ export function PreferencesDialog({ open, onOpenChange }: { open: boolean; onOpe
             </div>
           </section>
 
+          <section ref={speechSection} aria-labelledby="pref-speech-heading" className="flex flex-col gap-3 border-t border-line pt-5">
+            <div className="flex flex-col gap-0.5">
+              <h3 id="pref-speech-heading" className="text-[14px] font-bold text-ink">
+                Speech-to-text preferences
+              </h3>
+              <p className="text-[12px] text-muted">
+                Configure speech-to-text dictation for input text boxes. Vosk and Faster-Whisper local models will be added in a future release.
+              </p>
+            </div>
+
+            <div className="flex flex-col gap-3 rounded-lg border border-line bg-panel p-3.5">
+              <Field label="Provider">
+                <Select
+                  ref={speechProviderSelect}
+                  className="max-w-xs"
+                  value={form.speech.provider}
+                  disabled={saving}
+                  onChange={(e) => {
+                    const provider = e.target.value as SpeechProvider;
+                    setForm({
+                      ...form,
+                      speech: {
+                        ...form.speech,
+                        provider,
+                        model: provider === "azure_mai" ? AZURE_MAI_MODEL : null,
+                      },
+                    });
+                  }}
+                >
+                  {providerOptions.map((option) => (
+                    <option key={option.id} value={option.id} disabled={!option.supported}>
+                      {option.label}
+                    </option>
+                  ))}
+                </Select>
+              </Field>
+
+              {form.speech.provider === "apple_speech" && (
+                <div className="flex flex-col gap-1 text-[12px] text-muted">
+                  <p>
+                    Streams live words as you speak using macOS built-in Apple Speech Recognition. No endpoint or API key is required. macOS asks for Speech Recognition and Microphone access before the first recording. When on-device recognition is not available for your Mac or language, macOS sends the audio to Apple for recognition and recordings are limited to 1 minute.
+                  </p>
+                  {(!IS_MAC || !desktop) && (
+                    <p className="text-wait">
+                      {!IS_MAC
+                        ? "Apple Speech is available only on macOS. Select another provider on this system."
+                        : "Apple Speech runs in the macOS desktop app and is unavailable in browser development mode."}
+                    </p>
+                  )}
+                </div>
+              )}
+
+              {form.speech.provider === "azure_mai" && (
+                <>
+                  <Field
+                    label="Model"
+                    hint="Azure Speech / MAI currently supports only the MAI-Transcribe-2.5 model."
+                  >
+                    <Select
+                      className="max-w-xs"
+                      value={AZURE_MAI_MODEL}
+                      disabled={saving}
+                      onChange={() =>
+                        setForm({
+                          ...form,
+                          speech: { ...form.speech, model: AZURE_MAI_MODEL },
+                        })
+                      }
+                    >
+                      <option value={AZURE_MAI_MODEL}>{AZURE_MAI_MODEL}</option>
+                    </Select>
+                  </Field>
+
+                  <Field
+                    label="Endpoint"
+                    hint="Enter your Azure Speech endpoint URL. Regional *.stt.speech.microsoft.com URLs are converted automatically."
+                  >
+                    <input
+                      type="url"
+                      autoComplete="off"
+                      spellCheck={false}
+                      placeholder="https://eastus.api.cognitive.microsoft.com"
+                      className="w-full rounded-md border border-line bg-panel px-2.5 py-1.5 font-mono text-[12px] text-ink disabled:opacity-50"
+                      value={form.speech.endpoint}
+                      disabled={saving}
+                      onChange={(e) =>
+                        setForm({
+                          ...form,
+                          speech: { ...form.speech, endpoint: e.target.value },
+                        })
+                      }
+                    />
+                  </Field>
+
+                  <Field
+                    label="API key"
+                    hint={
+                      form.speech.has_api_key && !clearSpeechApiKey && !speechApiKey
+                        ? "An API key is saved in ~/.mash/gui-preferences.json. Leave this field blank to keep it, or enter a new key to replace it."
+                        : "Saved with owner-only permissions in ~/.mash/gui-preferences.json."
+                    }
+                  >
+                    <div className="flex flex-wrap items-center gap-2">
+                      <input
+                        type={showSpeechApiKey ? "text" : "password"}
+                        autoComplete="off"
+                        spellCheck={false}
+                        placeholder={
+                          form.speech.has_api_key && !clearSpeechApiKey
+                            ? "Saved API key (leave blank to keep)"
+                            : "Enter your Azure Speech API key"
+                        }
+                        className="min-w-0 flex-1 rounded-md border border-line bg-panel px-2.5 py-1.5 font-mono text-[12px] text-ink disabled:opacity-50"
+                        value={speechApiKey}
+                        disabled={saving}
+                        onChange={(e) => {
+                          setSpeechApiKey(e.target.value);
+                          if (e.target.value) setClearSpeechApiKey(false);
+                        }}
+                      />
+                      {speechApiKey && (
+                        <Button
+                          type="button"
+                          className="px-2 py-1.5 text-[12px]"
+                          disabled={saving}
+                          aria-label={showSpeechApiKey ? "Hide API key" : "Show API key"}
+                          title={showSpeechApiKey ? "Hide API key" : "Show API key"}
+                          onClick={() => setShowSpeechApiKey((v) => !v)}
+                        >
+                          {showSpeechApiKey ? <EyeOff size={14} aria-hidden /> : <Eye size={14} aria-hidden />}
+                        </Button>
+                      )}
+                      {form.speech.has_api_key && !speechApiKey && (
+                        <Button
+                          type="button"
+                          className="px-2.5 py-1.5 text-[12px]"
+                          disabled={saving}
+                          onClick={() => setClearSpeechApiKey((v) => !v)}
+                        >
+                          {clearSpeechApiKey ? "Keep saved key" : "Clear key"}
+                        </Button>
+                      )}
+                    </div>
+                  </Field>
+                </>
+              )}
+
+              {form.speech.provider !== "azure_mai" && form.speech.has_api_key && (
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line pt-2.5 text-[12px] text-muted">
+                  <span>
+                    {clearSpeechApiKey
+                      ? "The saved speech API key will be removed when you save."
+                      : "A speech API key is saved in ~/.mash/gui-preferences.json."}
+                  </span>
+                  <Button
+                    type="button"
+                    className="px-2.5 py-1 text-[12px]"
+                    disabled={saving}
+                    onClick={() => setClearSpeechApiKey((v) => !v)}
+                  >
+                    {clearSpeechApiKey ? "Keep saved key" : "Clear saved key"}
+                  </Button>
+                </div>
+              )}
+              {IS_MAC && (
+                <p className="border-t border-line pt-2.5 text-[12px] text-faint">
+                  Tip: macOS system Dictation (Edit &gt; Start Dictation or your macOS Dictation shortcut) also works directly in every mash text box without configuring a provider.
+                </p>
+              )}
+            </div>
+          </section>
+
           <p className="text-[12px] text-faint">
-            Mash saves the default roles in ~/.mash/config.toml, as /save-defaults does. The mash terminal command also uses them. The review limit, the yolo choice, the chimes, the default task output, the local file link setting, and the search preferences apply only to this app.
+            Mash saves the default roles in ~/.mash/config.toml, as /save-defaults does. The mash terminal command also uses them. The review limit, the yolo choice, the chimes, the default task output, the local file link setting, the search preferences, and the speech-to-text preferences apply only to this app.
           </p>
 
           <div className="sticky -bottom-5 -mx-5 -mb-5 flex flex-col gap-2 border-t border-line bg-panel px-5 py-3">

@@ -271,6 +271,21 @@ export interface Catalog {
 
 export type FileLinkHandler = "finder" | "vscode" | "cursor" | "zed" | "windsurf" | "sublime" | "copy";
 export type TaskOutputMode = "focused" | "compact" | "verbose";
+export type SpeechProvider = "none" | "apple_speech" | "azure_mai";
+
+export interface SpeechPreferences {
+  provider: SpeechProvider;
+  endpoint: string;
+  model: string | null;
+  has_api_key: boolean;
+}
+
+export interface SpeechSavePatch {
+  provider?: SpeechProvider;
+  endpoint?: string;
+  model?: string | null;
+  api_key?: string;
+}
 
 export interface Defaults {
   roles: Roles;
@@ -282,6 +297,17 @@ export interface Defaults {
   task_output_mode: TaskOutputMode;
   search_sources: SearchSource[];
   search_include_hidden: boolean;
+  speech: SpeechPreferences;
+}
+
+export interface DefaultsSavePatch extends Omit<Partial<Defaults>, "speech"> {
+  speech?: SpeechSavePatch;
+}
+
+export interface SpeechTranscribeResult {
+  text: string;
+  provider: SpeechProvider;
+  model: string;
 }
 
 export type SearchSource =

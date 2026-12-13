@@ -98,9 +98,12 @@ export default function App() {
   const backendError = useStore((s) => s.backendError);
   const projects = useStore((s) => s.projects);
   const selection = useStore((s) => s.selection);
+  const preferencesOpen = useStore((s) => s.preferencesOpen);
+  const preferencesSection = useStore((s) => s.preferencesSection);
+  const openPreferences = useStore((s) => s.openPreferences);
+  const closePreferences = useStore((s) => s.closePreferences);
   const [providersOpen, setProvidersOpen] = useState(false);
   const [logsOpen, setLogsOpen] = useState(false);
-  const [preferencesOpen, setPreferencesOpen] = useState(false);
   useWaitingTitle();
 
   useEffect(() => {
@@ -112,14 +115,14 @@ export default function App() {
   useEffect(() => {
     let live = true;
     let unlisten: (() => void) | undefined;
-    onMenu("preferences", () => setPreferencesOpen(true)).then(
+    onMenu("preferences", () => openPreferences("general")).then(
       (remove) => (live ? (unlisten = remove) : remove()),
       (e) => reportError(e, "Cannot listen for the Preferences menu item."),
     );
     const onKey = (e: KeyboardEvent) => {
       if (isPreferencesShortcut(e, IS_MAC)) {
         e.preventDefault();
-        setPreferencesOpen(true);
+        openPreferences("general");
       } else if (isSearchShortcut(e, IS_MAC)) {
         const s = useStore.getState();
         const target = s.selection?.project ?? s.projects[0]?.path;
@@ -177,9 +180,13 @@ export default function App() {
 
   return (
     <div className="flex h-full">
-      <Sidebar onPreferences={() => setPreferencesOpen(true)} onProviders={() => setProvidersOpen(true)} onLogs={() => setLogsOpen(true)} />
+      <Sidebar onPreferences={() => openPreferences("general")} onProviders={() => setProvidersOpen(true)} onLogs={() => setLogsOpen(true)} />
       <main className="min-w-0 flex-1 bg-base">{main}</main>
-      <PreferencesDialog open={preferencesOpen} onOpenChange={setPreferencesOpen} />
+      <PreferencesDialog
+        open={preferencesOpen}
+        onOpenChange={(v) => (v ? openPreferences("general") : closePreferences())}
+        initialSection={preferencesSection}
+      />
       <ProvidersDialog open={providersOpen} onOpenChange={setProvidersOpen} />
       <LogsDialog open={logsOpen} onOpenChange={setLogsOpen} />
       <Toast />

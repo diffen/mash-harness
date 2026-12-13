@@ -3,11 +3,12 @@
 //
 // The roles go to ~/.mash/config.toml, as /save-defaults saves them. The CLI
 // also reads them. The review limit, the yolo choice, the chime settings, the
-// local file link handler, and the default search checkboxes go to
-// ~/.mash/gui-preferences.json: only the app uses them. See PROTOCOL.md 4.6.
+// local file link handler, the default search checkboxes, and speech-to-text
+// settings go to ~/.mash/gui-preferences.json: only the app uses them. See PROTOCOL.md 4.6.
 
+import { EMPTY_SPEECH_KEY_DRAFT, speechPreferenceChanges, type SpeechEnvironment, type SpeechKeyDraft } from "./speech.ts";
 import { ALL_SEARCH_SOURCES, normalizeSearchSources, sameSources } from "./taskSearch.ts";
-import type { Defaults, FileLinkHandler, Role, RoleChoice, Roles, TaskOutputMode } from "./types";
+import type { Defaults, DefaultsSavePatch, FileLinkHandler, Role, RoleChoice, Roles, TaskOutputMode } from "./types";
 
 const ROLE_NAMES: readonly Role[] = ["implementer", "reviewer"];
 const KEYS = ["provider", "model", "effort"] as const;
@@ -31,7 +32,7 @@ function cleanChoice(choice: RoleChoice): RoleChoice {
 
 export interface PreferenceChanges {
   // Only the values that are different from the saved defaults.
-  changes: Partial<Defaults>;
+  changes: DefaultsSavePatch;
   // Why the changes cannot be saved, or null.
   error: string | null;
 }
@@ -39,8 +40,13 @@ export interface PreferenceChanges {
 // The values to send to `defaults.save`. The roles are saved together, and only
 // when each role has a provider (the same rule as /save-defaults). The reviewer
 // can also be null: then new conversations are chats.
-export function preferenceChanges(saved: Defaults, form: Defaults): PreferenceChanges {
-  const changes: Partial<Defaults> = {};
+export function preferenceChanges(
+  saved: Defaults,
+  form: Defaults,
+  speechKey: SpeechKeyDraft = EMPTY_SPEECH_KEY_DRAFT,
+  speechEnv?: SpeechEnvironment,
+): PreferenceChanges {
+  const changes: DefaultsSavePatch = {};
   let error: string | null = null;
   if (!sameRoles(form.roles, saved.roles)) {
     const { implementer, reviewer } = form.roles;
@@ -76,6 +82,12 @@ export function preferenceChanges(saved: Defaults, form: Defaults): PreferenceCh
   }
   if (form.search_include_hidden !== saved.search_include_hidden) {
     changes.search_include_hidden = form.search_include_hidden;
+  }
+  const speechResult = speechPreferenceChanges(saved.speech, form.speech, speechKey, speechEnv);
+  if (speechResult.error) {
+    error ??= speechResult.error;
+  } else if (speechResult.patch) {
+    changes.speech = speechResult.patch;
   }
   return { changes, error };
 }

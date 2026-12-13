@@ -42,6 +42,7 @@ import type {
   ChatTurn,
   Conversion,
   Defaults,
+  DefaultsSavePatch,
   Detail,
   EffortOptions,
   MashEvent,
@@ -60,7 +61,7 @@ export { conversationState };
 export type { Entry };
 
 // The `mash serve` protocol version that this app supports (PROTOCOL.md).
-export const PROTOCOL_VERSION = 5;
+export const PROTOCOL_VERSION = 6;
 
 export interface ConversationView {
   summary: Summary;
@@ -159,6 +160,9 @@ export interface State {
   starts: Record<string, StartState>; // by draft ID
   // The latest discard that the user can undo.
   undo: UndoDiscard | null;
+  // Preferences dialog visibility and optional target section to scroll into view.
+  preferencesOpen: boolean;
+  preferencesSection: "general" | "speech" | null;
 
   init(): Promise<void>;
   restart(): Promise<void>;
@@ -190,7 +194,9 @@ export interface State {
   probeProviders(): Promise<ProbeResult[]>;
   fetchProviderUsage(): Promise<ProviderUsage[] | null>;
   fetchProviderUsageFor(provider: string, options?: FetchUsageOptions): Promise<ProviderUsage | null>;
-  savePreferences(values: Partial<Defaults>): Promise<void>;
+  savePreferences(values: DefaultsSavePatch): Promise<void>;
+  openPreferences(section?: "general" | "speech"): void;
+  closePreferences(): void;
   catalog(provider: string, workspace: string): Promise<Catalog>;
   effortOptions(provider: string, workspace: string, model: string | null): Promise<EffortOptions>;
   setSidebarOpen(open: boolean): void;
@@ -323,6 +329,8 @@ export const useStore = create<State>((set, get) => ({
   draftSaveError: null,
   starts: {},
   undo: null,
+  preferencesOpen: false,
+  preferencesSection: null,
 
   async init() {
     try {
@@ -788,14 +796,39 @@ export const useStore = create<State>((set, get) => ({
   async savePreferences(values) {
     let saved = false;
     try {
-      await call("defaults.save", values);
+      await call("defaults.save", values as Record<string, unknown>);
       saved = true;
     } finally {
       const defaults = await call<Defaults>("defaults.get").catch(() => null);
       if (defaults) set({ defaults });
       // The dialog saves only after it read the defaults, so they exist here.
-      else if (saved) set((s) => (s.defaults ? { defaults: { ...s.defaults, ...values } } : {}));
+      else if (saved) {
+        set((s) => {
+          if (!s.defaults) return {};
+          const { speech: speechPatch, ...rest } = values;
+          const nextSpeech = speechPatch
+            ? {
+                provider: speechPatch.provider ?? s.defaults.speech.provider,
+                endpoint: speechPatch.endpoint !== undefined ? speechPatch.endpoint : s.defaults.speech.endpoint,
+                model:
+                  (speechPatch.provider ?? s.defaults.speech.provider) === "azure_mai"
+                    ? (speechPatch.model ?? s.defaults.speech.model)
+                    : null,
+                has_api_key: speechPatch.api_key !== undefined ? Boolean(speechPatch.api_key.trim()) : s.defaults.speech.has_api_key,
+              }
+            : s.defaults.speech;
+          return { defaults: { ...s.defaults, ...rest, speech: nextSpeech } };
+        });
+      }
     }
+  },
+
+  openPreferences(section = "general") {
+    set({ preferencesOpen: true, preferencesSection: section });
+  },
+
+  closePreferences() {
+    set({ preferencesOpen: false, preferencesSection: null });
   },
 
   catalog(provider, workspace) {

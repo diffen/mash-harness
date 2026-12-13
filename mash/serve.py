@@ -20,6 +20,7 @@ from . import __version__
 from .config import config_path, positive, probe, read_config, save_defaults, settings
 from .attachments import AttachmentError, discard_copies, stage_attachments
 from .file_search import find_files
+from .speech import SpeechError, merge_speech_preferences, public_speech_preferences, transcribe_audio
 from .task_search import ALL_SOURCES, DEFAULT_LIMIT, DEFAULT_SOURCES, MAX_LIMIT, search_project_tasks
 from .state import Conversation, atomic_write, list_conversations
 from .gui_worker import JOURNAL, gui_providers, read_gui_settings, summary
@@ -27,7 +28,7 @@ from .output import Output, run_and_exit
 from .ui import safe_text
 from .usage import provider_usage
 
-PROTOCOL_VERSION = 5
+PROTOCOL_VERSION = 6
 # Commands of a chat (a conversation without a reviewer). See PROTOCOL.md 4.2.2.
 CHAT_COMMANDS = {"message", "add_reviewer", "reinstate_review", "set_role", "reset_session", "yolo"}
 
@@ -368,7 +369,7 @@ class Server:
     def m_hello(self, params):
         return {"protocol": PROTOCOL_VERSION, "version": __version__, "state_dir": str(self.state_dir),
                 "config_path": str(config_path()), "providers": list(gui_providers()), "home": str(Path.home()),
-                "features": {"chat": True, "task_chat": True, "attachments": True, "pinned_projects": True}}
+                "features": {"chat": True, "task_chat": True, "attachments": True, "pinned_projects": True, "speech": True}}
 
     def read_preferences(self):
         """Return the GUI preferences. A missing or damaged file gives the defaults."""
@@ -415,10 +416,12 @@ class Server:
         search_include_hidden = preferences.get("search_include_hidden")
         if not isinstance(search_include_hidden, bool):
             search_include_hidden = True
+        speech = public_speech_preferences(preferences.get("speech"))
         return {"roles": d["roles"], "max_reviews": limit, "yolo": yolo, "completion_chime": chime,
                 "input_chime": input_chime, "file_link_handler": file_link_handler,
                 "task_output_mode": task_output_mode,
-                "search_sources": search_sources, "search_include_hidden": search_include_hidden}
+                "search_sources": search_sources, "search_include_hidden": search_include_hidden,
+                "speech": speech}
 
     def m_defaults_save(self, params):
         roles = None
@@ -484,23 +487,47 @@ class Server:
             if not isinstance(params["search_include_hidden"], bool):
                 raise RpcError("The search include hidden value must be true or false.")
             preferences["search_include_hidden"] = params["search_include_hidden"]
-        if roles is None and not preferences:
+        speech_patch = None
+        if "speech" in params:
+            speech_patch = params["speech"]
+            try:
+                merge_speech_preferences(self.read_preferences().get("speech"), speech_patch)
+            except SpeechError as exc:
+                raise RpcError(str(exc)) from None
+        if roles is None and not preferences and speech_patch is None:
             raise RpcError(
                 "Give roles, max_reviews, yolo, completion_chime, input_chime, file_link_handler, "
-                "task_output_mode, search_sources, or search_include_hidden."
+                "task_output_mode, search_sources, search_include_hidden, or speech."
             )
         # All values are valid before the first write. The two files cannot
         # change in one atomic operation, so write the configuration first.
         if roles is not None:
             save_defaults(roles)
-        if preferences:
+        if preferences or speech_patch is not None:
             with self.projects_locked():
                 saved = self.read_preferences()
                 saved.update(preferences)
+                if speech_patch is not None:
+                    try:
+                        saved["speech"] = merge_speech_preferences(saved.get("speech"), speech_patch)
+                    except SpeechError as exc:
+                        raise RpcError(str(exc)) from None
                 path = preferences_path()
                 path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
                 atomic_write(path, (json.dumps(saved, indent=2) + "\n").encode())
         return {"path": str(config_path()), "preferences_path": str(preferences_path())}
+
+    def m_speech_transcribe(self, params):
+        preferences = self.read_preferences()
+        try:
+            return transcribe_audio(
+                preferences.get("speech"),
+                audio_b64=params.get("audio"),
+                mime_type=params.get("mime_type"),
+                filename=params.get("filename"),
+            )
+        except SpeechError as exc:
+            raise RpcError(str(exc)) from None
 
     def m_providers_probe(self, params):
         results = {}

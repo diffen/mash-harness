@@ -5,7 +5,7 @@
 import { DesktopTransport, type DesktopMessage, type ExitInfo } from "./desktop";
 import { PendingCalls } from "./pending";
 import { Reporter, describeError, type Level } from "./logging";
-import type { FileLinkHandler } from "./types";
+import type { FileLinkHandler, SpeechTranscribeResult } from "./types";
 
 export type { ExitInfo };
 
@@ -253,4 +253,50 @@ export async function openLocalFile(
   return tauriInvoke<OpenLocalResult>("open_local_file", { path, handler, line, column }).catch((e) => {
     throw failure(e);
   });
+}
+
+export interface AppleSpeechStreamStart {
+  on_device: boolean;
+}
+
+export interface SpeechPartialEvent {
+  session_id: number;
+  text: string;
+  is_final: boolean;
+}
+
+export interface SpeechErrorEvent {
+  session_id: number;
+  error: string;
+}
+
+export async function startAppleSpeechStream(sessionId: number): Promise<AppleSpeechStreamStart> {
+  if (!isTauri) throw new Error("Apple Speech requires the macOS desktop app.");
+  return tauriInvoke<AppleSpeechStreamStart>("start_apple_speech_stream", { sessionId }).catch((e) => {
+    throw failure(e);
+  });
+}
+
+export async function stopAppleSpeechStream(sessionId: number): Promise<SpeechTranscribeResult> {
+  if (!isTauri) throw new Error("Apple Speech requires the macOS desktop app.");
+  return tauriInvoke<SpeechTranscribeResult>("stop_apple_speech_stream", { sessionId }).catch((e) => {
+    throw failure(e);
+  });
+}
+
+export async function cancelAppleSpeechStream(sessionId: number): Promise<void> {
+  if (!isTauri) return;
+  await tauriInvoke("cancel_apple_speech_stream", { sessionId }).catch(() => undefined);
+}
+
+export async function onSpeechPartial(listener: (event: SpeechPartialEvent) => void): Promise<() => void> {
+  if (!isTauri) return () => undefined;
+  const { listen } = await import("@tauri-apps/api/event");
+  return listen<SpeechPartialEvent>("speech://partial", (e) => listener(e.payload));
+}
+
+export async function onSpeechError(listener: (event: SpeechErrorEvent) => void): Promise<() => void> {
+  if (!isTauri) return () => undefined;
+  const { listen } = await import("@tauri-apps/api/event");
+  return listen<SpeechErrorEvent>("speech://error", (e) => listener(e.payload));
 }
