@@ -52,6 +52,57 @@ def atomic_write(path: Path, data: bytes):
             os.unlink(name)
 
 
+def valid_steer_id(value):
+    try:
+        return isinstance(value, str) and str(uuid.UUID(value)) == value
+    except ValueError:
+        return False
+
+
+def _check_steers(data):
+    seen = set()
+
+    def check_id(value):
+        if not valid_steer_id(value) or value in seen:
+            raise ValueError("Invalid or repeated mid-turn message ID.")
+        seen.add(value)
+
+    def check_time(value):
+        if not isinstance(value, str) or datetime.fromisoformat(value).tzinfo is None:
+            raise ValueError("Invalid mid-turn message time.")
+
+    task_entries = data.get("task_steers", [])
+    if not isinstance(task_entries, list):
+        raise ValueError("Invalid task messages.")
+    for entry in task_entries:
+        if (not isinstance(entry, dict) or entry.get("task_role") not in ROLES
+                or type(entry.get("number")) is not int or not 1 <= entry["number"] <= data["turn_number"]
+                or not isinstance(entry.get("text"), str) or not entry["text"].strip()
+                or (entry.get("status") == "queued" and (
+                    data["turn_phase"] != "running" or entry["number"] != data["turn_number"]
+                    or entry["task_role"] != data["current_role"] or data["roles"]["reviewer"] is None))):
+            raise ValueError("Invalid mid-turn task message.")
+
+    for turn in [*data.get("chat_turns", []), {"steers": task_entries, "outcome": None}]:
+        if "steer_id" in turn:
+            check_id(turn["steer_id"])
+        entries = turn.get("steers", [])
+        if not isinstance(entries, list):
+            raise ValueError("Invalid mid-turn messages.")
+        for index, entry in enumerate(entries, 1):
+            if (not isinstance(entry, dict) or type(entry.get("index")) is not int
+                    or entry["index"] != index or entry.get("status") not in
+                    ("queued", "applied", "not_sent", "unknown")
+                    or (entry["status"] == "queued" and turn["outcome"] is not None)
+                    or not isinstance(entry.get("reason", ""), str)
+                    or ("applied_at" in entry) != (entry["status"] == "applied")):
+                raise ValueError("Invalid mid-turn message.")
+            check_id(entry.get("steer_id"))
+            check_time(entry.get("sent_at"))
+            if "applied_at" in entry:
+                check_time(entry["applied_at"])
+
+
 class Conversation:
     def __init__(self, directory, data):
         self.directory = Path(directory).resolve()
@@ -140,6 +191,7 @@ class Conversation:
                 or type(data["turn_number"]) is not int or data["turn_number"] < 0
                 or (limit is not None if chat else (type(limit) is not int or limit <= 0))):
             raise ValueError("Invalid saved turn state or review limit.")
+        _check_steers(data)
         for role, choice in data["roles"].items():
             if choice is None and role == "reviewer" and chat:
                 continue
@@ -617,6 +669,11 @@ class Conversation:
     def interrupt(self, outcome="interrupted"):
         if self.data["turn_phase"] != "running":
             return
+        # A signal can arrive between the durable save and the queue update.
+        # The normal cancellation path has already resolved known deliveries.
+        for entry in self.data.get("task_steers", []):
+            if entry["status"] == "queued":
+                entry["status"] = "unknown"
         self.data.update(status="interrupted", previous_role=self.data["current_role"],
                          previous_outcome=outcome)
         self.save()
@@ -775,16 +832,98 @@ class Conversation:
         d["chat_turns"].append(dict(number=number, after_turn_number=d["turn_number"],
                                     outcome=None, started_at=now(), ended_at=None))
         d["current_role"] = "implementer"
-        try:
-            self.save()
-        except BaseException:
-            if not self._saved_as(d):
-                self.data = before
-            raise
+        self._save_or_restore(before)
         self.event("chat_message", number=number)
         return number
 
-    def end_chat_turn(self, number, outcome, reply, *, delivered_session_id=None, delivered_transcript_turns=None):
+    def chat_steer_path(self, number, index):
+        return self.chat_path(number, f"steer-{index:03d}")
+
+    def _save_or_restore(self, before):
+        try:
+            self.save()
+        except BaseException:
+            if not self._saved_as(self.data):
+                self.data = before
+            raise
+
+    def has_steer(self, steer_id):
+        if any(s["steer_id"] == steer_id for s in self.data.get("task_steers", [])):
+            return True
+        return any(t.get("steer_id") == steer_id or
+                   any(s["steer_id"] == steer_id for s in t.get("steers", []))
+                   for t in self.data.get("chat_turns", []))
+
+    def _steer_turn(self, number):
+        if self.chat:
+            return self.chat_running and number == len(self.data["chat_turns"])
+        return self.data["turn_phase"] == "running" and self.data["turn_number"] == number
+
+    def record_steer(self, number, steer_id, text):
+        if (not self._steer_turn(number)
+                or not valid_steer_id(steer_id) or self.has_steer(steer_id)
+                or not isinstance(text, str) or not text.strip()):
+            raise ValueError("Invalid mid-turn message or turn.")
+        if not self.chat:
+            before = copy.deepcopy(self.data)
+            entries = self.data.setdefault("task_steers", [])
+            entry = dict(index=len(entries) + 1, number=number, task_role=self.data["current_role"],
+                         steer_id=steer_id, sent_at=now(), status="queued", text=text)
+            entries.append(entry)
+            self._save_or_restore(before)
+            return entry
+        turn = self.data["chat_turns"][-1]
+        index = len(turn.get("steers", [])) + 1
+        entry = dict(index=index, steer_id=steer_id, sent_at=now(), status="queued")
+        path = self.chat_steer_path(number, index)
+        regular_file(path, missing=True)
+        atomic_write(path, text.encode("utf-8"))
+        before = copy.deepcopy(self.data)
+        turn.setdefault("steers", []).append(entry)
+        self._save_or_restore(before)
+        return entry
+
+    def finish_steer(self, number, steer_id, status, reason=None):
+        self.finish_steers(number, (steer_id,), status, reason)
+
+    def finish_steers(self, number, steer_ids, status, reason=None):
+        """Save one provider response for all messages in the submission."""
+        if (not self._steer_turn(number)
+                or status not in ("applied", "not_sent", "unknown")):
+            raise ValueError("Invalid mid-turn message status.")
+        entries = (self.data["chat_turns"][-1].get("steers", []) if self.chat
+                   else self.data.get("task_steers", []))
+        ids = set(steer_ids)
+        batch = [e for e in entries if e["steer_id"] in ids and e["status"] == "queued"
+                 and e.get("number", number) == number]
+        if not batch or len(batch) != len(steer_ids):
+            raise ValueError("The mid-turn message is not pending.")
+        before = copy.deepcopy(self.data)
+        changes = {"status": status}
+        if status == "applied":
+            changes["applied_at"] = now()
+        if reason:
+            changes["reason"] = reason
+        for entry in batch:
+            entry.update(changes)
+        self._save_or_restore(before)
+
+    def _prepare_promotion(self, number, queued):
+        # Write all destination files before changing either turn in the index.
+        for i, entry in enumerate(queued):
+            source = self.chat_steer_path(number, entry["index"])
+            target = self.chat_steer_path(number + 1, i) if i else self.chat_path(number + 1, "message")
+            regular_file(source)
+            regular_file(target, missing=True)
+            atomic_write(target, source.read_bytes())
+        following = dict(number=number + 1, after_turn_number=self.data["turn_number"],
+                         outcome=None, started_at=now(), ended_at=None, steer_id=queued[0]["steer_id"])
+        if len(queued) > 1:
+            following["steers"] = [dict(e, index=i) for i, e in enumerate(queued[1:], 1)]
+        return following
+
+    def end_chat_turn(self, number, outcome, reply, *, delivered_session_id=None,
+                      delivered_transcript_turns=None, promote=False):
         """Save the reply and the outcome of the active chat turn."""
         if outcome not in CHAT_OUTCOMES:
             raise ValueError("Unknown chat outcome.")
@@ -795,6 +934,21 @@ class Conversation:
         path = self.chat_path(number, "reply")
         regular_file(path, missing=True)
         atomic_write(path, (reply or "").encode("utf-8"))
+        queued = [e for e in turn.get("steers", []) if e["status"] == "queued"]
+        following = None
+        if promote and outcome == "replied" and queued:
+            if turn["steers"][-len(queued):] != queued:
+                raise ValueError("The order of pending messages is invalid.")
+            following = self._prepare_promotion(number, queued)
+        before = copy.deepcopy(d)
+        if following:
+            del turn["steers"][-len(queued):]
+            if not turn["steers"]:
+                del turn["steers"]
+            d["chat_turns"].append(following)
+        else:
+            for entry in queued:
+                entry["status"] = "unknown"
         turn.update(outcome=outcome, ended_at=now(), delivered_session_id=delivered_session_id)
         if delivered_session_id and delivered_transcript_turns:
             delivered_set = set(delivered_transcript_turns)
@@ -813,8 +967,15 @@ class Conversation:
                 d["chat_handoff_interrupted"] = False
             d.setdefault("reopen_notes", {r: None for r in ROLES})["implementer"] = None
             d["clarify_notes"]["implementer"] = None
-        self.save()
+        self._save_or_restore(before)
         self.event("chat_reply", number=number, outcome=outcome)
+        if following:
+            self.event("chat_message", number=number + 1, steer_id=following["steer_id"])
+            for entry in queued:
+                try:
+                    self.chat_steer_path(number, entry["index"]).unlink(missing_ok=True)
+                except OSError as exc:
+                    self.notices.append(f"Cannot remove the old mid-turn file: {exc}")
 
     def recover_chat(self):
         """Give a chat turn whose process stopped the outcome `interrupted`. Start no turn."""
@@ -831,6 +992,21 @@ class Conversation:
         for turn in self.data.get("chat_turns") or []:
             record = dict(turn)
             record.setdefault("after_turn_number", 0)
+            if turn.get("steers"):
+                record["steers"] = []
+                for entry in turn["steers"]:
+                    path = self.chat_steer_path(turn["number"], entry["index"])
+                    try:
+                        regular_file(path)
+                        text = path.read_bytes().decode("utf-8")
+                    except (OSError, ValueError) as exc:
+                        # A history reader may have the old snapshot just
+                        # after promotion. Do not fail search for the project.
+                        self.notices.append(f"Cannot read the mid-turn message: {exc}")
+                        record["steers"].append(dict(entry, status="unknown", text="",
+                                                     reason="Mash cannot read the saved message."))
+                    else:
+                        record["steers"].append(dict(entry, text=text))
             for kind in ("message", "reply"):
                 path = self.chat_path(turn["number"], kind)
                 try:

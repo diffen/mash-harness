@@ -10,6 +10,7 @@ import fcntl
 import itertools
 import json
 import os
+import queue
 import subprocess
 import sys
 import threading
@@ -29,13 +30,13 @@ from .speech import (
     transcribe_audio,
 )
 from .task_search import ALL_SOURCES, DEFAULT_LIMIT, DEFAULT_SOURCES, MAX_LIMIT, search_project_tasks
-from .state import Conversation, atomic_write, list_conversations
+from .state import Conversation, atomic_write, list_conversations, valid_steer_id
 from .gui_worker import JOURNAL, gui_providers, read_gui_settings, summary
 from .output import Output, run_and_exit
 from .ui import safe_text
 from .usage import provider_usage
 
-PROTOCOL_VERSION = 7
+PROTOCOL_VERSION = 9
 # Commands of a chat (a conversation without a reviewer). See PROTOCOL.md 4.2.2.
 CHAT_COMMANDS = {"message", "add_reviewer", "reinstate_review", "set_role", "reset_session", "yolo"}
 
@@ -78,6 +79,10 @@ class WorkerProxy:
         self.version = server.next_version()
         # Commands that were sent and that the worker has not completed.
         self.outstanding = set()
+        self.steer_target = None
+        self.supports_steer = False
+        self.interrupted = 0
+        self.steer_waiters = {}
         self.next_command = 0
         self.state = None
         self.created = threading.Event()
@@ -142,6 +147,33 @@ class WorkerProxy:
                 self.outstanding.discard(command_id)
             raise
 
+    def send_steer(self, target, steer_id, text):
+        result = queue.Queue()
+        with self.lock:
+            if (self.closing or not self.alive or not self.busy or self.steer_target != target
+                    or self.next_command not in self.outstanding or self.next_command <= self.interrupted):
+                return None
+            if steer_id in self.steer_waiters:
+                raise RpcError("This message is already pending.")
+            self.steer_waiters[steer_id] = result
+            command = self.next_command
+        try:
+            # Never wait under the status lock. Answer and interrupt use the
+            # same pipe and must work while the provider waits for the user.
+            self.send(dict(type="steer", command=command, target=target, steer_id=steer_id, text=text))
+            return result
+        except BaseException:
+            with self.lock:
+                self.steer_waiters.pop(steer_id, None)
+            raise
+
+    def _settle_steers(self, value, steer_id=None):
+        with self.lock:
+            for key in [steer_id] if steer_id else list(self.steer_waiters):
+                waiter = self.steer_waiters.pop(key, None)
+                if waiter:
+                    waiter.put(value)
+
     def interrupt(self):
         """Stop each command that this proxy sent, as Ctrl-C does.
 
@@ -151,6 +183,14 @@ class WorkerProxy:
         """
         with self.lock:
             upto = self.next_command
+            self.interrupted = upto
+            notify = self.busy
+            if notify:
+                self.steer_target = None
+                self.supports_steer = False
+                self.version = self.server.next_version()
+        if notify:
+            self._status()
         if not self.alive:
             return
         try:
@@ -168,6 +208,8 @@ class WorkerProxy:
     def snapshot(self):
         with self.lock:
             return {"alive": self.alive, "busy": self.busy, "pending_request": self.pending_request,
+                    "supports_steer": self.supports_steer, "steer_target": self.steer_target,
+                    "can_steer": bool(self.steer_target and self.busy and not self.pending_request),
                     "version": self.version}
 
     def _update(self, **fields):
@@ -194,8 +236,20 @@ class WorkerProxy:
             except ValueError:
                 continue
             kind = msg.get("type")
-            if kind == "event":
+            if kind == "steering":
+                with self.lock:
+                    if msg["command"] not in self.outstanding or msg["command"] <= self.interrupted:
+                        continue
+                    self.steer_target = msg["target"]
+                    self.supports_steer = msg["supported"]
+                    self.version = self.server.next_version()
+                self._status()
+            elif kind == "steer_refused":
+                self._settle_steers(msg.get("reason", "turn_ended"), msg["steer_id"])
+            elif kind == "event":
                 event = msg.get("event") or {}
+                if event.get("type") == "steer":
+                    self._settle_steers(True, event["steer_id"])
                 if event.get("type") == "request":
                     self._update(pending_request=event)
                 elif event.get("type") == "request_closed":
@@ -223,7 +277,7 @@ class WorkerProxy:
                     self._update(busy=True)
                 else:
                     # No request can wait after the command ends.
-                    self._update(busy=False, pending_request=None)
+                    self._update(busy=False, pending_request=None, steer_target=None, supports_steer=False)
                 if not busy:
                     self.finished.set()
                 self._status()
@@ -231,7 +285,9 @@ class WorkerProxy:
                 with self.lock:
                     self.outstanding.discard(msg.get("id"))
                     self.exits_when_complete = True
-        self._update(alive=False, busy=False, pending_request=None)
+                self._settle_steers(None)
+        self._update(alive=False, busy=False, pending_request=None, steer_target=None, supports_steer=False)
+        self._settle_steers(None)
         with self.lock:
             self.outstanding.clear()
         code = self.proc.wait()
@@ -378,7 +434,7 @@ class Server:
     def m_hello(self, params):
         return {"protocol": PROTOCOL_VERSION, "version": __version__, "state_dir": str(self.state_dir),
                 "config_path": str(config_path()), "providers": list(gui_providers()), "home": str(Path.home()),
-                "features": {"chat": True, "task_chat": True, "attachments": True, "pinned_projects": True, "speech": True, "speech_stream": True}}
+                "features": {"chat": True, "task_chat": True, "attachments": True, "pinned_projects": True, "speech": True, "speech_stream": True, "chat_steer": True, "task_steer": True}}
 
     def read_preferences(self):
         """Return the GUI preferences. A missing or damaged file gives the defaults."""
@@ -965,7 +1021,8 @@ class Server:
         version = self.next_version()
         worker = self.worker(c.data["id"], start=False)
         data["worker"] = worker.snapshot() if worker else {"alive": False, "busy": False, "pending_request": None,
-                                                            "version": version}
+                                                            "supports_steer": False, "can_steer": False,
+                                                            "steer_target": None, "version": version}
         return data
 
     def m_conversation_get(self, params):
@@ -993,6 +1050,13 @@ class Server:
         for record in c.chat_records():
             chat.append({key: safe_text(record[key]) if isinstance(record[key], str) else record[key]
                          for key in ("number", "after_turn_number", "message", "reply", "outcome", "started_at", "ended_at")})
+            if "steer_id" in record:
+                chat[-1]["steer_id"] = record["steer_id"]
+            if record.get("steers"):
+                chat[-1]["steers"] = [
+                    {k: safe_text(v) if isinstance(v, str) else v for k, v in e.items()
+                     if k in {"index", "steer_id", "status", "text", "sent_at", "applied_at", "reason"}}
+                    for e in record["steers"]]
         reopenings = [
             {**record, "text": safe_text(record["text"])} if isinstance(record.get("text"), str) else dict(record)
             for record in c.data.get("reopenings", [])
@@ -1001,6 +1065,10 @@ class Server:
             {**record, "text": safe_text(record["text"])} if isinstance(record.get("text"), str) else dict(record)
             for record in c.data.get("mode_transitions", [])
         ]
+        data["task_steers"] = [
+            {k: safe_text(v) if isinstance(v, str) else v for k, v in entry.items()
+             if k in {"task_role", "number", "index", "steer_id", "status", "text", "sent_at", "applied_at", "reason"}}
+            for entry in c.data.get("task_steers", [])]
         data.update(events=events, logs=logs, user_instructions=c.data.get("user_instructions", []),
                     ask_user_history=c.data.get("ask_user_history", []), chat_turns=chat,
                     conversions=c.data.get("conversions", []), reopenings=reopenings,
@@ -1103,6 +1171,40 @@ class Server:
                 raise RpcError("The conversation worker is stopping. Try again after it stops.")
         return self.worker(conversation_id, completed=True)
 
+    def _submit_steer(self, params):
+        cid, text = params.get("id"), params.get("text")
+        target, steer_id = params.get("steer_target"), params.get("steer_id")
+        if not isinstance(text, str) or not text.strip():
+            raise RpcError("Enter a message.")
+        if not valid_steer_id(steer_id) or not valid_steer_id(target):
+            raise RpcError("Invalid message ID or turn.")
+        c = self.load(cid)
+        if c.has_steer(steer_id):
+            raise RpcError("This message was already saved.")
+        # The role may have changed while the client prepared files. Only
+        # the worker can match the target to the turn that opened intake.
+        choices = [*c.data["roles"].values(), c.data.get("suspended_reviewer")]
+        supported = {"claude", "codex", "test"}.intersection(gui_providers())
+        if not any(choice and choice.get("provider") in supported for choice in choices):
+            raise RpcError("This provider does not support mid-turn messages.")
+        worker = self.worker(cid, start=False)
+        waiter = worker.send_steer(target, steer_id, text) if worker else None
+
+        def receipt():
+            accepted = waiter.get() if waiter else False
+            if accepted is None:
+                # A signal or worker exit can separate the save and its event.
+                if self.load(cid).has_steer(steer_id):
+                    return {"steer_id": steer_id, "disposition": "accepted", "refresh": True}
+            if accepted is True:
+                return {"steer_id": steer_id, "disposition": "accepted"}
+            return {"steer_id": steer_id, "disposition": "not_sent", "reason": accepted or "turn_ended"}
+
+        return receipt
+
+    def m_conversation_steer(self, params):
+        return self._submit_steer(params)()
+
     def m_conversation_interrupt(self, params):
         worker = self.worker(params.get("id"), start=False)
         if worker:
@@ -1122,14 +1224,20 @@ class Server:
             worker.close()
         return {}
 
-    def dispatch(self, msg):
+    def dispatch(self, msg, *, ordered=False, receipt=None):
         rid = msg.get("id")
         method = str(msg.get("method") or "")
         handler = getattr(self, "m_" + method.replace(".", "_"), None)
         try:
             if handler is None:
                 raise RpcError(f"Unknown method: {method}")
-            result = handler(msg.get("params") or {})
+            if ordered:
+                # Preserve input order on the worker pipe. Only the wait for
+                # the durable receipt runs concurrently with later requests.
+                wait = self._submit_steer(msg.get("params") or {})
+                threading.Thread(target=self.dispatch, args=(msg,), kwargs={"receipt": wait}, daemon=True).start()
+                return
+            result = receipt() if receipt else handler(msg.get("params") or {})
             if rid is not None:
                 self.write({"id": rid, "result": result})
         except Exception as exc:
@@ -1150,6 +1258,9 @@ class Server:
                 continue
             if msg.get("method") == "shutdown":
                 break
+            if msg.get("method") == "conversation.steer":
+                self.dispatch(msg, ordered=True)
+                continue
             # Requests can take time (provider checks, model lists). Run each one separately.
             threading.Thread(target=self.dispatch, args=(msg,), daemon=True).start()
         self._cancel_all_speech_streams()

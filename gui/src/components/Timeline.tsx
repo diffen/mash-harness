@@ -1,5 +1,5 @@
 import { createContext, memo, useContext, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, Bug, Check, ChevronDown, ChevronRight, Copy, FileText, MessageCircleQuestion, MessageSquare, UserPlus, Wrench } from "lucide-react";
+import { AlertTriangle, CornerDownRight, Bug, Check, ChevronDown, ChevronRight, Copy, FileText, MessageCircleQuestion, MessageSquare, UserPlus, Wrench } from "lucide-react";
 import { chatParts, chatTurnState, timelineGroups, turnOfPath, type ChatOutcomes, type Entry, type Group, type LogEntry, type ModeChangeEntry, type ReopenEntry, type TurnEntry } from "../lib/merge";
 import { logCardId, type FindingSource, type FindingsWarning } from "../lib/reviewFindings";
 import { reviewDecision } from "../lib/reviewLog";
@@ -21,6 +21,10 @@ import type { AcceptedLog, AskUserRecord, ChatTurn, Conversion, ModeTransition, 
 import { Md, RoleMark } from "./ui";
 import { SentAttachments } from "./Attachments";
 import { splitAttachments } from "../lib/attachments";
+import { restoreSteer, sendingSteer, taskDraftKey } from "../lib/composer";
+
+const DraftContext = createContext<string | null>(null);
+const ActiveTaskTurn = createContext<number | null>(null);
 
 function blockersOf(text: string): boolean | null {
   const decision = reviewDecision(text);
@@ -229,6 +233,8 @@ function EntryView({ entry, lastLog, workspace }: { entry: Entry; lastLog: boole
       );
     case "debug":
       return <Debug text={entry.text} />;
+    case "steer":
+      return <SteerMessage entry={entry} workspace={workspace} />;
     case "message":
       return <UserMessage text={entry.text} workspace={workspace} />;
     case "instructions":
@@ -469,6 +475,34 @@ const SectionEntries = memo(function SectionEntries({
   );
 });
 
+function SteerMessage({ entry, workspace }: { entry: Extract<Entry, { type: "steer" }>; workspace?: string }) {
+  const id = useContext(DraftContext);
+  const active = useContext(ActiveTaskTurn);
+  const status = entry.task_role && entry.status === "queued" && active !== entry.number ? "unknown" : entry.status;
+  const { body, paths } = splitAttachments(entry.text);
+  const label = { queued: "Waiting for next step", applied: "Sent mid-turn", not_sent: "Not sent", unknown: "Delivery unknown" };
+  return (
+    <div className="my-2 flex justify-end">
+      <div className="flex max-w-[80%] flex-col gap-1.5 rounded-2xl rounded-br-md border border-user/25 bg-user-soft px-4 py-2.5 text-[14px]">
+        <div className="flex flex-wrap items-center gap-1.5 text-[12px] font-medium text-user">
+          <CornerDownRight size={12} aria-hidden />
+          <span role="status" className={status === "applied" ? "" : "rounded bg-wait-soft px-1.5 text-wait"}>
+            {label[status]}
+          </span>
+          {entry.reason && <span>{entry.reason}</span>}
+          {id && workspace && status === "not_sent" && (
+            <button className="underline" onClick={() => {
+              if (!sendingSteer(id)) restoreSteer(id, workspace, entry.text);
+            }}>Restore</button>
+          )}
+        </div>
+        {body && <p className="whitespace-pre-wrap break-words">{body}</p>}
+        <SentAttachments paths={paths} workspace={workspace} className="justify-end" />
+      </div>
+    </div>
+  );
+}
+
 function UserMessage({ text, workspace }: { text: string; workspace?: string }) {
   const { body, paths } = splitAttachments(text);
   return (
@@ -551,7 +585,9 @@ function ChatTurnView({
   workspace?: string;
 }) {
   const { message, reply } = chatParts(group.entries, group.chat);
-  const nonMessageEntries = useMemo(() => group.entries.filter((e) => e.type !== "message"), [group.entries]);
+  const nonMessageEntries = useMemo(() => group.entries.filter((e) => e.type !== "message").map((e) =>
+    e.type === "steer" && e.status === "queued" && !running ? { ...e, status: "unknown" as const } : e
+  ), [group.entries, running]);
   const chatNumber = group.turn?.number ?? null;
   const anchor = group.chatAnchor && chatNumber != null ? `chat-turn-${chatNumber}` : null;
   return (
@@ -947,5 +983,11 @@ export function Timeline({
       })}
     </div>
   );
-  return <LogContext.Provider value={logContext}>{timeline}</LogContext.Provider>;
+  return <LogContext.Provider value={logContext}>
+    <DraftContext.Provider value={summary ? (summary.chat ? summary.id : taskDraftKey(summary.id)) : null}>
+      <ActiveTaskTurn.Provider value={busy && summary && !summary.chat ? summary.turn_number : null}>
+        {timeline}
+      </ActiveTaskTurn.Provider>
+    </DraftContext.Provider>
+  </LogContext.Provider>;
 }

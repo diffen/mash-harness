@@ -595,11 +595,61 @@ class Engine:
         role = "implementer"
         self.validate_efforts()
         number = c.begin_chat_turn(text)
+        attached = None
+        attached_ids = ()
+        steering = None
+        entered = 0
+        try:
+            while True:
+                turn = c.data["chat_turns"][-1]
+                opening = turn.get("steer_id")
+                self.ui.begin_turn(role, c.data["roles"][role]["provider"], c.data["roles"][role]["model"],
+                                   number, c.directory / f"{role}-wire.ndjson", chat=True)
+                if opening:
+                    self.ui.chat_message(number, text, steer_id=opening)
+                else:
+                    self.ui.chat_message(number, text)
+                factory = getattr(self.ui, "open_steering", None)
+                steering = factory(c, number) if factory else None
+                if steering and turn.get("steers"):
+                    carried = c.chat_records()[-1]["steers"]
+                    if any(e["status"] != "queued" for e in carried):
+                        raise ValueError("Cannot read the pending mid-turn messages.")
+                    steering.in_flight = attached_ids
+                    steering.carry(carried)
+                entered = number
+                if not self._chat_turn(number, text, steering, attached):
+                    return
+                attached = steering.attach_uuid
+                # The first message becomes the opening. The rest of the
+                # same Claude command are already on the provider's queue.
+                attached_ids = steering.in_flight[1:] if attached else ()
+                steer_id, text = steering.pending[0]
+                self.ui.chat_steer_status(number, steer_id, "promoted", destination=number + 1)
+                number += 1
+        except BaseException:
+            # Stop also covers the gap between promotion and run_turn.
+            self.stop()
+            if c.chat_running:
+                turn = c.data["chat_turns"][-1]
+                if turn["number"] > entered and turn.get("steer_id"):
+                    # A stop can precede even the return from _chat_turn.
+                    sent = set(attached_ids)
+                    if steering:
+                        sent.update(steering.in_flight)
+                    for entry in turn.get("steers", []):
+                        sid = entry["steer_id"]
+                        status = "unknown" if sid in sent else "not_sent"
+                        c.finish_steer(turn["number"], sid, status, "The turn stopped.")
+                        self.ui.chat_steer_status(turn["number"], sid, status, "The turn stopped.")
+                c.recover_chat()
+            raise
+
+    def _chat_turn(self, number, text, steering, attached):
+        c = self.c
+        role = "implementer"
         selection = c.data["roles"][role]
         outcome = "failed"
-        self.ui.begin_turn(role, selection["provider"], selection["model"], number,
-                           c.directory / f"{role}-wire.ndjson", chat=True)
-        self.ui.chat_message(number, text)
         dispatched = False
         active_host = None
         delivered_sid = None
@@ -612,7 +662,13 @@ class Engine:
             while True:
                 active_host = None
                 transcript_turns = []
-                host, new, _ = self.host(role)
+                if attached:
+                    host = self.hosts.get(role)
+                    if host is None or not host.alive or host.session_id != c.data["provider_sessions"][role]:
+                        raise RuntimeError("Cannot continue the queued Claude message.")
+                    new = False
+                else:
+                    host, new, _ = self.host(role)
                 active_host = host
                 fresh_session = not self._session_has_context(role, host)
                 prompt, transcript_turns = chat_prompt_details(
@@ -636,9 +692,16 @@ class Engine:
                 self.ui.start_capture()
                 if isinstance(host, TestHost):
                     host.set_turn("chat")
+                if steering:
+                    if steering.cancelled():
+                        raise KeyboardInterrupt
+                    host.steering = steering
                 dispatched = True
-                result = host.run_turn(prompt, self.policy, on_tick=tick)
+                options = {"attach_uuid": attached} if attached else {}
+                result = host.run_turn(prompt, self.policy, on_tick=tick, **options)
                 dispatched = False
+                if steering and result.status != "session_unavailable":
+                    steering.close()
                 if result.status != "session_mismatch":
                     self._sync_host_session(role, host)
                 if result.status == COMPLETED:
@@ -663,7 +726,8 @@ class Engine:
                     host.needs_role_prompt = True
                 c.save()
                 c.event("result", chat_turn=number, status=result.status, errors=result.errors)
-                if result.status == "session_unavailable" and not force_replacement:
+                if (result.status == "session_unavailable" and not force_replacement and not attached
+                        and not (steering and steering.target)):
                     self.ui.show(f"The saved {role} session is not available. Start a new session in the same host mode.")
                     host.stop()
                     self.hosts.pop(role, None)
@@ -738,19 +802,31 @@ class Engine:
         finally:
             self.ui.end_stream()
             reply = self.ui.stop_capture()
+            if steering and active_host:
+                active_host.steering = None
+            promote = steering.finish(outcome) if steering else False
+            if steering and steering.attach_uuid and not promote and active_host is not None:
+                # Stop can arrive after Claude queued the next command but
+                # before we commit to reading its output in the next turn.
+                if self.hosts.get(role) is active_host:
+                    active_host.stop()
+                    self.hosts.pop(role)
             c.end_chat_turn(
                 number,
                 outcome,
                 reply,
                 delivered_session_id=delivered_sid,
                 delivered_transcript_turns=transcript_turns if delivered_sid else None,
+                promote=promote,
             )
             self.show_notices()
             self.ui.discard_input()
+        return promote
 
     def run(self, role="implementer", manual=False, follow_up=""):
         self.validate_efforts()
         dispatched_role = None
+        steering = None
         active_host = None
         active_role = None
         try:
@@ -818,9 +894,19 @@ class Engine:
                         self._sync_host_session(role, host)
                     if isinstance(host, TestHost):
                         host.set_turn("task", self.c.data["assigned_log_path"])
+                    factory = getattr(self.ui, "open_steering", None)
+                    steering = factory(self.c, self.c.data["turn_number"]) if factory else None
+                    if steering:
+                        if steering.cancelled():
+                            raise KeyboardInterrupt
+                        host.steering = steering
                     dispatched_role = role
                     result = host.run_turn(prompt, self.policy, on_tick=tick)
                     dispatched_role = None
+                    if steering:
+                        host.steering = None
+                        steering.finish(result.status)
+                        steering = None
                     if result.status != "session_mismatch":
                         self._sync_host_session(role, host)
                     if result.status == COMPLETED:
@@ -933,8 +1019,14 @@ class Engine:
                 self.ui.show("Log acceptance is pending. Resume to finish it.")
             elif self.c.data["turn_phase"] == "running":
                 interrupted_role = self.c.data["current_role"]
+                if steering:
+                    steering.close()
+                confirmed = self._cancel_host(interrupted_role)
+                if steering:
+                    active_host.steering = None
+                    steering.finish("interrupted")
                 self.c.interrupt()
-                if self._cancel_host(interrupted_role) and dispatched_role == interrupted_role:
+                if confirmed and dispatched_role == interrupted_role:
                     live_host = self.hosts.get(interrupted_role)
                     if (live_host is not None and live_host.alive
                             and not getattr(live_host, "session_mismatch", False)
@@ -948,8 +1040,11 @@ class Engine:
                 self.ui.show("Cancelled.")
         except Exception as exc:
             if self.c.data["turn_phase"] != "finalizing":
-                self.c.interrupt("failed")
                 self.stop()
+                if steering:
+                    active_host.steering = None
+                    steering.finish("failed")
+                self.c.interrupt("failed")
             if (not isinstance(exc, HostResumeError) and active_host is not None and active_role
                     and getattr(active_host, "resume_requested", None)
                     and not getattr(active_host, "resume_confirmed", False)):

@@ -185,6 +185,17 @@ Mash asks you to pick a reviewer and review limit, has the implementer write a c
 
 In the desktop app, `Enter` sends a chat message and `Shift-Enter` inserts a newline. Mash stores chat history in `chat/` inside the external conversation directory and creates nothing under `.mash/exchange/` until you add a reviewer.
 
+### Send instructions while an agent works
+
+In the desktop app, you can send messages to **either task role** and in chat when the active agent uses Claude Code or Codex. Type in the message box and press Enter or select **Send**. You can attach files. Answer any permission request or question first.
+
+Mash saves each message and waits for all active tools to finish. It then sends all waiting messages together in the order you sent them. Each message keeps its own entry and delivery status in the timeline. **Sent mid-turn** means the provider accepted it. Sending a message does not stop a running command.
+
+- In a task, the box names the current role. Both roles get confirmed instructions in later task prompts. If the role changes before delivery, check the draft before sending it again.
+- In chat, a saved message that arrives too late can start the next turn after a normal reply. If the turn already closed, the draft stays in the box.
+
+**Stop** or **Stop turn** cancels the turn. Use **Restore** to put an unsent message back in the box if you already have a draft. If you see **Delivery unknown**, check the conversation before you send the message again.
+
 ### Native questions, permissions, and `/yolo`
 
 - **Permissions stay interactive.** Tool approvals pass straight through to you and are never written into Markdown logs.

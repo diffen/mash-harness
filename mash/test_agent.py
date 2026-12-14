@@ -15,6 +15,7 @@ from .protocol import Req, QUESTION, PERMISSION, TurnResult, COMPLETED
 
 class TestHost:
     provider = "test"
+    steering = None
 
     def __init__(self, scene, trace=None, model=None, role="implementer", script=None, effort=None):
         self.scene, self.role, self.model = scene, role, model
@@ -57,6 +58,11 @@ class TestHost:
             "turn_accepted",
             action.get("status", COMPLETED) not in {"failed", "session_unavailable", "session_mismatch"},
         ))
+        enabled = kind in ("chat", "task") and self.turn_accepted and action.get("supports_steer", True)
+        steering = self.steering if enabled else None
+        received = []
+        if steering:
+            steering.ready()
         if action.get("interrupt"):
             raise KeyboardInterrupt
         for q in action.get("questions", []):
@@ -65,10 +71,32 @@ class TestHost:
             policy(Req(2, PERMISSION, "permission", "test/write", choices=["allow", "deny"]))
         if action.get("sleep"):
             self.on_event("stdout", "Offline test agent is working.")
-            time.sleep(float(action["sleep"]))
+            until = time.monotonic() + float(action["sleep"])
+            observed = 0
+            while steering and time.monotonic() < until:
+                behavior = action.get("steer_behavior", "apply")
+                if behavior == "late":
+                    steering.accept()
+                    observed = len(steering.pending)
+                else:
+                    text = steering.next_input()
+                    if text is not None:
+                        observed += len(steering.in_flight)
+                        if behavior == "reject":
+                            steering.resolve("not_sent", "The test agent refused the message.")
+                        elif behavior == "apply":
+                            received.append(text)
+                            steering.resolve("applied")
+                if action.get("wait_for_steers") and observed >= action["wait_for_steers"]:
+                    break
+                time.sleep(0.02)
+            if not steering:
+                time.sleep(float(action["sleep"]))
         if kind is None or kind == "chat":
             # A chat turn has no log destination. The test agent replies with text.
             reply = action.get("reply", "Offline test reply.")
+            if received:
+                reply = action.get("steered_reply", "\n\n".join(received))
             if reply:
                 self.on_event("stdout", json.dumps({"agent": reply}))
             return TurnResult(status=action.get("status", COMPLETED), session_id=self.session_id)

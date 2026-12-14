@@ -1,7 +1,7 @@
 // Pure functions that merge backend data into the view state.
 // This module has no runtime imports, so `npm test` can run it in Node.
 
-import type { AcceptedLog, ChatOutcome, ChatTurn, MashEvent, ModeTransition, Reopening, Role, Summary, WorkerStatus } from "./types";
+import type { AcceptedLog, ChatOutcome, ChatTurn, MashEvent, ModeTransition, Reopening, Role, Summary, TaskSteer, WorkerStatus } from "./types";
 
 // One timeline entry. A stream entry stays open while text chunks arrive.
 export type Entry = MashEvent & { key: number; open?: boolean };
@@ -83,6 +83,79 @@ function addChatTurns(groups: Group[], chat: ChatTurn[], chatAfterTurn: (group: 
     );
     if (at < 0) at = groups.length;
     groups.splice(at, 0, { turn, entries, chat: record });
+  }
+}
+
+// Keep the event's position. Only synthesize positions missing from the journal.
+// A promotion or a later placement supersedes the old copy even when the
+// history response still describes a queued message in the earlier turn.
+function reconcileSteers(groups: Group[], entries: Entry[], chat: ChatTurn[], task: TaskSteer[]) {
+  const latest = new Map<string, number>();
+  const statuses = new Map<string, Extract<Entry, { type: "steer_status" }>>();
+  function place(id: string, number: number) {
+    latest.set(id, Math.max(latest.get(id) ?? 0, number));
+  }
+  for (const t of chat) {
+    if (t.steer_id) place(t.steer_id, t.number);
+    for (const e of t.steers ?? []) place(e.steer_id, t.number);
+  }
+  for (const e of entries) {
+    if (e.type === "steer" || e.type === "message" && e.steer_id) place(e.steer_id!, e.number);
+    if (e.type === "steer_status") {
+      if (e.status === "promoted") place(e.steer_id, e.destination ?? e.number + 1);
+      else statuses.set(e.steer_id, e);
+    }
+  }
+  // A task can have several attempts with the same turn number. Keep the
+  // event in its attempt. Use the last matching turn for missing events.
+  const taskRecords = new Map(task.map((e) => [e.steer_id, e]));
+  const located = new Set<string>();
+  for (const e of entries) if (e.type === "steer" && e.task_role) located.add(e.steer_id);
+  for (const e of task) {
+    if (located.has(e.steer_id)) continue;
+    let group = [...groups].reverse().find((g) => g.turn && !g.turn.chat && g.turn.number === e.number);
+    if (!group) {
+      group = { turn: { type: "turn", number: e.number, role: e.task_role, provider: "", model: null,
+        record: "", restored: true, key: -5_000_000 - e.number }, entries: [] };
+      const at = groups.findIndex((g) => g.turn && !g.turn.chat && g.turn.number > e.number);
+      groups.splice(at < 0 ? groups.length : at, 0, group);
+    }
+    const log = group.entries.findIndex((item) => item.type === "log");
+    group.entries.splice(log < 0 ? group.entries.length : log, 0, { ...e, type: "steer", key: -6_000_000 - e.index });
+  }
+  if (!latest.size && !task.length) return;
+  let restoredKey = -4_000_000;
+  const seen = new Set<string>();
+  for (const group of groups) {
+    const number = group.turn?.number;
+    const saved = group.chat?.steers ?? [];
+    const byId = new Map(saved.map((e) => [e.steer_id, e]));
+    group.entries = group.entries.filter((e) => {
+      if (e.type !== "steer") return true;
+      if (e.task_role) return true;
+      if (e.number !== number || !group.turn?.chat || latest.get(e.steer_id) !== number || seen.has(e.steer_id)) return false;
+      seen.add(e.steer_id);
+      return true;
+    });
+    if (!number) continue;
+    let after = group.entries.findIndex((e) => e.type === "message") + 1;
+    for (const e of saved) {
+      if (latest.get(e.steer_id) !== number) continue;
+      if (seen.has(e.steer_id)) {
+        after = group.entries.findIndex((item) => item.type === "steer" && item.steer_id === e.steer_id) + 1;
+      } else {
+        group.entries.splice(after++, 0, { ...e, type: "steer", number, key: restoredKey-- });
+        seen.add(e.steer_id);
+      }
+    }
+    group.entries = group.entries.map((e) => {
+      if (e.type !== "steer") return e;
+      const saved = e.task_role ? taskRecords.get(e.steer_id) : byId.get(e.steer_id);
+      const update = statuses.get(e.steer_id);
+      const state = update?.number === number ? update : saved;
+      if (!state || state.status === "queued" || state.status === "promoted" || e.status !== "queued") return e;
+      return { ...e, status: state.status, reason: state.reason };
+    });
   }
 }
 
@@ -193,6 +266,23 @@ let keySeq = 1;
 export function applyEvent(entries: Entry[], event: MashEvent): Entry[] {
   const last = entries[entries.length - 1];
   const closeLast = () => (last?.open ? [...entries.slice(0, -1), { ...last, open: false }] : entries);
+  if (event.type === "steer_status") {
+    const at = entries.findIndex((e) => e.type === "steer" && e.number === event.number && e.steer_id === event.steer_id);
+    const e = entries[at];
+    if (e?.type === "steer") {
+      const next = entries.slice();
+      next[at] = event.status === "promoted" ? { ...event, key: e.key }
+        : { ...e, status: event.status, reason: event.reason };
+      return next;
+    }
+    // A partial journal can contain only the status. Keep it for history
+    // reconciliation without separating a stream from its final block.
+    const next = entries.slice();
+    next.splice(entries.length - (last?.open ? 1 : 0), 0, { ...event, key: keySeq++ });
+    return next;
+  }
+  if (event.type === "steer" && entries.some((e) =>
+      e.type === "steer" && e.number === event.number && e.steer_id === event.steer_id)) return entries;
   if (event.type === "stream") {
     const same =
       last &&
@@ -233,6 +323,7 @@ export function timelineGroups(
   chat: ChatTurn[] = [],
   reopenings: Reopening[] = [],
   modeTransitions: ModeTransition[] = [],
+  taskSteers: TaskSteer[] = [],
 ): Group[] {
   const canonical = new Map(logs.map((log) => [`${log.turn_number}:${log.role}`, log]));
   const chatByNumber = new Map(chat.map((t) => [t.number, t]));
@@ -250,6 +341,7 @@ export function timelineGroups(
   };
   const groups: Group[] = [{ turn: null, entries: [] }];
   for (const entry of entries) {
+    if (entry.type === "steer_status") continue;
     if (entry.type === "turn") groups.push({ turn: entry, entries: [] });
     else if (entry.type === "reopen") groups.push({ turn: null, reopen: entry, entries: [] });
     else if (entry.type === "mode_change") groups.push({ turn: null, modeChange: entry, entries: [] });
@@ -302,6 +394,7 @@ export function timelineGroups(
   addReopenings(groups, reopenings, chatAfterTurn);
   addModeTransitions(groups, modeTransitions);
   addChatTurns(groups, chat, chatAfterTurn);
+  reconcileSteers(groups, entries, chat, taskSteers);
   const result = groups.filter((g) => g.turn || g.reopen || g.modeChange || g.entries.length);
   const anchored = new Set<number>();
   const chatAnchored = new Set<number>();
@@ -338,6 +431,10 @@ function sameGroupEntry(a: Entry, b: Entry): boolean {
       && (a as LogEntry).acceptedTurn === (b as LogEntry).acceptedTurn;
   }
   if (a.key >= 0 || b.key >= 0 || a.key !== b.key || a.type !== b.type) return false;
+  if (a.type === "steer" && b.type === "steer") {
+    return a.number === b.number && a.steer_id === b.steer_id && a.text === b.text
+      && a.status === b.status && a.reason === b.reason;
+  }
   if (a.type === "message" && b.type === "message") {
     return a.number === b.number && a.text === b.text;
   }
@@ -526,7 +623,7 @@ export function chatParts(entries: Entry[], record?: ChatTurn | null): { message
     }
     const agent = entry.type === "stream" && entry.kind === "Agent";
     if (agent) replies.push(entry.text.replace(/^\n+|\n+$/g, ""));
-    if (agent || entry.type === "error" || entry.type === "request" || entry.type === "answered" || entry.type === "log") {
+    if (agent || entry.type === "steer" || entry.type === "error" || entry.type === "request" || entry.type === "answered" || entry.type === "log") {
       parts.push({ kind: "entry", entry });
       continue;
     }
@@ -543,6 +640,13 @@ export function chatParts(entries: Entry[], record?: ChatTurn | null): { message
 export type ChatOutcomes = Record<number, ChatOutcome>;
 
 type ChatSummary = Pick<Summary, "chat" | "chat_turn_count" | "last_chat_outcome">;
+
+// Promotion saves two turns in one operation. The summary already refers
+// to the next turn when the old reply is saved.
+export function recordPromotion(outcomes: ChatOutcomes, event: MashEvent): ChatOutcomes {
+  if (event.type !== "steer_status" || event.status !== "promoted" || outcomes[event.number] === "replied") return outcomes;
+  return { ...outcomes, [event.number]: "replied" };
+}
 
 // Record the outcome of the latest chat turn from a new conversation summary.
 // Return the same object when nothing changes.

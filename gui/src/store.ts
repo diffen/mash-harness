@@ -32,8 +32,8 @@ import { cachedPromise, groupByWorkspace } from "./lib/cache";
 import { EMPTY_USAGE, UsageController, type FetchUsageOptions, type UsageSnapshot } from "./lib/usage";
 import { patchSearchState, type ProjectSearchState } from "./lib/taskSearch";
 import { patchOutputModeOverride } from "./lib/timelineView";
-import { applyEvent, conversationState, loadedLogs, mergeLogs, newerSummary, newerWorker, recordChatOutcome, turnOfPath, type ChatOutcomes, type Entry } from "./lib/merge";
-import { failPendingChatDraft, syncComposerMode } from "./lib/composer";
+import { applyEvent, conversationState, loadedLogs, mergeLogs, newerSummary, newerWorker, recordChatOutcome, recordPromotion, turnOfPath, type ChatOutcomes, type Entry } from "./lib/merge";
+import { failPendingChatDraft, finishSteer, settleSteer, syncComposerMode, taskDraftKey } from "./lib/composer";
 import { attachmentCopies, attachmentsLabel, withAttachments, type StagedAttachment } from "./lib/attachments";
 import type {
   AcceptedLog,
@@ -61,7 +61,7 @@ export { conversationState };
 export type { Entry };
 
 // The `mash serve` protocol version that this app supports (PROTOCOL.md).
-export const PROTOCOL_VERSION = 7;
+export const PROTOCOL_VERSION = 9;
 
 export interface ConversationView {
   summary: Summary;
@@ -73,6 +73,7 @@ export interface ConversationView {
   askUserHistory: AskUserRecord[];
   // The saved chat turns when the view loaded. Live turns arrive as events.
   chat: ChatTurn[];
+  taskSteers: Detail["task_steers"];
   conversions: Conversion[];
   // The saved follow-ups when the view loaded. Live follow-ups arrive as `reopen` events.
   reopenings: Reopening[];
@@ -739,6 +740,7 @@ export const useStore = create<State>((set, get) => ({
       user_instructions: _notes,
       ask_user_history: askUserHistory = [],
       chat_turns: chat = [],
+      task_steers: taskSteers = [],
       conversions = [],
       reopenings = [],
       mode_transitions: modeTransitions = [],
@@ -762,10 +764,11 @@ export const useStore = create<State>((set, get) => ({
             canonicalLogs,
             askUserHistory,
             chat,
+            taskSteers,
             conversions,
             reopenings,
             modeTransitions,
-            chatOutcomes: recordChatOutcome(s.views[id]?.chatOutcomes ?? {}, current),
+            chatOutcomes: entries.reduce<ChatOutcomes>(recordPromotion, recordChatOutcome(s.views[id]?.chatOutcomes ?? {}, current)),
             loaded: !stillLoading,
           },
         },
@@ -947,6 +950,16 @@ onNotification((method, params) => {
     set((s) => ({ workers: { ...s.workers, [conversation]: newerWorker(s.workers[conversation], worker) } }));
   } else if (method === "event") {
     const { conversation, event } = params as { conversation: string; event: MashEvent };
+    if (event.type === "steer") finishSteer(event.task_role ? taskDraftKey(conversation) : conversation, event.steer_id, true);
+    if (event.type === "steer_status") {
+      const restored = settleSteer(event.task_role ? taskDraftKey(conversation) : conversation, event.steer_id, event.status === "not_sent");
+      if (event.status === "not_sent") {
+        get().setToast(restored ? "Mash did not send the message. It is back in the box."
+          : "Mash did not send the message. Select Restore to use it.");
+      } else if (event.status === "unknown") {
+        get().setToast("Delivery is unknown. Check the conversation before you send the message again.");
+      }
+    }
     const recent = backlog.get(conversation) || [];
     recent.push(event);
     if (recent.length > BACKLOG_LIMIT) recent.splice(0, recent.length - BACKLOG_LIMIT);
@@ -965,6 +978,12 @@ onNotification((method, params) => {
     set((s) => ({ workers: { ...s.workers, [conversation]: worker } }));
     const view = get().views[conversation];
     if (!view) return;
+    // Stop can arrive after promotion was saved but before the next
+    // turn's message events. Load the new placement for Restore.
+    if (event.type === "steer_status" && !view.entries.some((e) =>
+      e.type === "steer" && e.number === event.number && e.steer_id === event.steer_id)) {
+      void get().openConversation(conversation).catch((e) => get().setToast(e.message));
+    }
     let logs = view.logs;
     if (event.type === "log") {
       const number = turnOfPath(event.path) ?? view.summary.turn_number;
@@ -991,7 +1010,10 @@ onNotification((method, params) => {
       ];
     }
     set((s) => ({
-      views: { ...s.views, [conversation]: { ...view, entries: applyEvent(view.entries, event), logs, modeTransitions } },
+      views: { ...s.views, [conversation]: {
+        ...view, entries: applyEvent(view.entries, event), logs, modeTransitions,
+        chatOutcomes: recordPromotion(view.chatOutcomes, event),
+      } },
     }));
   }
 });

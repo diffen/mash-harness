@@ -246,6 +246,8 @@ class Host:
         self._turn_in_flight = False
         self.turn_accepted = False
         self._waiting_req: Req | None = None
+        self.steering = None
+        self._active_tools: set[str] = set()
         self.resolved_model: str | None = None
 
     # -- helpers ---------------------------------------------------------
@@ -256,6 +258,17 @@ class Host:
 
     def note_cancel(self) -> None:
         self.cancel_requested = True
+
+    def _next_steer(self) -> str | None:
+        if not self.steering or self.cancel_requested or self._waiting_req or self._pending:
+            return None
+        if self._active_tools:
+            # Acknowledge the save now. Wait for all matching tool results
+            # before handing the waiting messages to the provider.
+            self.steering.ready()
+            self.steering.accept()
+            return None
+        return self.steering.next_input()
 
     def _new_req(self, kind: str, rid: Any, name: str, **kw: Any) -> Req:
         self.seq += 1
@@ -370,6 +383,13 @@ class ClaudeHost(Host):
         # classified as background/earlier on the wire.
         self._wire_bg_shown: deque[list[Any]] = deque()
         self._wire_lock = threading.Lock()
+        # The stdout pump can see a result and a second command before
+        # run_turn reads either. Each reader advances in its own order.
+        self._wire_pending = None
+        self._wire_picked = set()
+        self._steer_uuid = None
+        self._picked = set()
+        self._queued = threading.Event()
 
     def _begin_turn_state(self, prompt_uuid: str) -> None:
         with self._wire_lock:
@@ -377,6 +397,8 @@ class ClaudeHost(Host):
             self._turn_in_flight = True
             self._main_in_turn = True
             self._wire_active = True
+            self._wire_pending = None
+            self._wire_picked.clear()
             self._wire_prompt_uuid = prompt_uuid
             self._wire_prompt_started = False
 
@@ -410,6 +432,24 @@ class ClaudeHost(Host):
                 return True, list(pending or ())
         return False, []
 
+    @staticmethod
+    def _marker(msg):
+        if msg.get("type") == "command_lifecycle":
+            return msg.get("command_uuid"), msg.get("state")
+        if msg.get("type") == "user":
+            return msg.get("uuid"), "started"
+        return None, None
+
+    def _wire_result(self):
+        # Keep reading a late command as foreground, even while the engine
+        # commits its promotion. Its lines stay in the normal stdout queue.
+        self._wire_active = self._wire_pending is not None
+        self._wire_prompt_uuid = self._wire_pending
+        self._wire_pending = None
+        self._wire_picked.clear()
+        self._wire_prompt_started = False
+        self._bg_text_shown = False
+
     def _classify_wire_background(self, msg: dict[str, Any]) -> bool:
         """Advance wire-order turn state and return True if msg is background/earlier.
 
@@ -417,6 +457,20 @@ class ClaudeHost(Host):
         """
         kind = msg.get("type")
         if self._wire_active and self._wire_prompt_uuid is not None:
+            uid, state = self._marker(msg)
+            if isinstance(uid, str) and uid in self._wire_picked:
+                return False
+            if uid and uid == self._wire_pending:
+                if state == "queued":
+                    self._queued.set()
+                elif state == "started":
+                    self._wire_picked.add(uid)
+                    self._wire_pending = None
+                return False
+            if uid and uid == self._wire_prompt_uuid == self._steer_uuid and state in ("queued", "started"):
+                self._queued.set()
+                if state == "queued":
+                    return False
             if kind == "command_lifecycle":
                 if (msg.get("command_uuid") == self._wire_prompt_uuid
                         and msg.get("state") == "started"):
@@ -432,19 +486,15 @@ class ClaudeHost(Host):
                 return False
             if kind == "result":
                 ruid = msg.get("user_message_uuid")
-                if ruid == self._wire_prompt_uuid:
+                if ruid == self._wire_prompt_uuid or (isinstance(ruid, str) and ruid in self._wire_picked):
                     self._wire_turn_id_seen = True
-                    self._wire_active = False
-                    self._wire_prompt_started = False
-                    self._bg_text_shown = False
+                    self._wire_result()
                     return False
                 if isinstance(ruid, str) and ruid:
                     return True
                 if self._wire_turn_id_seen and not self._wire_prompt_started:
                     return True
-                self._wire_active = False
-                self._wire_prompt_started = False
-                self._bg_text_shown = False
+                self._wire_result()
                 return False
             if msg.get("user_message_uuid") == self._wire_prompt_uuid:
                 self._wire_prompt_started = True
@@ -607,6 +657,20 @@ class ClaudeHost(Host):
         """
         kind = msg.get("type")
         if self._prompt_uuid is not None:
+            uid, state = self._marker(msg)
+            if isinstance(uid, str) and uid in self._picked:
+                return None
+            if uid and uid == self._steer_uuid:
+                if (self.resume_requested and msg.get("session_id")
+                        and msg["session_id"] != self.resume_requested):
+                    return None  # The caller rejects the session before accepting input.
+                if state == "queued":
+                    self._queued.set()
+                elif state == "started":
+                    self._picked.add(uid)
+                    self._steer_uuid = None
+                    self.steering.resolve("applied")
+                return None
             if kind == "command_lifecycle":
                 if (msg.get("command_uuid") == self._prompt_uuid
                         and msg.get("state") == "started"):
@@ -618,7 +682,7 @@ class ClaudeHost(Host):
                 return None
             if kind == "result":
                 ruid = msg.get("user_message_uuid")
-                if ruid == self._prompt_uuid:
+                if ruid == self._prompt_uuid or (isinstance(ruid, str) and ruid in self._picked):
                     self._prompt_started = True
                     self._turn_id_seen = True
                     self._reinterrupt = False
@@ -818,6 +882,13 @@ class ClaudeHost(Host):
                     self._emit_event(text)
                     if (msg.get("num_turns") or 0) > 0 or not msg.get("is_error"):
                         self.turn_accepted = True
+                    if self._steer_uuid:
+                        # The first interrupt may leave a queued command.
+                        self._prompt_uuid, self._steer_uuid = self._steer_uuid, None
+                        self._picked.clear()
+                        self._prompt_started = False
+                        self._reinterrupt = True
+                        continue
                     self._finish_turn_state(clear_in_flight=True)
                     return self.alive
                 else:
@@ -826,8 +897,41 @@ class ClaudeHost(Host):
         finally:
             self._finish_turn_state(clear_in_flight=False)
 
+    def _observe_tools(self, msg):
+        # Parallel tools can finish in any order. A stream fragment and
+        # the complete assistant message can announce the same tool.
+        if msg.get("type") == "stream_event":
+            event = msg.get("event") or {}
+            blocks = [event.get("content_block")] if event.get("type") == "content_block_start" else []
+        else:
+            blocks = (msg.get("message") or {}).get("content") or []
+        if not isinstance(blocks, list):
+            return
+        for block in blocks:
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") == "tool_use" and block.get("id"):
+                self._active_tools.add(str(block["id"]))
+            elif block.get("type") == "tool_result" and block.get("tool_use_id"):
+                self._active_tools.discard(str(block["tool_use_id"]))
+
+    def _send_steer(self):
+        if not self._prompt_started or not self.session_id:
+            return
+        text = self._next_steer()
+        if text is None:
+            return
+        with self._wire_lock:
+            if not self._wire_active or self._wire_prompt_uuid != self._prompt_uuid:
+                self.steering.defer()
+                return
+            self._queued.clear()
+            self._wire_pending = self._steer_uuid = str(uuid.uuid4())
+        self.proc.send_line({"type": "user", "uuid": self._steer_uuid,
+                             "message": {"role": "user", "content": [{"type": "text", "text": text}]}})
+
     def run_turn(self, prompt: str, policy: Policy = allow_all,
-                 on_tick: Any = None) -> TurnResult:
+                 on_tick: Any = None, *, attach_uuid=None) -> TurnResult:
         turn = TurnResult(prompt=prompt, started=time.time(),
                           session_id=self.session_id)
         self._turn = turn
@@ -835,23 +939,31 @@ class ClaudeHost(Host):
         self._waiting_req = None
         self.cancel_requested = False
         self.turn_accepted = False
-        self._prompt_uuid = str(uuid.uuid4())
+        self._picked.clear()
+        self._active_tools.clear()
+        self._steer_uuid = None
+        self._prompt_uuid = attach_uuid or str(uuid.uuid4())
         self._prompt_started = False
         self._reinterrupt = False
         try:
-            self._begin_turn_state(self._prompt_uuid)
-            try:
-                self.proc.send_line({
-                    "type": "user",
-                    "uuid": self._prompt_uuid,
-                    "message": {"role": "user",
-                                "content": [{"type": "text", "text": prompt}]}})
-            except OSError:
-                self._finish_turn_state(clear_in_flight=True, clear_wire_active=True)
-                raise
+            if attach_uuid:
+                with self._wire_lock:
+                    self._main_in_turn = self._turn_in_flight = True
+            else:
+                self._begin_turn_state(self._prompt_uuid)
+                try:
+                    self.proc.send_line({
+                        "type": "user",
+                        "uuid": self._prompt_uuid,
+                        "message": {"role": "user",
+                                    "content": [{"type": "text", "text": prompt}]}})
+                except OSError:
+                    self._finish_turn_state(clear_in_flight=True, clear_wire_active=True)
+                    raise
             last_tick = 0.0
             while True:
                 self._drain_pending()
+                self._send_steer()
                 now = time.time()
                 if on_tick and now - last_tick >= 1.0:
                     last_tick = now
@@ -929,10 +1041,22 @@ class ClaudeHost(Host):
                         turn.status = CANCELLED
                     if (msg.get("num_turns") or 0) > 0 or not msg.get("is_error"):
                         self.turn_accepted = True
+                    if self.steering:
+                        self.steering.close()
+                    if self._steer_uuid:
+                        if self.steering.chat and turn.status == COMPLETED and self._queued.wait(1) and self.alive:
+                            self.steering.defer(self._steer_uuid)
+                        else:
+                            self.steering.resolve("unknown", "Claude did not confirm delivery in this turn.")
+                            # Do not reuse a host that might start a second command.
+                            if turn.status in (COMPLETED, CANCELLED):
+                                self.stop()
                     self._finish_turn_state(clear_in_flight=True)
                     break
                 if self._check_session_id(msg, turn):
                     break
+                if self.steering and kind in ("user", "assistant", "stream_event"):
+                    self._observe_tools(msg)
                 self._emit_event(text)
                 if kind == "system" and subtype == "init":
                     self.start_info.setdefault("init", msg)
@@ -1061,7 +1185,8 @@ class CodexHost(Host):
         self.rpc: JsonRpc | None = None
         self.items: dict[str, dict[str, Any]] = {}
         self._seen_questions: set[str] = set()
-        self._steered: set[str] = set()
+        self._steer_request: int | None = None
+        self._question_steers: set[int] = set()
         self._active_commands: set[str] = set()
         self._start_id: int | None = None
         self._cancel_had_running_command = False
@@ -1183,7 +1308,9 @@ class CodexHost(Host):
                       "input": [{"type": "text", "text": text}]}
             req.reply = params
             steer_id = self.rpc.request("turn/steer", params, jsonrpc=False)
-            self._steered.add(steer_id)
+            self._question_steers.add(steer_id)
+            if getattr(self, "on_event", None):
+                self.on_event("question_answer", text)
             return
         if method == "mcpServer/elicitation/request":
             action = "accept" if decision.action == "allow" else "decline"
@@ -1206,6 +1333,40 @@ class CodexHost(Host):
             value = "accept"
         req.reply = {"decision": value}
         self.rpc.respond(req.rid, {"decision": value}, jsonrpc=False)
+
+    def _steer_response(self, msg):
+        if (self._steer_request is None or msg.get("id") != self._steer_request
+                or "method" in msg or self.steering is None):
+            return False
+        self._steer_request = None
+        result = msg.get("result")
+        if "error" in msg:
+            error = str(msg["error"]).lower()
+            if any(s in error for s in ("no active turn", "turn has ended", "turn is not active",
+                                        "turn already completed", "no turn in progress")):
+                self.steering.defer()
+            else:
+                self.steering.resolve("not_sent", "Codex refused the mid-turn message.")
+        elif isinstance(result, dict) and result.get("turnId") == self.turn_id:
+            self.steering.resolve("applied")
+        else:
+            self.steering.resolve("unknown", "Codex did not confirm the turn ID.")
+        return True
+
+    def _finish_steer(self, deadline):
+        # A terminal notification can overtake the reply to turn/steer.
+        while self._steer_request is not None and time.monotonic() < deadline:
+            msg = self.rpc.read_message(min(TICK, max(0.01, deadline - time.monotonic())))
+            if msg is None:
+                if not self.alive:
+                    break
+                continue
+            if _is_server_request(msg):
+                self.proc.send_line({"id": msg["id"], "error": {
+                    "code": -32800, "message": "The turn ended."}})
+            else:
+                self._steer_response(msg)
+        self._steer_request = None
 
     def _has_running_command(self) -> bool:
         waiting_item = None
@@ -1246,6 +1407,8 @@ class CodexHost(Host):
                     self._turn_in_flight = False
                     return False
                 continue
+            if self._steer_response(msg):
+                continue
             if self.turn_id is None and msg.get("id") == self._start_id:
                 if "error" in msg:
                     self._turn_in_flight = False
@@ -1283,11 +1446,10 @@ class CodexHost(Host):
                 item = params.get("item")
                 if isinstance(item, dict) and item.get("type") == "commandExecution":
                     return False
-            elif method == "turn/completed" and self.turn_id and event_turn == self.turn_id:
+            elif ((method == "turn/completed" and self.turn_id and event_turn == self.turn_id)
+                  or (method == "turn/failed" and (not event_turn or event_turn == self.turn_id))):
                 self._turn_in_flight = False
-                return self.alive
-            elif method == "turn/failed" and (not event_turn or event_turn == self.turn_id):
-                self._turn_in_flight = False
+                self._finish_steer(deadline)
                 return self.alive
         return False
 
@@ -1301,8 +1463,10 @@ class CodexHost(Host):
         self.cancel_requested = False
         self.turn_accepted = False
         self._seen_questions = set()
-        self._steered = set()
+        self._steer_request = None
+        self._question_steers.clear()
         self._active_commands.clear()
+        self._active_tools.clear()
         self._cancel_had_running_command = False
         self.turn_id = None
         try:
@@ -1321,6 +1485,12 @@ class CodexHost(Host):
                 if on_tick and now - last_tick >= 1.0:
                     last_tick = now
                     on_tick(now - turn.started, turn)
+                if self.turn_id and not early_events:
+                    text = self._next_steer()
+                    if text is not None:
+                        self._steer_request = self.rpc.request("turn/steer", {
+                            "threadId": self.session_id, "expectedTurnId": self.turn_id,
+                            "input": [{"type": "text", "text": text}]}, jsonrpc=False)
                 if self.turn_id and early_events:
                     msg = early_events.popleft()
                 else:
@@ -1352,7 +1522,9 @@ class CodexHost(Host):
                     if msg.get("method"):
                         early_events.append(msg)
                     continue
-                if msg.get("id") in self._steered and "error" in msg:
+                if self._steer_response(msg):
+                    continue
+                if msg.get("id") in self._question_steers and "error" in msg:
                     turn.errors.append(f"Cannot return the user answer: {msg['error']}")
                     turn.status = FAILED
                     self._turn_in_flight = False
@@ -1399,8 +1571,10 @@ class CodexHost(Host):
                     turn.status = FAILED
                     self._turn_in_flight = False
                     break
-            if self.cancel_requested and turn.status in (FAILED, TIMEOUT,
-                                                         COMPLETED):
+            if self.steering:
+                self.steering.close()
+                self._finish_steer(time.monotonic() + 1)
+            if self.cancel_requested and turn.status in (FAILED, TIMEOUT, COMPLETED):
                 turn.status = CANCELLED
             return turn
         finally:
@@ -1413,16 +1587,20 @@ class CodexHost(Host):
         if not isinstance(item, dict):
             return
         itype = str(item.get("type") or "")
+        item_id = str(item.get("id") or params.get("itemId") or "")
         if itype == "commandExecution":
-            item_id = str(item.get("id") or "")
             if method == "item/started":
                 self._active_commands.add(item_id)
             elif method == "item/completed":
                 self._active_commands.discard(item_id)
-        if itype in {"commandExecution", "fileChange", "mcpToolCall",
-                     "toolCall", "webSearch"}:
+        if itype in {"commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall",
+                     "toolCall", "webSearch", "collabAgentToolCall", "imageGeneration", "imageView"}:
             if method == "item/started":
+                if item_id:
+                    self._active_tools.add(item_id)
                 turn.tool_events += 1
+            elif method == "item/completed" and item_id:
+                self._active_tools.discard(item_id)
         if itype == "reasoning" and method == "item/completed":
             turn.reasoning_chars += len(json.dumps(item.get("summary") or ""))
         if itype != "agentMessage":

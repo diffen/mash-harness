@@ -49,7 +49,8 @@ def conversation_batches(directory):
     file of another conversation does not make it a reference."""
     directory = Path(directory)
     names = set()
-    paths = [directory / "conversation.json", *sorted((directory / "chat").glob("turn-*-message.md"))]
+    paths = [directory / "conversation.json", *sorted((directory / "chat").glob("turn-*-message.md")),
+             *sorted((directory / "chat").glob("turn-*-steer-*.md"))]
     for path in paths:
         try:
             text = path.read_text(encoding="utf-8", errors="replace")

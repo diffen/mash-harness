@@ -1175,7 +1175,7 @@ export function sectionParts(
       continue;
     }
 
-    if (e.type === "log" || e.type === "error" || e.type === "message" || e.type === "instructions") {
+    if (e.type === "log" || e.type === "error" || e.type === "message" || e.type === "steer" || e.type === "instructions") {
       compactParts.push({ kind: "entry", entry: e });
       continue;
     }

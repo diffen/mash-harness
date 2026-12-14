@@ -3,14 +3,93 @@
 // not stay after a reload. Mash removes them when the conversation changes mode
 // or is deleted. No runtime imports except other lib files.
 
-import { mergeAttachments } from "./attachments.ts";
+import { mergeAttachments, sameAttachments, splitAttachments } from "./attachments.ts";
+import type { WorkerStatus } from "./types";
+
+type Draft = { text: string; files: string[] };
+type SteerDraft = Draft & { id: string; staged?: string[] };
+const sending = new Map<string, SteerDraft>();
+const deliveredDrafts = new Map<string, Map<string, Draft>>();
+const restored = new Map<string, Draft>();
+
+export function steerTarget(worker: WorkerStatus) {
+  return worker.alive && worker.busy && worker.can_steer && !worker.pending_request
+    ? worker.steer_target ?? null : null;
+}
+
+export function sendingSteer(id: string) {
+  return sending.get(id);
+}
+
+export function beginSteer(id: string, steerId: string): SteerDraft | null {
+  if (sending.has(id)) return null;
+  const draft = { id: steerId, text: composerText(id), files: composerFiles(id) };
+  sending.set(id, draft);
+  restored.delete(id);
+  notifyComposer(id);
+  return draft;
+}
+
+function unchanged(id: string, draft: Draft) {
+  return composerText(id) === draft.text && sameAttachments(composerFiles(id), draft.files);
+}
+
+// Either the live event or the RPC reply can arrive first.
+export function finishSteer(id: string, steerId: string, accepted: boolean) {
+  const draft = sending.get(id);
+  if (draft?.id !== steerId) return;
+  sending.delete(id);
+  if (accepted) {
+    const drafts = deliveredDrafts.get(id) ?? new Map<string, Draft>();
+    drafts.set(steerId, { text: draft.text, files: draft.staged ?? draft.files });
+    deliveredDrafts.set(id, drafts);
+    if (unchanged(id, draft)) forgetComposerText(id);
+  }
+  notifyComposer(id);
+}
+
+export function settleSteer(id: string, steerId: string, unsent: boolean) {
+  const drafts = deliveredDrafts.get(id);
+  const draft = drafts?.get(steerId);
+  drafts?.delete(steerId);
+  if (!drafts?.size) deliveredDrafts.delete(id);
+  if (!unsent || !draft || sending.has(id)) return false;
+  const previous = restored.get(id);
+  if (composerText(id) || composerFiles(id).length) {
+    if (!previous || !unchanged(id, previous)) return false;
+  }
+  const text = [composerText(id), draft.text].filter(Boolean).join("\n\n");
+  const paths = mergeAttachments(composerFiles(id), draft.files);
+  setComposerFiles(id, paths);
+  setComposerText(id, text);
+  restored.set(id, { text, files: paths });
+  return true;
+}
+
+export function restoreSteer(id: string, workspace: string, message: string) {
+  const { body, paths } = splitAttachments(message);
+  if (paths.some((p) => p.startsWith("/") || p.split("/").includes(".."))) {
+    restoreComposerDraft(id, message, []);
+    return;
+  }
+  restoreComposerDraft(id, body, paths.map((p) => workspace.replace(/\/$/, "") + "/" + p));
+}
+
+function forgetSteers(id: string) {
+  deliveredDrafts.delete(id);
+  restored.delete(id);
+  if (sending.delete(id)) notifyComposer(id);
+}
 
 const texts = new Map<string, string>();
-const taskDrafts = new Map<string, string>();
+// A task and a chat can share a conversation ID. Keep their drafts separate.
+export function taskDraftKey(id: string) {
+  return "task:" + id;
+}
 const continueDrafts = new Map<string, string>();
 // Absolute paths of the attached files, for the same three inputs.
 const files = new Map<string, string[]>();
-const taskDraftFileLists = new Map<string, string[]>();
+
 const continueDraftFileLists = new Map<string, string[]>();
 const composerListeners = new Map<string, Set<(text: string) => void>>();
 type PendingChatDraft =
@@ -72,20 +151,19 @@ export function forgetComposerText(id: string) {
 }
 
 export function taskDraftText(id: string): string {
-  return taskDrafts.get(id) ?? "";
+  return composerText(taskDraftKey(id));
 }
 
 export function setTaskDraftText(id: string, text: string) {
-  if (text) taskDrafts.set(id, text);
-  else taskDrafts.delete(id);
+  setComposerText(taskDraftKey(id), text);
 }
 
 export function taskDraftFiles(id: string): string[] {
-  return taskDraftFileLists.get(id) ?? [];
+  return composerFiles(taskDraftKey(id));
 }
 
 export function setTaskDraftFiles(id: string, paths: readonly string[]) {
-  setList(taskDraftFileLists, id, paths);
+  setComposerFiles(taskDraftKey(id), paths);
 }
 
 export function continueDraftText(id: string): string {
@@ -105,9 +183,13 @@ export function setContinueDraftFiles(id: string, paths: readonly string[]) {
   setList(continueDraftFileLists, id, paths);
 }
 
+export function clearTaskDraft(id: string) {
+  forgetComposerText(taskDraftKey(id));
+}
+
 function forgetTaskDraft(id: string) {
-  taskDrafts.delete(id);
-  taskDraftFileLists.delete(id);
+  forgetSteers(taskDraftKey(id));
+  forgetComposerText(taskDraftKey(id));
 }
 
 function forgetContinueDraft(id: string) {
@@ -199,6 +281,7 @@ export function syncComposerMode(id: string, chat: boolean, busy: boolean, chatT
     }
     return;
   }
+  forgetSteers(id);
   forgetComposerText(id);
   const pending = pendingChatDrafts.get(id);
   if (!pending) return;
@@ -217,12 +300,13 @@ export function syncComposerMode(id: string, chat: boolean, busy: boolean, chatT
 export function allDraftFiles(id: string): string[] {
   const pending = pendingChatDrafts.get(id);
   return mergeAttachments(
-    mergeAttachments(composerFiles(id), taskDraftFiles(id)),
+    mergeAttachments(mergeAttachments(composerFiles(id), taskDraftFiles(id)), sending.get(id)?.staged ?? sending.get(taskDraftKey(id))?.staged ?? []),
     mergeAttachments(continueDraftFiles(id), pending?.files ?? []),
   );
 }
 
 export function forgetAllDrafts(id: string) {
+  forgetSteers(id);
   const hadText = texts.delete(id);
   const hadFiles = files.delete(id);
   forgetTaskDraft(id);

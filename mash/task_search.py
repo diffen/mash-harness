@@ -277,6 +277,15 @@ def extract_segments(conversation, sources: set[str]) -> list[Segment]:
                     turn_number=tnum if type(tnum) is int else None,
                 )
             )
+        for entry in d.get("task_steers", []):
+            if entry["status"] != "applied":
+                continue
+            text = _compact(entry["text"])
+            if not text:
+                continue
+            number = entry["number"]
+            segments.append(Segment(source="follow_ups", label=f"Task message to {entry['task_role']}",
+                                    text=text, turn_number=number, anchor=f"turn-{number}"))
         for item in d.get("user_instructions") or []:
             if not isinstance(item, dict):
                 continue
@@ -297,6 +306,11 @@ def extract_segments(conversation, sources: set[str]) -> list[Segment]:
         if chat_records:
             for rec in chat_records:
                 num = rec.get("number")
+                for steer in rec.get("steers", []):
+                    if steer["status"] == "applied":
+                        segments.append(Segment(source="follow_ups", label=f"Chat message {num} (mid-turn)",
+                                                text=_compact(steer["text"]), turn_number=num,
+                                                anchor=f"chat-turn-{num}"))
                 msg = _compact(rec.get("message") or "")
                 if not msg:
                     continue

@@ -384,6 +384,9 @@ class UI:
     def provider_event(self, role, provider, channel, line):
         from .activity import Activity
         with self.lock:
+            if channel == "question_answer":
+                self.show(f"[mash -> {role} / {provider} / user answer]\n{line}")
+                return
             if channel == "wire":
                 if self.debug:
                     self.debug_text(f"[{provider} / {role} / stdout]\n{line}")
@@ -395,10 +398,6 @@ class UI:
             if self.debug and channel != "event":
                 self.debug_text(f"[{provider} / {role} / {channel}]\n{line}")
             if channel == "stdin":
-                if isinstance(value, dict) and value.get("method") == "turn/steer":
-                    for item in value.get("params", {}).get("input", []):
-                        if item.get("type") == "text":
-                            self.show(f"[mash -> {role} / {provider} / user answer]\n{item['text']}")
                 return
             if self.debug:
                 # Debug display shows only the raw lines. A chat turn still

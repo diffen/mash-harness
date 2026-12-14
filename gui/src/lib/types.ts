@@ -19,6 +19,9 @@ export interface Roles {
 }
 
 export interface WorkerStatus {
+  supports_steer?: boolean;
+  can_steer?: boolean;
+  steer_target?: string | null;
   alive: boolean;
   busy: boolean;
   pending_request: RequestEvent | null;
@@ -66,8 +69,32 @@ export interface Summary {
   worker?: WorkerStatus;
 }
 
+export interface ChatSteer {
+  steer_id: string;
+  index: number;
+  text: string;
+  status: "queued" | "applied" | "not_sent" | "unknown";
+  reason?: string;
+  sent_at?: string;
+  applied_at?: string;
+}
+
+export interface TaskSteer extends ChatSteer {
+  task_role: Role;
+  number: number;
+}
+
+export interface SteerResult {
+  steer_id: string;
+  disposition: "accepted" | "not_sent";
+  refresh?: boolean;
+  reason?: string;
+}
+
 // One saved chat turn. `reply` is null when mash saved no reply file.
 export interface ChatTurn {
+  steer_id?: string;
+  steers?: ChatSteer[];
   number: number;
   after_turn_number?: number;
   message: string;
@@ -142,6 +169,7 @@ export interface AskUserRecord {
 }
 
 export interface Detail extends Summary {
+  task_steers?: TaskSteer[];
   events: MashEvent[];
   logs: AcceptedLog[];
   user_instructions: { role: string; text: string }[];
@@ -187,7 +215,9 @@ export type MashEvent = { seq?: number } & (
   // `chat` is true for a chat turn. Chat turns have their own numbers.
   | { type: "turn"; role: Role; provider: string; model: string | null; number: number; record: string; restored?: boolean; chat?: boolean }
   // The user message of a chat turn.
-  | { type: "message"; number: number; text: string }
+  | { type: "message"; number: number; text: string; steer_id?: string }
+  | ({ type: "steer"; number: number; task_role?: Role } & ChatSteer)
+  | { type: "steer_status"; number: number; task_role?: Role; steer_id: string; status: Exclude<ChatSteer["status"], "queued"> | "promoted"; reason?: string; destination?: number }
   // Saved user instructions for the next turn of a role, or a note for both roles.
   | { type: "instructions"; role: "implementer" | "reviewer" | "both"; text: string }
   // Follow-up instructions that continued a completed conversation.

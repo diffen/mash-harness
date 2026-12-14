@@ -22,6 +22,7 @@ from .config import PROVIDERS
 from .exchange import initialize_workspace
 from .output import Output, run_and_exit
 from .state import atomic_write
+from .steering import Steering
 from .ui import UI, safe_text
 
 JOURNAL = "gui-events.ndjson"
@@ -312,11 +313,30 @@ class RemoteUI(UI):
                 event["chat"] = True
             self.emit(event)
 
-    def chat_message(self, number, text):
+    def chat_message(self, number, text, *, steer_id=None):
         # User text is exact. Do not apply the GUI wording changes.
         with self.lock:
             self.end_stream()
-            self.emit({"type": "message", "number": number, "text": safe_text(text)})
+            event = {"type": "message", "number": number, "text": safe_text(text)}
+            if steer_id:
+                event["steer_id"] = steer_id
+            self.emit(event)
+
+    def chat_steer(self, number, entry):
+        with self.lock:
+            self.end_stream()
+            self.emit({**entry, "type": "steer", "number": number, "text": safe_text(entry["text"])})
+
+    def chat_steer_status(self, number, steer_id, status, reason=None, destination=None):
+        with self.lock:
+            event = dict(type="steer_status", number=number, steer_id=steer_id, status=status)
+            if self.conversation and not self.conversation.chat:
+                event["task_role"] = self.conversation.data["current_role"]
+            if reason:
+                event["reason"] = safe_text(reason)
+            if destination:
+                event["destination"] = destination
+            self.emit(event)
 
     def user_instructions(self, role, text):
         # User text is exact. Do not apply the GUI wording changes.
@@ -521,6 +541,8 @@ class Worker:
             # back between two workers.
             self.seq = last_seq(Path(args.state_dir) / args.conversation / JOURNAL)
         self.ui = RemoteUI(self.emit, debug=args.debug, next_id=self.next_seq, on_saved=self.saved)
+        self.steering = None
+        self.ui.open_steering = self.open_steering
         argv = ["--workspace", args.workspace, "--state-dir", args.state_dir]
         self.app = Application(parser().parse_args(argv), read_config(), self.ui)
         # The GUI header shows the roles, limits, and state. Do not repeat them.
@@ -578,6 +600,23 @@ class Worker:
 
     # Input
 
+    def open_steering(self, c, number):
+        provider = c.data["roles"][c.data["current_role"]]["provider"]
+        if provider not in ("claude", "codex", "test") or provider not in gui_providers():
+            return None
+        command = self.current
+
+        def publish(target):
+            self.write(dict(type="steering", command=command, target=target, supported=bool(target)))
+
+        def refuse(steer_id, reason):
+            self.write(dict(type="steer_refused", steer_id=steer_id, reason=reason))
+
+        self.steering = Steering(c, number, self.ui, publish, lambda: command <= self.cancelled, refuse)
+        if provider != "test":
+            self.write(dict(type="steering", command=command, target=None, supported=True))
+        return self.steering
+
     def read_input(self):
         for line in sys.stdin:
             try:
@@ -591,6 +630,14 @@ class Worker:
                 self.ui.answers.put(msg)
             elif kind == "interrupt":
                 self.cancel(msg.get("upto"))
+            elif kind == "steer":
+                with self.run_lock:
+                    active = self.steering
+                    accepted = (self.current is not None and self.current == msg.get("command")
+                                and self.current > self.cancelled and active is not None
+                                and active.submit(msg["target"], msg["steer_id"], msg["text"]))
+                if not accepted:
+                    self.write(dict(type="steer_refused", steer_id=msg["steer_id"]))
             elif kind == "command":
                 # The server refuses user commands during a turn. Commands that
                 # arrive during a short step, such as open, wait in the queue.
@@ -748,6 +795,7 @@ class Worker:
             try:
                 with self.run_lock:
                     self.current = None
+                    self.steering = None
                 if command_id is not None:
                     # The server accepts the next command after this message.
                     # Send `done` before `busy: false` so a client reacting to

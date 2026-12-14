@@ -2,7 +2,12 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, MessageCircleQuestion, MessageSquare, Pencil, Send, Square, Trash2, UserPlus } from "lucide-react";
 import { call } from "../lib/backend";
 import {
+  beginSteer,
+  finishSteer,
+  sendingSteer,
+  steerTarget,
   clearPendingChatDraft,
+  clearTaskDraft,
   composerFiles,
   composerText,
   continueDraftFiles,
@@ -19,9 +24,10 @@ import {
   subscribeComposerText,
   syncComposerMode,
   taskDraftFiles,
+  taskDraftKey,
   taskDraftText,
 } from "../lib/composer";
-import { splitAttachments } from "../lib/attachments";
+import { mergeAttachments, splitAttachments, withAttachments } from "../lib/attachments";
 import { canReinstateOrAddReviewer, ledgerItems, reinstateInstructionsRequired, resumeRecoveryRoles, stabilizeGroups, timelineGroups, type Entry, type Group } from "../lib/merge";
 import { atStripEnd, stripEdges, stripStep, type StripEdges } from "../lib/turnStrip";
 import { resolvePendingScroll } from "../lib/taskSearch";
@@ -37,13 +43,13 @@ import {
   TASK_OUTPUT_MODES,
 } from "../lib/timelineView";
 import { conversationState, discardAttachmentCopies, useStore, type ConversationView as View } from "../store";
-import { ROLES, type AcceptedLog, type ModeTransition, type Reopening, type Role, type RoleChoice, type Summary, type TaskOutputMode, type WorkerStatus } from "../lib/types";
+import { ROLES, type AcceptedLog, type ModeTransition, type Reopening, type Role, type RoleChoice, type Summary, type TaskOutputMode, type Detail, type SteerResult, type WorkerStatus } from "../lib/types";
 
 const IDLE: WorkerStatus = { alive: false, busy: false, pending_request: null };
 // Hide the per-conversation output selector for now. Users set the output mode in Preferences.
 const SHOW_CONVERSATION_OUTPUT_SELECTOR = false;
 import { RequestPanel } from "./RequestPanel";
-import { SentAttachments, useComposeMessage } from "./Attachments";
+import { SentAttachments, stageAttachments, useComposeMessage } from "./Attachments";
 import { DeleteTaskDialog } from "./DeleteTaskDialog";
 import { QaHistoryDialog } from "./QaHistoryDialog";
 import { ReviewFindings, type FindingsSelection } from "./ReviewFindings";
@@ -343,6 +349,41 @@ function ChangeRole({ view, role, onClose }: { view: View; role: Role; onClose: 
   );
 }
 
+// Keep a draft across a role change or the end of a task. A delayed
+// receipt must settle before a follow-up can reuse the text or files.
+function useTaskDraft(id: string, completed: boolean) {
+  const key = taskDraftKey(id);
+  const readText = completed ? continueDraftText : taskDraftText;
+  const readFiles = completed ? continueDraftFiles : taskDraftFiles;
+  const [text, setTextState] = useState(() => readText(id));
+  const [files, setFilesState] = useState(() => readFiles(id));
+  const [sending, setSending] = useState(() => !!sendingSteer(key));
+  useLayoutEffect(() => {
+    const sync = () => {
+      const locked = !!sendingSteer(key);
+      setSending(locked);
+      if (completed && !locked && (taskDraftText(id) || taskDraftFiles(id).length)) {
+        setContinueDraftText(id, [continueDraftText(id), taskDraftText(id)].filter(Boolean).join("\n\n"));
+        setContinueDraftFiles(id, mergeAttachments(continueDraftFiles(id), taskDraftFiles(id)));
+        clearTaskDraft(id);
+      }
+      setTextState(readText(id));
+      setFilesState(readFiles(id));
+    };
+    sync();
+    return subscribeComposerText(key, sync);
+  }, [id, key, completed, readText, readFiles]);
+  const setText = (value: string) => {
+    (completed ? setContinueDraftText : setTaskDraftText)(id, value);
+    setTextState(value);
+  };
+  const setFiles = (value: string[]) => {
+    (completed ? setContinueDraftFiles : setTaskDraftFiles)(id, value);
+    setFilesState(value);
+  };
+  return { text, setText, files, setFiles, sending };
+}
+
 // A completed task can continue with follow-up instructions (`/reopen TEXT`).
 // Both roles get the instructions. The implementer starts. The follow-up gets
 // its own number of reviews; the default is the saved review limit for new tasks.
@@ -350,23 +391,10 @@ function ContinueBar({ summary, findingsControl }: { summary: Summary; findingsC
   const worker = useStore((s) => s.workers[summary.id]) || IDLE;
   const [command, pending] = useCommand(summary.id);
   const defaultReviews = useStore((s) => s.defaults?.max_reviews) ?? summary.max_reviews ?? 7;
-  const [text, setTextState] = useState(() => continueDraftText(summary.id));
-  const setText = (value: string) => {
-    setContinueDraftText(summary.id, value);
-    setTextState(value);
-  };
-  const [files, setFilesState] = useState(() => continueDraftFiles(summary.id));
-  const setFiles = (paths: string[]) => {
-    setContinueDraftFiles(summary.id, paths);
-    setFilesState(paths);
-  };
-  useEffect(() => {
-    setTextState(continueDraftText(summary.id));
-    setFilesState(continueDraftFiles(summary.id));
-  }, [summary.id]);
+  const { text, setText, files, setFiles, sending } = useTaskDraft(summary.id, true);
   const [compose, staging] = useComposeMessage(summary.workspace);
   const [adding, setAdding] = useState(false);
-  const busy = pending || staging;
+  const busy = pending || staging || sending;
   // No send while mash writes pasted files: they belong to this message.
   const blocked = busy || adding;
   const [reviews, setReviews] = useState<number | null>(null);
@@ -445,37 +473,93 @@ function ContinueBar({ summary, findingsControl }: { summary: Summary; findingsC
   );
 }
 
-// The bottom of a chat: the message box. Enter sends, Shift-Enter adds a new line.
-// While a turn runs, the user can type the next message, but Send is Stop.
-function ChatComposer({ summary, findingsControl }: { summary: Summary; findingsControl: ReactNode }) {
+// The active task role and the chat implementer use the same send path.
+function MessageComposer({ summary, findingsControl, pin }: { summary: Summary; findingsControl: ReactNode; pin: () => void }) {
+  const id = summary.id;
+  const draftId = summary.chat ? id : taskDraftKey(id);
+  const role = summary.chat ? "implementer" : summary.current_role ?? summary.next_role ?? "implementer";
+  const input = useRef<TaskDescriptionHandle>(null);
+  const [sending, setSending] = useState(() => !!sendingSteer(draftId));
   const worker = useStore((s) => s.workers[summary.id]) || IDLE;
   const setToast = useStore((s) => s.setToast);
   const [command, pending] = useCommand(summary.id);
-  const [text, setTextState] = useState(() => composerText(summary.id));
-  const [files, setFilesState] = useState(() => composerFiles(summary.id));
+  const [text, setTextState] = useState(() => composerText(draftId));
+  const [files, setFilesState] = useState(() => composerFiles(draftId));
   useEffect(() => {
-    setTextState(composerText(summary.id));
-    setFilesState(composerFiles(summary.id));
-    return subscribeComposerText(summary.id, (value) => {
+    setTextState(composerText(draftId));
+    setFilesState(composerFiles(draftId));
+    setSending(!!sendingSteer(draftId));
+    return subscribeComposerText(draftId, (value) => {
+      setSending(!!sendingSteer(draftId));
       setTextState(value);
-      setFilesState(composerFiles(summary.id));
+      setFilesState(composerFiles(draftId));
     });
-  }, [summary.id]);
+  }, [draftId]);
   const setText = (value: string) => {
-    setComposerText(summary.id, value);
+    setComposerText(draftId, value);
     setTextState(value);
   };
   const setFiles = (paths: string[]) => {
-    setComposerFiles(summary.id, paths);
+    setComposerFiles(draftId, paths);
     setFilesState(paths);
   };
   const [compose, staging] = useComposeMessage(summary.workspace);
   const [adding, setAdding] = useState(false);
   const busy = worker.busy;
   // No send while mash writes pasted files: they belong to this message.
-  const canSend = (!!text.trim() || files.length > 0) && !busy && !pending && !staging && !adding;
+  const target = steerTarget(worker);
+  const locked = sending || hasPendingChatSend(id) || staging || pending;
+  const canSend = (!!text.trim() || files.length > 0) && ((summary.chat && !busy) || !!target) && !locked && !adding;
+
+  const steer = async (target: string) => {
+    const steerId = crypto.randomUUID();
+    const draft = beginSteer(draftId, steerId);
+    if (!draft) return;
+    input.current?.focusEnd();
+    pin();
+    let copies: string[] = [];
+    let submitted = false;
+    let accepted = false;
+    let refresh = false;
+    try {
+      const staged = await stageAttachments(summary.workspace, draft.files);
+      draft.staged = staged.map((a) => a.absolute);
+      copies = staged.filter((a) => a.copied).map((a) => a.absolute);
+      if (sendingSteer(draftId) !== draft) return;
+      submitted = true;
+      const result = await call<SteerResult>("conversation.steer", {
+        id, steer_target: target, steer_id: steerId, text: withAttachments(draft.text, staged),
+      });
+      accepted = result.disposition === "accepted";
+      refresh = !!result.refresh;
+      if (!accepted) setToast(result.reason === "save_failed"
+        ? "Mash could not save the message. Your draft is still in the box."
+        : summary.chat ? "The turn ended. Press Enter to send this as a new message."
+          : "The turn ended. Check the active role before you send the draft.");
+    } catch (error) {
+      if (!submitted) {
+        setToast((error as Error).message);
+      } else {
+        // A failed connection can hide a successful save. Never resend here.
+        const detail = await call<Detail>("conversation.get", { id }).catch(() => null);
+        accepted = !!detail?.task_steers?.some((s) => s.steer_id === steerId) || !!detail?.chat_turns.some((t) =>
+          t.steer_id === steerId || t.steers?.some((s) => s.steer_id === steerId));
+        refresh = accepted;
+        if (!accepted && sendingSteer(draftId) === draft) {
+          setToast("Mash could not confirm delivery. Check the conversation before you send the message again.");
+          copies = [];
+        }
+      }
+    } finally {
+      finishSteer(draftId, steerId, accepted);
+      if (refresh) void useStore.getState().openConversation(id).catch((e) => setToast(e.message));
+      if (!accepted) discardAttachmentCopies(summary.workspace, copies);
+    }
+  };
   const send = async () => {
-    if (!canSend) return;
+    if (!canSend || sendingSteer(draftId)) return;
+    if (target) return steer(target);
+    if (!summary.chat) return;
     const message = await compose(text, files);
     if (message === null) return;
     if (await command("message", { text: message })) {
@@ -483,9 +567,9 @@ function ChatComposer({ summary, findingsControl }: { summary: Summary; findings
       setFiles([]);
     }
   };
-  const resumeErr = !busy && summary.has_saved_session?.implementer ? summary.resume_error?.implementer || null : null;
+  const resumeErr = summary.chat && !busy && summary.has_saved_session?.implementer ? summary.resume_error?.implementer || null : null;
   return (
-    <div className="role-implementer border-t border-line bg-panel">
+    <div className={`role-${role} border-t border-line bg-panel`}>
       <div className="mx-auto flex max-w-[900px] flex-col gap-2 px-8 py-3">
         {resumeErr && (
           <div className="flex flex-wrap items-center gap-2 rounded-md border border-line bg-sunk px-3 py-1.5 text-[12px] text-muted">
@@ -501,14 +585,16 @@ function ChatComposer({ summary, findingsControl }: { summary: Summary; findings
         )}
         <TaskDescription
           key={summary.id}
+          ref={input}
           workspace={summary.workspace}
           value={text}
           onChange={setText}
           onStart={send}
-          // Also read-only while `message` runs, so that no chip removal deletes a copy that the message uses.
-          readOnly={hasPendingChatSend(summary.id) || staging || pending}
+          readOnly={locked}
           label="Message"
-          placeholder="Send a message to the implementer. Type @ to find a project file."
+          placeholder={!summary.chat && !worker.supports_steer
+            ? "Draft a message. Type @ to find a project file."
+            : `Send a message to the ${role}. Type @ to find a project file.`}
           enterSends
           variant="compact"
           attachments={files}
@@ -516,22 +602,27 @@ function ChatComposer({ summary, findingsControl }: { summary: Summary; findings
           onAddingChange={setAdding}
         />
         <div className="flex flex-wrap items-center gap-3">
-          {busy ? (
+          {busy || sending || staging ? (
             <>
               <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-(--role) border-t-transparent" aria-hidden />
-              <span className="text-[13px] text-muted">The implementer is working.</span>
+              <span className="text-[13px] text-muted">
+                {sending || staging ? "Sending…" : target ? `Enter sends to the ${role} after active tools finish.`
+                  : worker.supports_steer ? "Starting turn…" : summary.chat ? "The implementer is working."
+                    : `${roleName(role)} is working on turn ${summary.turn_number}.`}
+              </span>
             </>
           ) : (
             <span className="text-[12px] text-faint">Enter sends. Shift-Enter adds a new line.</span>
           )}
           <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
             {findingsControl}
-            {busy ? (
-              <Button onClick={() => call("conversation.interrupt", { id: summary.id }).catch((e) => setToast(e.message))}>
-                <Square size={12} fill="currentColor" /> Stop
+            {busy && (
+              <Button onClick={() => call("conversation.interrupt", { id }).catch((e) => setToast(e.message))}>
+                <Square size={12} fill="currentColor" /> {summary.chat ? "Stop" : "Stop turn"}
               </Button>
-            ) : (
-              <Button variant="role" disabled={!canSend} onClick={send}>
+            )}
+            {(!busy || worker.supports_steer || sending) && (
+              <Button variant="role" aria-label={busy ? "Send mid-turn message" : "Send"} disabled={!canSend} onClick={send}>
                 <Send size={13} /> Send
               </Button>
             )}
@@ -658,52 +749,24 @@ function AddReviewer({ summary, modeTransitions, onClose }: { summary: Summary; 
   );
 }
 
-function ActionBar({ view, findingsControl }: { view: View; findingsControl: ReactNode }) {
+function ActionBar({ view, findingsControl, pin }: { view: View; findingsControl: ReactNode; pin: () => void }) {
   const { summary } = view;
   const worker = useStore((s) => s.workers[summary.id]) || IDLE;
   const [command, pending] = useCommand(summary.id);
-  const [text, setTextState] = useState(() => taskDraftText(summary.id));
-  const setText = (value: string) => {
-    setTaskDraftText(summary.id, value);
-    setTextState(value);
-  };
-  const [files, setFilesState] = useState(() => taskDraftFiles(summary.id));
-  const setFiles = (paths: string[]) => {
-    setTaskDraftFiles(summary.id, paths);
-    setFilesState(paths);
-  };
-  useEffect(() => {
-    setTextState(taskDraftText(summary.id));
-    setFilesState(taskDraftFiles(summary.id));
-  }, [summary.id]);
+  const { text, setText, files, setFiles, sending } = useTaskDraft(summary.id, false);
   const [compose, staging] = useComposeMessage(summary.workspace);
   const [adding, setAdding] = useState(false);
-  const busy = pending || staging;
+  const busy = pending || staging || sending;
   // No send while mash writes pasted files: they belong to this text.
   const blocked = busy || adding;
   const [confirmAbort, setConfirmAbort] = useState(false);
   const [confirmChat, setConfirmChat] = useState(false);
-  const setToast = useStore((s) => s.setToast);
   const next = summary.next_role ?? "implementer";
 
-  if (worker.busy) {
-    const role = summary.current_role ?? next;
-    return (
-      <div className={`role-${role} border-t border-line bg-panel`}>
-        <div className="mx-auto flex max-w-[900px] flex-wrap items-center gap-3 px-8 py-3">
-          <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-(--role) border-t-transparent" aria-hidden />
-          <span className="text-[13px]">
-            <span className="font-bold text-(--role)">{roleName(role)}</span> is working on turn {summary.turn_number}.
-          </span>
-          <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
-            {findingsControl}
-            <Button onClick={() => call("conversation.interrupt", { id: summary.id }).catch((e) => setToast(e.message))}>
-              <Square size={12} fill="currentColor" /> Stop turn
-            </Button>
-          </div>
-        </div>
-      </div>
-    );
+  // Keep the input through log validation and role changes. Wait for a
+  // late receipt before the idle controls can reuse the draft.
+  if (worker.busy || sending) {
+    return <MessageComposer key={taskDraftKey(summary.id)} summary={summary} findingsControl={findingsControl} pin={pin} />;
   }
 
   if (summary.status === "completed") return <ContinueBar summary={summary} findingsControl={findingsControl} />;
@@ -906,12 +969,12 @@ export function ConversationView({ id }: { id: string }) {
       prevGroups.current = { id, groups: [] };
       return [];
     }
-    const raw = timelineGroups(view.entries, view.logs, view.chat, view.reopenings, view.modeTransitions);
+    const raw = timelineGroups(view.entries, view.logs, view.chat, view.reopenings, view.modeTransitions, view.taskSteers);
     const prior = prevGroups.current.id === id ? prevGroups.current.groups : [];
     const next = stabilizeGroups(prior, raw);
     prevGroups.current = { id, groups: next };
     return next;
-  }, [id, view?.entries, view?.logs, view?.chat, view?.reopenings, view?.modeTransitions]);
+  }, [id, view?.entries, view?.logs, view?.chat, view?.reopenings, view?.modeTransitions, view?.taskSteers]);
 
   const activeRequestId = worker.alive ? (worker.pending_request?.id ?? null) : null;
   const turnRunning = worker.alive && worker.busy;
@@ -1318,9 +1381,9 @@ export function ConversationView({ id }: { id: string }) {
           onStop={worker.busy ? () => call("conversation.interrupt", { id }).catch((e) => setToast(e.message)) : undefined}
         />
       ) : chat ? (
-        <ChatComposer summary={summary} findingsControl={findingsControl} />
+        <MessageComposer key={id} summary={summary} findingsControl={findingsControl} pin={() => { pinned.current = true; }} />
       ) : (
-        <ActionBar view={view} findingsControl={findingsControl} />
+        <ActionBar key={id} view={view} findingsControl={findingsControl} pin={() => { pinned.current = true; }} />
       )}
 
       {editRole && <ChangeRole view={view} role={editRole} onClose={() => setEditRole(null)} />}

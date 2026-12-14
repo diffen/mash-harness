@@ -32,6 +32,14 @@ def _render(parts, values):
     return re.sub(r"<([\w-]+)>", lambda m: values[m.group(1)], template)
 
 
+def _chat_input(record):
+    parts = [record["message"]]
+    for steer in record.get("steers", []):
+        if steer["status"] == "applied":
+            parts.append(f"Mid-turn user message {steer['index']}:\n\n{steer['text']}")
+    return "\n\n".join(parts)
+
+
 def _select_chat_transcript(c, *, start_number=1, upto=None, records=None, limit=TRANSCRIPT_LIMIT):
     """Return (text, omitted, kept_turn_numbers) for saved chat turns in [start_number, upto) or `records`.
 
@@ -52,7 +60,7 @@ def _select_chat_transcript(c, *, start_number=1, upto=None, records=None, limit
         reply_text = "(No reply text is saved.)" if reply is None else reply if reply.strip() else "(The reply had no text.)"
         entries.append((
             record["number"],
-            f"### Chat turn {record['number']:03d} ({outcome})\n\nUser message:\n\n{record['message']}"
+            f"### Chat turn {record['number']:03d} ({outcome})\n\nUser message:\n\n{_chat_input(record)}"
             f"\n\nAgent reply:\n\n{reply_text}",
         ))
     kept_entries, kept_nums, size = [], [], 0
@@ -95,7 +103,7 @@ def chat_user_messages(c, *, start_number=1, upto=None, limit=TRANSCRIPT_LIMIT):
             continue
         if upto is not None and record["number"] >= upto:
             continue
-        entries.append(f"Message {record['number']:03d}:\n\n{record['message']}")
+        entries.append(f"Message {record['number']:03d}:\n\n{_chat_input(record)}")
     kept, size = [], 0
     for entry in reversed(entries):
         if size + len(entry) + 2 > limit:
@@ -165,6 +173,14 @@ def _prompt_ask_user_history(history):
     return json.dumps(cleaned, ensure_ascii=False, indent=2)
 
 
+def _task_messages(d, parts, values):
+    applied = [entry["text"] for entry in d.get("task_steers", []) if entry["status"] == "applied"]
+    if applied:
+        values["task-messages"] = json.dumps(applied, ensure_ascii=False, indent=2)
+        parts.append("User instructions sent during task turns, oldest first. "
+                     "They apply to both roles. Later instructions take precedence.\n\n<task-messages>")
+
+
 def chat_prompt_details(c, message, *, new_session, number, limit=None):
     """Return (prompt, included_turn_numbers) for one chat turn.
 
@@ -228,6 +244,8 @@ def chat_prompt_details(c, message, *, new_session, number, limit=None):
         if clarify_note:
             values["clarify-note"] = clarify_note
             parts.append(BLOCKS["clarify-note"])
+    if task_derived and (new_session or d.get("chat_handoff_pending")):
+        _task_messages(d, parts, values)
     if d.get("chat_continue_pending"):
         parts.append(CHAT_BLOCKS["chat-continue-after-interrupt"])
     if not parts:
@@ -251,7 +269,7 @@ def chat_task_text(c):
     for record in c.chat_records():
         if limit_turns is not None and record["number"] > limit_turns:
             break
-        lines.append(f"Message {record['number']:03d}:\n\n{record['message']}")
+        lines.append(f"Message {record['number']:03d}:\n\n{_chat_input(record)}")
     text = conversions[0].get("text") if conversions else ""
     lines.append("Review instructions:\n\n" + (text or "Check the result of the chat."))
     return "\n\n".join(lines)
@@ -397,6 +415,7 @@ def turn_prompt(c, block, *, follow_up="", continuation=False, replacement=False
             block = "chat-to-review"
         else:
             parts.append(BLOCKS["chat-to-review"])
+    _task_messages(d, parts, values)
     selected = BLOCKS[block]
     notes = []
     if values["reopen-note"]:
