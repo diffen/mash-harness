@@ -1,27 +1,26 @@
-<h1 align="center">Mash · AI pair programming on your Mac</h1>
+<h1 align="center">MASH · Multi-Agent Super Harness using your existing subscriptions.</h1>
 
 <p align="center">
-  <strong>Fewer bugs. Higher quality. Every task.</strong><br>
-  One agent writes the code. Another checks it. Mash sends bugs back for a fix.
+  <strong>
+  Meta-harness: All your conversations with different agents, in one place. Bring your own subscription.<br>
+  AI Pair programming: One agent writes the code. Another checks it. Mash runs the implement ⇄ review loop until there are no blockers. Fewer bugs. Higher quality. Every task. <br>
+  Available on the go: Work on your computer or remotely on your phone.<br>
+  Open source: MIT license.
+  </strong>
 </p>
 
 <p align="center">
-  <a href="https://github.com/diffen/homebrew-mash/releases"><strong>Download for Mac</strong></a> &nbsp; · &nbsp;
+  <a href="https://github.com/diffen/homebrew-mash/releases"><strong>Download</strong></a> &nbsp; · &nbsp;
   <a href="#get-started">Get started</a> &nbsp; · &nbsp;
-  <a href="#use-mash-on-your-phone">Set up your iPhone</a> &nbsp; · &nbsp;
+  <a href="#use-mash-on-your-phone">Set up on your phone</a> &nbsp; · &nbsp;
   <a href="LICENSE">MIT license</a>
 </p>
 
-Tell Mash what you want once. Let Claude Code build it and Codex test it, or choose your own pair.
-Answer questions, check the changes and follow the review in one conversation on your Mac or iPhone.
 
 ## Watch the three-minute tour
 
 https://github.com/user-attachments/assets/d1066514-1a6e-411f-9adb-806636d59c87
 
-<p align="center">
-  <a href="assets/mash-tour.mp4?raw=true"><strong>Download the original video (3:00 · MP4 · 15.3 MB)</strong></a>
-</p>
 
 ## Use your existing subscriptions
 
