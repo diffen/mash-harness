@@ -15,10 +15,12 @@
 Tell Mash what you want once. Let Claude Code build it and Codex test it, or choose your own pair.
 Answer questions, check the changes and follow the review in one conversation on your Mac or iPhone.
 
-[![Watch the Mash tour. See two agents build and check a feature. Add a reviewer to a chat, find past work and keep working from your phone.](assets/mash-tour.jpg)](assets/mash-tour.mp4?raw=true)
+## Watch the three-minute tour
+
+https://github.com/user-attachments/assets/244a77df-bcec-4540-bc1b-9eab28058994
 
 <p align="center">
-  <a href="assets/mash-tour.mp4?raw=true"><strong>Download the tour (3:00 · MP4 · 15.3 MB)</strong></a>
+  <a href="assets/mash-tour.mp4?raw=true"><strong>Download the original video (3:00 · MP4 · 15.3 MB)</strong></a>
 </p>
 
 ## Use your existing subscriptions
