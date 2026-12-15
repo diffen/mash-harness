@@ -33,12 +33,14 @@ if pgrep -f "$APP/Contents/" >/dev/null; then
 fi
 
 snapshot "$DEST"
-[ "$TESTS" = 1 ] && check "$DEST"
-
-say "Building the app"
-# beforeBuildCommand in gui/src-tauri/tauri.conf.json builds mash.pyz and the GUI.
-# Incremental release compilation speeds up local rebuilds without changing release CI builds.
-(cd "$DEST/gui" && CARGO_PROFILE_RELEASE_INCREMENTAL="${CARGO_PROFILE_RELEASE_INCREMENTAL:-true}" npm run --silent desktop:build -- --bundles app) || fail "The app build failed."
+if [ "$TESTS" = 1 ]; then
+  check "$DEST" app
+else
+  say "Building the app"
+  # beforeBuildCommand in gui/src-tauri/tauri.conf.json builds mash.pyz and the GUI.
+  # Incremental release compilation speeds up local rebuilds without changing release CI builds.
+  (cd "$DEST/gui" && CARGO_PROFILE_RELEASE_INCREMENTAL="${CARGO_PROFILE_RELEASE_INCREMENTAL:-true}" npm run --silent desktop:build -- --bundles app) || fail "The app build failed."
+fi
 BUILT="$DEST/gui/src-tauri/target/release/bundle/macos/mash.app"
 [ -d "$BUILT" ] || fail "The build did not make $BUILT."
 

@@ -1,349 +1,127 @@
-<p align="center">
-  <img src="gui/public/favicon.svg" width="56" height="56" alt="mash icon" />
-</p>
-
-<h1 align="center">mash: Pair programming for AI agents</h1>
+<h1 align="center">Mash · AI pair programming on your Mac</h1>
 
 <p align="center">
-  Use your subscription: Claude Code · Codex CLI · Grok · Muse · Antigravity · OpenCode<br />
-  Python 3.11+ · Zero runtime dependencies · CLI + macOS desktop app · MIT License
-</p>
-
----
-
-`mash` (**Multi Agent Super Harness**) lets you send a task to a pair of agents (one implementer and one reviewer) rather than a single agent. The result is higher quality output because of the forced review. The implementer and reviewer pass work back and forth over plain Markdown logs until the reviewer writes `Blockers: No`.
-
-mash uses Claude Code CLI, Codex CLI, agy (Antigravity CLI), grok CLI, muse CLI and opencode CLI so you can use your existing subscriptions. Mash runs these first-party CLIs inside a deterministic Python loop, keeping your auth, skills, plugins, and MCP servers intact.
-
----
-
-## GUI
-<p align="center">
-  <img src="assets/gui-demo.gif" width="960" alt="30-second real mash desktop app recording: New Task form with live Codex usage bars and @redirect.py autocomplete, multi-project sidebar showing the completed CLI task alongside the new run, live Codex implementation and Muse review turns, and completion with no blockers" />
+  <strong>Fewer bugs. Higher quality. Every task.</strong><br>
+  One agent writes the code. Another checks it. Mash sends bugs back for a fix.
 </p>
 
 <p align="center">
-  <sub>Real <code>mash</code> desktop app session on macOS (React frontend + <code>mash serve</code>, Codex implementing, Muse reviewing, 125s run sped up to 30s): multi-project sidebar showing the completed CLI task, live Codex usage bars, <code>@</code> file autocomplete, real-time turn strip, and Muse's open-redirect audit closing on <code>Blockers: No</code>.</sub>
+  <a href="https://github.com/diffen/homebrew-mash/releases"><strong>Download for Mac</strong></a> &nbsp; · &nbsp;
+  <a href="#get-started">Get started</a> &nbsp; · &nbsp;
+  <a href="#use-mash-on-your-phone">Set up your iPhone</a> &nbsp; · &nbsp;
+  <a href="LICENSE">MIT license</a>
 </p>
 
----
+Tell Mash what you want once. Let Claude Code build it and Codex test it, or choose your own pair.
+Answer questions, check the changes and follow the review in one conversation on your Mac or iPhone.
 
-## CLI
+[![Watch the Mash tour. See two agents build and check a feature. Add a reviewer to a chat, find past work and keep working from your phone.](assets/mash-tour.jpg)](assets/mash-tour.mp4?raw=true)
+
 <p align="center">
-  <img src="assets/demo.gif" width="960" alt="30-second real mash CLI recording: Codex implements a sliding-window RateLimiter and unit tests, Grok reviews in a separate session, runs unittest, reports non-blocking feedback N1 and N2, and finishes with Blockers: No" />
+  <a href="assets/mash-tour.mp4?raw=true"><strong>Download the tour (3:00 · MP4 · 15.3 MB)</strong></a>
 </p>
 
-<p align="center">
-  <sub>Real <code>mash</code> CLI session on macOS (Codex implementing, Grok reviewing, 346s run trimmed and sped up to 30s): Codex implements a thread-safe sliding-window rate limiter and tests, Grok audits it in a separate session, runs <code>unittest</code>, reports non-blocking notes, and finishes on <code>Blockers: No</code>.</sub>
-</p>
+## Use your existing subscriptions
 
----
+**Claude Code · Codex · Antigravity · Grok · Muse · OpenCode**
 
-## Quick start
+Mix providers or use the same model in two separate sessions. You keep your sign-ins, skills, plugins and MCP servers.
+Mash runs each provider’s command-line tool on your Mac. It uses the [Agent Client Protocol (ACP)](REFERENCE.md#supported-providers) for Antigravity, Grok and OpenCode. Your provider’s terms and usage limits still apply.
 
-### Install on macOS with Homebrew (Apple Silicon, macOS 14.0+)
+## What Mash does for you
 
-Homebrew installs both the macOS desktop app (`/Applications/mash.app`) and the `mash` CLI command. Always use the full cask name `diffen/mash/mash-harness`, and put Homebrew's `bin` directory (`/opt/homebrew/bin`) before `/usr/bin` on your login shell `PATH` so `python3` resolves to Homebrew Python 3.11 or later.
+* **Catch bugs before you ship.** The reviewer checks the code against your request and can run tests. If it finds a blocker, Mash sends the review to the implementer and starts another check after the fix.
+* **Skip the copy and paste.** Mash passes the logs between agents and shares your answers with both. You can see what changed, what failed and how the team fixed it.
+* **Start with one agent.** Talk through an idea in chat. Select **Add reviewer** when you want a second opinion on the work so far.
+* **Find past work across providers.** Search a project’s chats, tasks and reviews, even if you forget which agent you used.
+* **Keep working from your phone.** Start a task, answer a question or approve a tool request from your iPhone. Tailscale connects you privately to your Mac, where the agents keep running.
+
+## Get started
+
+The Mac app is in beta. It requires **Apple Silicon, macOS 14 or later and [Python 3.11 or later](https://www.python.org/downloads/macos/)**.
+
+1. **Set up one agent.** Install a provider’s command-line tool and sign in once. If you already use it on this Mac, skip this step. [See setup links for all six providers](REFERENCE.md#supported-providers).
+2. **[Download Mash](https://github.com/diffen/homebrew-mash/releases).** Open the `.dmg` file under **Assets** for the newest release. Drag `mash.app` to **Applications** and open it.
+3. **Check your agent.** In the sidebar, select **Providers**. Look for **Available** beside your provider. If you installed a tool while Mash was open, select **Check again**.
+
+If macOS cannot verify the developer, first check that you used the release link above or the Homebrew package below. Then go to **System Settings → Privacy & Security → Open Anyway**.
+
+<details>
+<summary><strong>Install or update with Homebrew</strong></summary>
+
+Homebrew installs the Mac app, Python and the optional terminal command. Use the full package name.
 
 ```sh
 brew tap diffen/mash
 brew trust --cask diffen/mash/mash-harness
 brew install --cask diffen/mash/mash-harness
-mash --version
 open -a mash
 ```
 
-- **First launch:** macOS can block the app because it cannot verify the developer. Confirm that you installed mash from `diffen/mash/mash-harness` (or downloaded the DMG from the [public Releases page](https://github.com/diffen/homebrew-mash/releases)), then open **System Settings > Privacy & Security > Open Anyway**. Homebrew also applies quarantine to its downloads.
-- **Upgrade:** Quit `mash` (`Command-Q`) first so Homebrew does not replace the app during active turns:
-  ```sh
-  brew update
-  brew upgrade --cask diffen/mash/mash-harness
-  mash --version
-  ```
-- **Uninstall:** `brew uninstall --cask diffen/mash/mash-harness` removes the app and `mash` command while leaving `~/.mash` intact.
-- **Direct DMG download & bug reports:** Download the macOS DMG from [Releases](https://github.com/diffen/homebrew-mash/releases) and report issues at [diffen/homebrew-mash/issues](https://github.com/diffen/homebrew-mash/issues).
+The app uses `python3` from your login shell. Put `/opt/homebrew/bin` before `/usr/bin` on your `PATH` or set `MASH_PYTHON` to the Python executable.
 
-### Install or run from source (macOS or Linux)
-
-#### CLI
-
-Requires **Python 3.11+**.
+To update, quit Mash with **Command-Q** first. Then run these commands.
 
 ```sh
-# Install into your Python environment
-python3 -m pip install .
-
-# Or run straight from the repo without installing
-python3 -m mash
-
-# Or build a single-file zipapp (stdlib only; still requires Python 3.11+)
-python3 scripts/build_zipapp.py
-./dist/mash --workspace /path/to/your/repo
+brew update
+brew upgrade --cask diffen/mash/mash-harness
 ```
 
-#### Desktop app (GUI)
-
-To build on macOS, install Python 3.11 or later, Node.js (20.19 or later in the 20.x series, or 22.12 or later), rustup, and the Xcode Command Line Tools (`xcode-select --install`). Rustup selects the Rust version in [rust-toolchain.toml](gui/src-tauri/rust-toolchain.toml). The app uses `python3` from your login shell `PATH`. Set `MASH_PYTHON` to use a different Python executable. [Tauri build prerequisites](https://v2.tauri.app/start/prerequisites/#macos)
-
-Quit mash if it is open. Run this command from the repo root to build, install, and open `~/Applications/mash.app`.
-
-```sh
-./scripts/copy_to_applications.sh --skip-tests
-```
-
-The script builds from a copy of your source and installs the app without `sudo`. Add `--no-open` to install without opening the app.
-
-To build an app bundle without installing it, run these commands from the repo root.
-
-```sh
-cd gui
-npm ci
-npm run desktop:build -- --bundles app
-```
-
-The build puts `mash.app` in `gui/src-tauri/target/release/bundle/macos/`. The app contains the mash backend and uses your installed Python.
-
-### First run
-
-Start mash inside any project folder (or pass `--workspace /path/to/repo`):
-
-```sh
-mash
-```
-
-On first launch, mash detects your installed provider CLIs, asks you to pick an implementer and reviewer, and saves the choices to `~/.mash/config.toml`. Use `/roles all` to pick specific models and reasoning efforts, or override them for a single run:
-
-```sh
-mash --implementer claude --implementer-model sonnet --implementer-effort high \
-     --reviewer codex --reviewer-effort medium
-```
-
-Type your task at `mash>` (you can reference workspace files with `@path` or `@"path with spaces"` and recall the last 1,000 lines with Up/Down arrows):
-
-```text
-mash> Audit @api/auth.py for session fixation and add regression tests
-```
-
-Want to kick the tires offline without touching any provider quota?
-
-```sh
-python3 -m mash --implementer test --reviewer test
-```
-
-The test agent writes scripted protocol logs and finishes the loop with `Blockers: No` without implementing your task — use it to explore the harness, and switch to a real provider for actual work.
-
----
-
-## Supported providers
-
-Install and sign in to whichever first-party CLIs you already use. Mix any two providers — or use the same provider and model for both roles (mash still runs two isolated sessions).
-
-| Provider | Host protocol | Model & effort discovery | Notes |
-|---|---|---|---|
-| **Claude Code** (`claude`) | `claude -p` bidirectional `stream-json` | Live discovery + `--effort` | Supports `Provider default` (your config) and `Claude recommended` (`default` alias). |
-| **Codex CLI** (`codex`) | `codex app-server --listen stdio://` | `model/list` + reasoning effort | Applies `model_reasoning_effort` at session start and `effort` on each `turn/start`. |
-| **Grok** (`grok`) | `grok agent --no-leader stdio` (ACP) | ACP config options + effort check | Requires Grok **1.0.30+**. Grok 1.x: workspace-scoped host filesystem relay. Grok 2.x: Grok does its own file access (no mash path checks); permission requests are relayed. |
-| **Muse** (`muse`) | `muse serve` over MSP | Live model selection | Tested on Muse Code 1.2.1 (macOS arm64). Explicit effort values are rejected until per-model support is verified. |
-| **Antigravity** (`antigravity`) | `agy acp` | ACP models + thinking levels | Sign in to `agy`. See [Antigravity ACP setup](https://antigravity.google/docs/cli/acp). |
-| **OpenCode** (`opencode`) | `opencode acp` | ACP models + effort levels | Mash supports OpenCode **2.4.6+** (the version that passed the mash live checks). Uses the models of the providers that you configured in OpenCode. |
-| **Test agent** (`test`) | Built-in offline host | — | Deterministic scripted agent for trying mash or running tests without accounts. |
-
-Check your local provider setup any time:
-
-```sh
-mash doctor          # Check CLI versions and permission relay support
-mash doctor --deep   # Run a tiny live turn through each ready provider (uses quota)
-```
-
-You only need the providers that you use. `mash doctor` lists every provider, but a provider that is not installed is not a problem. The check fails only when no provider is ready, when a provider of your effective roles is not ready, or when a deep check fails. The effective roles use the same rules as a task: `--implementer` and `--reviewer` replace the saved `[roles]` values, and `--reviewer none` means no reviewer. An `[agents.<name>]` section alone does not select a provider.
-
----
-
-## Why mash?
-
-- **Single agents grade their own homework.** Even running the *same* model in two separate sessions catches bugs the implementer rationalized away. Pairing two different providers — say, Claude Code implementing and Codex reviewing — catches even more.
-- **Deterministic harness, zero LLM glue.** Mash is plain Python, not an agent-of-agents. Control flow depends on exactly one line: `Blockers: Yes` or `Blockers: No` at the top of the review log.
-- **Uses the subscriptions and setups you already have.** Mash talks to each provider's native interactive host protocol (not one-shot `exec` wrappers or raw API keys). Your local config, skills, plugins, and MCP servers work out of the box.
-- **Peers, not boss and subordinate.** Neither role outranks the other. A blocker is a reasoned request, not an order. When the implementer and reviewer disagree — or hit a product decision — either agent calls its native user-question tool, mash prompts *you* mid-turn, and your decision is injected into both roles.
-- **Zero runtime dependencies.** The CLI and `mash serve` run on the Python 3.11+ standard library alone. `scripts/build_zipapp.py` packages mash into a single zipapp (`dist/mash`) that still requires Python 3.11+.
-
----
-
-## Key workflows
-
-### Start as a chat, upgrade to a review (`/review`)
-
-Not every question needs a two-agent review loop. Set the reviewer to `none` (`--reviewer none`, `/roles reviewer` → `none`, or the X button of the Reviewer box in the desktop app) to get a fast single-agent chat at `mash chat>` with no protocol logs and no review limit.
-
-When a quick chat turns into a real change, upgrade it in place:
-
-```text
-mash chat> /review Check edge cases around token expiry
-```
-
-Mash asks you to pick a reviewer and review limit, has the implementer write a cumulative implementation log of the chat result, and starts the full review loop in the same conversation.
-
-In the desktop app, `Enter` sends a chat message and `Shift-Enter` inserts a newline. Mash stores chat history in `chat/` inside the external conversation directory and creates nothing under `.mash/exchange/` until you add a reviewer.
-
-### Send instructions while an agent works
-
-In the desktop app, you can send messages to **either task role** and in chat when the active agent uses Claude Code or Codex. Type in the message box and press Enter or select **Send**. You can attach files. Answer any permission request or question first.
-
-Mash saves each message and waits for all active tools to finish. It then sends all waiting messages together in the order you sent them. Each message keeps its own entry and delivery status in the timeline. **Sent mid-turn** means the provider accepted it. Sending a message does not stop a running command.
-
-- In a task, the box names the current role. Both roles get confirmed instructions in later task prompts. If the role changes before delivery, check the draft before sending it again.
-- In chat, a saved message that arrives too late can start the next turn after a normal reply. If the turn already closed, the draft stays in the box.
-
-**Stop** or **Stop turn** cancels the turn. Use **Restore** to put an unsent message back in the box if you already have a draft. If you see **Delivery unknown**, check the conversation before you send the message again.
-
-### Native questions, permissions, and `/yolo`
-
-- **Permissions stay interactive.** Tool approvals pass straight through to you and are never written into Markdown logs.
-- **Yolo mode (`--yolo`, `--permission-mode bypass`, or `/yolo`)** approves tool actions one at a time without prompting. Toggle it back off mid-conversation with `/yolo off`. For safety, `config.toml` cannot enable yolo globally.
-- **Questions always reach you.** Even in yolo mode, intercepted native user-question tools pause and ask you directly (numbered choices, multi-select with commas, or free text) and share your answer with both agents.
-
-### Mid-flight control, resume, and reopen
-
-- **Stop a turn without losing progress:** `Ctrl-C` cancels only the active turn and returns you to the prompt with workspace edits intact. `Ctrl-C` at the prompt exits mash (and prints resume instructions if an incomplete conversation is active).
-- **Swap models mid-conversation:** Stop a turn and run `/roles implementer` or `/roles reviewer` to switch providers, models, or reasoning effort (e.g., if you hit a usage cap). The new session automatically receives the task, accepted logs, saved user answers, and notice of any partial work.
-- **Pick up later (`/resume`):** Restores saved conversation settings (ignoring startup flags), repairs any missing workspace exchange logs from canonical history, and resumes exact provider sessions when available.
-- **Continue finished work (`/reopen TEXT`):** Reopens a *completed* conversation with follow-up instructions delivered to both roles (great for addressing non-blocking feedback or adding a follow-up with full context).
-- **Review cap (`--max-reviews N`):** Defaults to 7 accepted reviews. If blockers still remain at the limit, mash asks whether to add more reviews, accept with blockers, or abort.
-
----
-
-## Desktop app (macOS)
-
-The desktop app and CLI share your saved conversations. You can continue a task or chat in either interface. Close a conversation in Terminal before you open it in the app. The Mac app and its paired iPhone can use one live conversation together.
-
-Highlights:
-- **Multi-project sidebar** with concurrent conversations across projects, pinned projects that you can drag to reorder, favorites (stars), hide/show filtering, and persistent multi-drafts.
-- **Live timeline + single-line turn strip** showing streaming agent activity, blocker status pills, formatted Markdown logs, and configurable local file links (**Show in Finder** by default, **Visual Studio Code**, **Cursor**, **Zed**, **Windsurf**, **Sublime Text**, or **Copy path** — editors jump straight to the cited line for regular files, while Finder reveals the file and handles folders, app bundles, or unavailable editors as fallback).
-- **Review findings** in the conversation controls after the first accepted review. In chat with review history, it appears beside **Send**. Open it to see counts and filter by severity, repeated reports, open findings, or review. Select a finding to read its reports, replies, and closure. **Back to conversation** returns to the timeline. **Open source log** takes you to the accepted log. Older logs can have gaps or omit closure reasons. Using the view makes zero model calls and uses zero model tokens. The log format adds text to normal task turns.
-- **Inline prompts & `@file` mentions** for tool permissions, native user questions, and workspace file references.
-- **Provider usage summaries** right in the New Task and Providers views, plus macOS notifications, dock badges, and optional completion/input chimes (`Cmd+,` Preferences).
-
-See the [Homebrew install instructions](#install-on-macos-with-homebrew-apple-silicon-macos-140) or [build the app from source](#desktop-app-gui).
-
----
-
-### Use mash on your phone
-
-Install or [upgrade the macOS app with Homebrew](#install-on-macos-with-homebrew-apple-silicon-macos-140). Open **Help → Use mash on your phone** or **Preferences → Phone access**. Select **Enable phone access**. Keep the computer awake with mash open.
-
-1. Mash checks for [Tailscale](https://tailscale.com/download) 1.106.4 or later on the computer. This app connects your devices over a private network. Install it on both devices and sign in with the same account. If a step is missing, follow the instructions in mash. It checks again automatically.
-2. Scan the QR code and open the link. On iPhone, follow the steps to add mash to your Home Screen. Open the new icon to start pairing. You can also continue in Safari without notifications.
-3. Compare the codes on both screens. If they match, select **Allow access** on the computer. The phone opens your work automatically.
-
-Approve only your own phone. Each approved phone can use all current and future mash projects, including hidden conversations, file previews and uploads. Agents can run tools with your computer account. Mash leaves your Tailscale access rules unchanged.
-
-On the phone, **Conversations** shows requests first. Tap a conversation to read it. Tap **Reply** or **Continue task** to write a message. Use the paperclip to attach a photo or file. To start a conversation, tap **New** and select **Chat** or **Task**. A task includes a reviewer.
-
-For iPhone alerts, tap **Enable alerts**, then **Allow** in the Home Screen app after pairing. Mash sends a test notification to that phone. Check Notification Center for **Alerts are working!** Mash restores alerts automatically while it has permission. To turn them off, tap the bell in **Conversations**, then tap **Disable alerts**.
-
-Mash restores phone access for approved phones when the desktop app starts or Tailscale reconnects. If you lose access, open **Phone access** on the computer to see what to do. **Turn off** keeps access off until you select **Enable phone access** again. Mash must be running. After a Mac restart, open mash or add it to Login Items to start it when you sign in.
-
-Use the same browser or Home Screen icon next time. Mash connects automatically, even after 30 minutes of inactivity. For a sensitive action, such as deletion or a lasting tool permission, check the details on your phone before you confirm. Anyone with your phone unlocked can use mash. Protect it with a screen lock.
-
-**iPhone Lockdown Mode** can stay on. If the browser cannot save a key, mash uses a protected cookie for this site. If you use Safari, use a regular tab. If an earlier setup stopped with an IndexedDB error, start pairing again on the updated computer and scan the code.
-
-To disconnect a lost phone, go to **Preferences → Phone access → Approved phones** and select **Remove**.
-
-## Interactive commands
-
-| Command | Action |
-|---|---|
-| `/roles` | Show current role assignments. |
-| `/roles implementer` | Change the implementer provider, model, and reasoning effort. |
-| `/roles reviewer` | Change the reviewer provider, model, and reasoning effort. |
-| `/roles all` | Configure both roles before starting a new conversation. |
-| `/save-defaults` | Save current role choices to `~/.mash/config.toml` (preserves comments and other keys). |
-| `/max-reviews [N]` | Show or set the total accepted-review limit. During an incomplete conversation, `N` must exceed the current limit. Chats refuse `/max-reviews N`. |
-| `/status` | Show workspace, roles, models, efforts, yolo state, turn, and review counts. |
-| `/implementer [TEXT]` | Start the implementer turn (with optional instructions for this turn). |
-| `/reviewer [TEXT]` | Start the reviewer turn (with optional instructions for this turn). |
-| `/clarify TEXT` | Save a note delivered once to both roles on their next turn. |
-| `/clear`, `/new` | Abort the current incomplete task, or leave a chat saved (use `/resume` to continue it). |
-| `/abort` | Abort the current incomplete task (refused in a chat — use `/clear` to leave). |
-| `/resume` | Pick an incomplete conversation or chat for this workspace. |
-| `/reopen TEXT` | Continue a completed conversation with follow-up instructions for both roles. |
-| `/yolo` / `/yolo off` | Turn automatic one-action tool approvals on or off. |
-| `/review [TEXT]` | In a chat: attach a reviewer and transition into the review loop. |
-| `/help` | Show command help. |
-
----
-
-## Configuration & storage
-
-<details>
-<summary><strong>Personal config (<code>~/.mash/config.toml</code>) &amp; effort precedence</strong></summary>
-
-All sections are optional. Unknown keys raise an error, and mash never loads project-local config files.
-
-```toml
-schema_version = 1
-
-[roles]
-implementer = "claude"
-reviewer = "codex"
-implementer_model = ""
-reviewer_model = ""
-implementer_effort = ""
-reviewer_effort = ""
-
-[conversation]
-max_reviews = 7
-ctrl_c_cleanup_seconds = 10
-
-[permissions]
-mode = "relay"
-```
-
-- Set `reviewer = "none"` in `[roles]` to default to chat mode.
-- Optional `[agents.claude]`, `[agents.codex]`, `[agents.grok]`, `[agents.muse]`, `[agents.antigravity]`, `[agents.opencode]`, and `[agents.test]` sections accept `model`, `effort`, and the matching `preset`.
-- **Effort precedence:** `/roles` → CLI flag → `[roles]` key → `[agents.<provider>]` key → provider default. An empty effort string (`""`) in `[roles]` selects the provider default and does not fall through to `[agents.<provider>]`. Explicit effort values are validated against the model's supported levels before any task prompt is sent.
-- **Yolo cannot be set in `config.toml`** — pass `--yolo` / `--permission-mode bypass` or use `/yolo`.
+To remove the app and terminal command, run `brew uninstall --cask diffen/mash/mash-harness`. This keeps your saved conversations in `~/.mash`.
 
 </details>
 
-<details>
-<summary><strong>Saved conversations, exchange logs, and debug mode</strong></summary>
+## Try your first task
 
-Mash stores canonical state outside your repo under `~/.mash` (override with `--state-dir DIR` or `MASH_STATE_DIR`; personal config stays at `~/.mash/config.toml`). Files are written with owner-only permissions.
+1. Select **Add project** beside **Projects**. Choose a folder on your Mac. Mash opens a new conversation form.
+2. Type what you want or select **Dictate** and speak. In the tour, we ask for a change to a notes app.
 
-Each conversation directory contains:
-- `conversation.json` — effective settings, provider session IDs, turn state, and acceptance records.
-- `history/turn-NNN-implementation-log.md` and `history/turn-NNN-review-log.md` — canonical accepted pair for each turn (or `chat/` for chats before a reviewer is added).
-- `events.ndjson` and `*-wire.ndjson` — full prompts, agent output, questions, permission decisions, and process results.
+   > Add dark mode to my notes app.
 
-Inside the workspace, agents read and write turn logs under `<workspace>/.mash/exchange/<conversation-id>/history/`. Mash retains role-written logs there without auto-pruning in v1. Full prompts appear on screen only with `mash --debug`, though they are always saved externally. Mash filters terminal control sequences before display; it does not redact secrets from provider output or saved records.
+3. If you see **New chat**, select **Add reviewer**. Choose an **Implementer** to make the change and a **Reviewer** to check it. You can use one provider for both. Leave automatic approval off to see tool permission requests.
+4. Select **Start task**. Answer questions in the conversation. Mash shares your answers with both agents.
+5. Open **Review findings** after the first review. Select a finding to see the report, the fix and the result of the next check. Try the change yourself.
 
-Manage saved conversations from the CLI:
+### What a second agent can catch
 
-```sh
-mash conversations list
-mash conversations delete CONVERSATION_ID
-mash conversations list --state-dir /absolute/path/to/state
-```
+In the tour, the switch works until the reviewer reopens the app. It starts in light mode.
+The reviewer reports a blocker. The implementer fixes the bug and adds a test.
+The reviewer runs the test and opens the app again. Dark mode stays on.
 
-Deletion displays both the canonical directory and the workspace exchange directory, requires confirmation, and leaves `.mash/.gitignore` and other conversations untouched.
+![The implementer adds the switch. The reviewer finds a bug. The implementer fixes it and adds a test. The reviewer verifies the fix.](assets/mash-review.png)
 
-</details>
+The default limit is seven reviews. If a blocker remains at the limit, you can add reviews, accept the result with blockers or stop the task.
 
-<details>
-<summary><strong>Provider-specific notes (Claude, Codex, Grok, Muse, Antigravity, OpenCode)</strong></summary>
+### Change direction as you work
 
-- **Model & effort discovery:** `/roles` queries each provider once per command (20-second timeout, no task prompt sent): Claude initialization + `get_settings`, Codex `model/list` + `config/read`, and Grok/Antigravity/OpenCode ACP session config options.
-- **Grok (1.0.30+):** Mash forces permission requests per session without editing your Grok config. For Grok's host filesystem methods (`fs/write_text_file`, etc.), writes are restricted to the workspace (including `.mash/exchange/`) and reads also allow Grok user/bundled skills, Claude user skills/plugin cache, and shared skills in `~/.agents/skills` (honoring `GROK_HOME` and `CLAUDE_CONFIG_DIR`). Shell writes are not governed by that allow-list and go through normal permission prompts. Grok 2.x (for example the Homebrew `grok-build` 2.0.15) reads and writes files in its own process and does not use these methods, so the allow-list does not apply to it; its write permission requests still come to you (or are approved automatically in yolo mode). Grok 2.x also has its own sign-in: if mash reports that Grok is not signed in, run `grok login` with the command that mash names. With Grok 2.x, the desktop app shows your plan usage (for example the weekly limit and the reset time) from `grok usage --json`. Writes targeting only the running role's assigned log are auto-approved; a single Write or exact Edit approval is reused once for the matching file operation. If you grant a Grok session-level approval and later run `/yolo off`, mash resets the Grok session to clear the grant while carrying forward accepted logs and user instructions.
-- **Antigravity:** Runs `agy acp` with your signed-in account and relays native forms/questions and one-action yolo approvals. If Antigravity cannot read a saved session, mash preserves its ID so you can retry or swap the role.
-- **OpenCode (2.4.6+):** Runs `opencode acp` with your OpenCode configuration, providers, and agents. Mash supports OpenCode 2.4.6 and later because 2.4.6 is the version that passed the mash live checks; mash refuses older versions with an update instruction. (OpenCode 1.x does not give its native `question` tool to ACP clients.) Mash relays native questions (for a multiple choice, enter `1, /other TEXT` to add your own answer to the selected options) and the permission requests that your OpenCode permission rules ask for. In OpenCode 2 these rules are in the `permissions` array, for example `{"action": "shell", "resource": "*", "effect": "ask"}`. With the OpenCode default rules, most tools run without a request. Mash approves only these log writes automatically: a `write` of the assigned log, or a `patch` that adds or updates only that file and names it with its exact absolute path. Mash keeps your agent and its permission rules. A chat works with any agent. Before a task turn, which must write a log, mash stops if the session uses the read-only `plan` agent: set `default_agent` to an agent that can write files and retry. If the session still uses `plan`, use `/reset-session <role>`. If OpenCode reports that a saved session does not exist, mash starts a new session. OpenCode does not report subscription limits, so the desktop app usage summary shows it as unsupported.
-- **OpenCode default model:** Since OpenCode 2.4.5, without a configured `model`, OpenCode uses the model of your latest saved session (in any project) for a new session. A `/roles` effort lookup for another model sets that model in a temporary session. Mash deletes that session after the lookup, and a per-user lock makes other mash model reads and OpenCode session starts wait until the delete is done. The lock is in the private directory `/tmp/mash-<uid>`. The path does not depend on `~/.mash`, `--state-dir`, `MASH_STATE_DIR`, or `TMPDIR`, so all mash processes use the same lock. If mash cannot use the lock, the provider list shows OpenCode as `cannot start` with the reason; an update of OpenCode does not correct this. A role session is a real session, so a role with an explicit model can change the default for a later role with `Provider default`. Mash shows the model that a `Provider default` role uses and checks an explicit effort against that model before task work. To fix the model, set `model` in your OpenCode configuration or select a model for each OpenCode role.
-- **Muse:** Runs `muse serve` over MSP. Live release checks passed with Muse Code 1.2.1 on macOS arm64 (permissions, native questions, yolo toggling, cancellation, exact session resume, model selection, workspace log exchange, and reviewer cleanup). Keep effort at provider default — mash rejects explicit Muse effort values until per-model support is verified.
+| What you want to do | How to do it in Mash |
+| --- | --- |
+| Talk through an idea first | Select **×** on the Reviewer card and **Start chat**. When you want a second opinion, select **Add reviewer** in that chat. |
+| Show the agent what you see | Paste a screenshot, select **Attach files** or type `@` to find a project file. Use **Dictate** for voice input. |
+| Add a detail while an agent works | With Claude Code or Codex, type the instruction and select **Send**. Mash delivers it after active tools finish. |
+| Switch providers at a usage limit | Check usage in **Providers** where available. Stop the turn, then edit the role. The new agent gets the task, accepted logs and your answers. |
+| Return to a finished feature | Open the conversation, add instructions and select **Continue task**. Both agents get the follow-up. |
 
-</details>
+## Use Mash on your phone
+
+Your iPhone connects to the running Mac app over a private [Tailscale](https://tailscale.com/download) network.
+**Keep your Mac awake, online and running Mash.** Both screens show the same work. Closing the phone page leaves the task running.
+
+1. Install Tailscale on both devices. Use version 1.106.4 or later on the Mac. Sign in with the same account.
+2. On the Mac, open **Preferences → Phone access** and select **Enable phone access**.
+3. Scan the QR code with your iPhone. For alerts, add Mash to your Home Screen and open the new icon. You can also use Safari without alerts.
+4. Compare the codes on both screens. If they match, select **Allow access** on your Mac.
+
+Open **Conversations** to see requests that need your answer first. Tap **Enable alerts** in the Home Screen app to get notifications. Tap **New** to start a chat or task. Tap the paperclip to send a photo or file.
+
+**Approve only your own phone.** It can access all current and future projects, including hidden conversations. Agents can run tools with your Mac account. To disconnect a phone, select **Preferences → Phone access → Approved phones → Remove**.
+
+### Where your work goes
+
+Mash saves conversations on your Mac. The private phone connection does not change how your selected AI providers process prompts and files. Their data policies still apply. [Read about storage and permissions](REFERENCE.md#configuration-and-storage).
 
 ---
 
-## License
+Mash stands for **Multi-Agent Super Harness**. It is open source under the [MIT license](LICENSE).
 
-MIT — see [LICENSE](LICENSE).
+[Desktop guide and phone help](REFERENCE.md#desktop-app) · [Providers](REFERENCE.md#supported-providers) · [Build from source](REFERENCE.md#build-from-source) · [Terminal commands](REFERENCE.md#terminal) · [Report a bug](https://github.com/diffen/homebrew-mash/issues)

@@ -291,77 +291,79 @@ PY
   )
 }
 
-# Run the Python tests, the GUI tests, the type check, and the Rust tests in
-# parallel in the copy at $1.
-check() {
-  local dest="$1"
+# Run the independent checks in parallel. In app mode, build the inputs
+# once and reuse the release dependencies for the Rust tests and bundle.
+check() (
+  local dest="$1" mode="${2:-dev}"
   say "Running the Python, GUI, and Rust checks in parallel"
-  (
-    local log_dir
-    log_dir="$(mktemp -d "${TMPDIR:-/tmp}/mash-check.XXXXXX")"
-    local py_pid="" gui_test_pid="" gui_type_pid="" rust_pid=""
+  log_dir="$(mktemp -d "${TMPDIR:-/tmp}/mash-check.XXXXXX")" || fail "Cannot create the check directory."
+  cleanup() {
+    local pid
+    for pid in $(jobs -pr); do
+      kill "$pid" 2>/dev/null || true
+    done
+    rm -rf "$log_dir"
+  }
+  trap cleanup EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
 
-    cleanup() {
-      local pid
-      for pid in "$py_pid" "$gui_test_pid" "$gui_type_pid" "$rust_pid"; do
-        [ -n "$pid" ] && kill "$pid" 2>/dev/null || true
-      done
-      py_pid="" gui_test_pid="" gui_type_pid="" rust_pid=""
-      rm -rf "$log_dir"
-    }
-    trap 'cleanup; exit 130' INT
-    trap 'cleanup; exit 143' TERM
-    trap cleanup EXIT
-
-    run_python_tests "$dest" >"$log_dir/python.log" 2>&1 &
-    py_pid=$!
-    (cd "$dest/gui" && exec npm test --silent) >"$log_dir/gui-test.log" 2>&1 &
-    gui_test_pid=$!
-    (cd "$dest/gui" && exec npm run --silent typecheck) >"$log_dir/gui-typecheck.log" 2>&1 &
-    gui_type_pid=$!
-    (cd "$dest/gui/src-tauri" && exec cargo test --lib --quiet) >"$log_dir/rust.log" 2>&1 &
-    rust_pid=$!
-
-    local py_rc=0 gui_test_rc=0 gui_type_rc=0 rust_rc=0
-    wait "$py_pid" || py_rc=$?
-    wait "$gui_test_pid" || gui_test_rc=$?
-    wait "$gui_type_pid" || gui_type_rc=$?
-    wait "$rust_pid" || rust_rc=$?
-    py_pid="" gui_test_pid="" gui_type_pid="" rust_pid=""
-
-    local failed=0
-    if [ "$py_rc" -eq 0 ]; then
-      printf '  [ok] Python tests: %s\n' "$(tail -n 1 "$log_dir/python.log")"
+  local failed=0
+  finish_check() {
+    local pid="$1" name="$2" log="$3"
+    if wait "$pid"; then
+      if [ "$log" = python ]; then
+        printf '  [ok] %s: %s\n' "$name" "$(tail -n 1 "$log_dir/$log")"
+      else
+        printf '  [ok] %s\n' "$name"
+      fi
     else
-      printf '  [FAIL] Python tests\n' >&2
-      cat "$log_dir/python.log" >&2
+      printf '  [FAIL] %s\n' "$name" >&2
+      cat "$log_dir/$log" >&2
       failed=1
     fi
-    if [ "$gui_test_rc" -eq 0 ]; then
-      printf '  [ok] GUI tests\n'
-    else
-      printf '  [FAIL] GUI tests\n' >&2
-      cat "$log_dir/gui-test.log" >&2
-      failed=1
-    fi
-    if [ "$gui_type_rc" -eq 0 ]; then
-      printf '  [ok] GUI type check\n'
-    else
-      printf '  [FAIL] GUI type check\n' >&2
-      cat "$log_dir/gui-typecheck.log" >&2
-      failed=1
-    fi
-    if [ "$rust_rc" -eq 0 ]; then
-      printf '  [ok] Rust tests\n'
-    else
-      printf '  [FAIL] Rust tests\n' >&2
-      cat "$log_dir/rust.log" >&2
-      failed=1
-    fi
+  }
 
-    [ "$failed" -eq 0 ]
-  ) || fail "One or more checks failed. Correct them, or use --skip-tests."
-}
+  run_python_tests "$dest" >"$log_dir/python" 2>&1 &
+  local py_pid=$!
+  (cd "$dest/gui" && exec npm test --silent) >"$log_dir/gui-test" 2>&1 &
+  local gui_test_pid=$!
+
+  if [ "$mode" = app ]; then
+    (cd "$dest/gui" && exec npm run --silent build:backend) >"$log_dir/backend" 2>&1 &
+    local backend_pid=$!
+    # npm run build includes the TypeScript check.
+    (cd "$dest/gui" && exec npm run --silent build) >"$log_dir/gui-build" 2>&1 &
+    local gui_build_pid=$!
+    finish_check "$backend_pid" "Bundled backend build" backend
+    finish_check "$gui_build_pid" "GUI type check and build" gui-build
+    if [ "$failed" = 0 ]; then
+      export CARGO_PROFILE_RELEASE_INCREMENTAL="${CARGO_PROFILE_RELEASE_INCREMENTAL:-true}"
+      local min_macos
+      min_macos="$(cd "$dest/gui/src-tauri" && node -p 'require("./tauri.conf.json").bundle.macOS.minimumSystemVersion')"
+      (cd "$dest/gui/src-tauri" && exec env MACOSX_DEPLOYMENT_TARGET="$min_macos" \
+        cargo test --lib --release --features tauri/custom-protocol --quiet) >"$log_dir/rust" 2>&1 &
+      finish_check "$!" "Rust tests" rust
+    fi
+  else
+    (cd "$dest/gui" && exec npm run --silent typecheck) >"$log_dir/gui-type" 2>&1 &
+    local gui_type_pid=$!
+    (cd "$dest/gui/src-tauri" && exec cargo test --lib --quiet) >"$log_dir/rust" 2>&1 &
+    local rust_pid=$!
+    finish_check "$gui_type_pid" "GUI type check" gui-type
+    finish_check "$rust_pid" "Rust tests" rust
+  fi
+
+  finish_check "$py_pid" "Python tests" python
+  finish_check "$gui_test_pid" "GUI tests" gui-test
+  [ "$failed" = 0 ] || fail "One or more checks failed. Correct them, or use --skip-tests."
+
+  if [ "$mode" = app ]; then
+    say "Building the app"
+    (cd "$dest/gui" && npm run --silent desktop:build -- --bundles app \
+      --config '{"build":{"beforeBuildCommand":""}}') || fail "The app build failed."
+  fi
+)
 
 # Build the zipapp that the Tauri build includes as a resource.
 build_backend() {
