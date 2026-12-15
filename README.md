@@ -17,7 +17,7 @@ Answer questions, check the changes and follow the review in one conversation on
 
 ## Watch the three-minute tour
 
-https://github.com/user-attachments/assets/244a77df-bcec-4540-bc1b-9eab28058994
+https://github.com/user-attachments/assets/d1066514-1a6e-411f-9adb-806636d59c87
 
 <p align="center">
   <a href="assets/mash-tour.mp4?raw=true"><strong>Download the original video (3:00 · MP4 · 15.3 MB)</strong></a>
