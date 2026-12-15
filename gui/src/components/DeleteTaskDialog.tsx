@@ -22,13 +22,14 @@ export function DeleteTaskDialog({ summary, onClose }: { summary: Summary; onClo
   const [deleting, setDeleting] = useState(false);
   const what = summary.chat ? "chat" : "task";
 
+  const command_token = useStore((s) => s.workers[summary.id]?.command_token);
   const deleteTask = async () => {
     setDeleting(true);
     const { id, workspace } = summary;
     const { forgetConversationOutputMode, refreshConversations, select, setToast } = useStore.getState();
     try {
       if (useStore.getState().workers[id]?.alive) {
-        await call("conversation.close", { id });
+        await call("conversation.close", { id, idle_only: true, command_token });
         if (!(await workerStopped(id))) throw new Error("The conversation worker did not stop. Try again.");
       }
       await call("conversation.delete", { id });

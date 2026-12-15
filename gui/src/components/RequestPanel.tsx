@@ -10,6 +10,7 @@ import { Button, roleName } from "./ui";
 const NEGATIVE = /\b(deny|reject|decline|cancel|abort|no)\b/i;
 
 function useAnswer(conversation: string, request: RequestEvent) {
+  const command_token = useStore((s) => s.workers[conversation]?.command_token);
   const setToast = useStore((s) => s.setToast);
   const [sending, setSending] = useState(false);
   useEffect(() => setSending(false), [request.id]);
@@ -18,7 +19,7 @@ function useAnswer(conversation: string, request: RequestEvent) {
     send: async (value: Record<string, unknown>) => {
       setSending(true);
       try {
-        await call("conversation.answer", { id: conversation, request_id: request.id, value });
+        await call("conversation.answer", { id: conversation, request_id: request.id, command_token, value });
       } catch (e) {
         setSending(false);
         setToast((e as Error).message);

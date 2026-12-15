@@ -417,8 +417,10 @@ class RemoteUI(UI):
                 self.answered(value, request_id=self._last_request_id)
                 return value
 
-    def choose(self, prompt, choices, cancel=False, *, form_request_id=None):
+    def choose(self, prompt, choices, cancel=False, *, form_request_id=None, actions=None):
         extra = {"form_request_id": form_request_id} if type(form_request_id) is int else {}
+        if actions is not None:
+            extra["actions"] = actions
         while True:
             value = self.request("choose", prompt=safe_text(prompt),
                                  choices=[safe_text(c) for c in choices], cancel=cancel, **extra)
@@ -433,8 +435,32 @@ class RemoteUI(UI):
     def ask_permission(self, role, provider, req, workspace, choices):
         lines = [safe_text(line) for line in self.permission_lines(role, provider, req, workspace)]
         labels = [safe_text(self.permission_choice(req, choice)) for choice in choices]
+        params = req.raw.get("params") or {}
+        options = params.get("options", [])
+        details = (req.target or req.raw.get("summary") or req.raw.get("input")
+                   or (params.get("toolCall") or {}).get("title") or params.get("permissions"))
+        scopes = []
+        for choice in choices:
+            kind = choice
+            if req.name == "session/request_permission":
+                kind = next((o.get("kind") for o in options if o.get("optionId") == choice), None)
+            elif req.name == "approval/request":
+                kind = (req.ids.get("muse_decisions") or {}).get(choice)
+            scope = "unknown"
+            if kind in ("allow_once", "accept", "allow", "approved"):
+                scope = "once"
+            elif kind in ("decline", "deny", "cancel", "reject_once", "denied", "abort"):
+                scope = "deny"
+            elif kind in ("acceptForSession", "approvedForSession"):
+                scope = "session"
+            elif kind in ("allow_always", "reject_always"):
+                scope = "persistent"
+            if scope != "deny" and not details:
+                scope = "unknown"
+            scopes.append(scope)
         while True:
-            value = self.request("permission", role=role, provider=provider, lines=lines, choices=labels)
+            value = self.request("permission", role=role, provider=provider, lines=lines,
+                                 choices=labels, scopes=scopes)
             if value.get("yolo") is True:
                 self.answered("Approve all actions (yolo)", request_id=self._last_request_id)
                 return "/yolo"
@@ -546,6 +572,7 @@ class Worker:
         argv = ["--workspace", args.workspace, "--state-dir", args.state_dir]
         self.app = Application(parser().parse_args(argv), read_config(), self.ui)
         # The GUI header shows the roles, limits, and state. Do not repeat them.
+        self.app.locking = True
         self.app.summary = lambda: None
         # The GUI shows the saved chat turns. Do not repeat the last one as notes.
         self.app.show_last_chat_turn = lambda c: None
@@ -839,6 +866,8 @@ class Worker:
                     self.emit({"type": "error", "text": safe_text(f"Error: {exc}")})
                 finally:
                     self._finish(command_id)
+                if name == "open" and self.app.engine is None:
+                    break
                 if name != "open" and self.conversation is not None and not self.conversation.incomplete:
                     # A completed or aborted conversation accepts no more commands.
                     # A worker that opened a completed conversation waits for `reopen`.

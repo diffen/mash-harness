@@ -36,7 +36,7 @@ from .output import Output, run_and_exit
 from .ui import safe_text
 from .usage import provider_usage
 
-PROTOCOL_VERSION = 9
+PROTOCOL_VERSION = 10
 # Commands of a chat (a conversation without a reviewer). See PROTOCOL.md 4.2.2.
 CHAT_COMMANDS = {"message", "add_reviewer", "reinstate_review", "set_role", "reset_session", "yolo"}
 
@@ -76,6 +76,8 @@ class WorkerProxy:
         self.alive = True
         self.closing = False
         self.pending_request = None
+        self.claimed_request = None
+        self.command_token = None
         self.version = server.next_version()
         # Commands that were sent and that the worker has not completed.
         self.outstanding = set()
@@ -138,13 +140,18 @@ class WorkerProxy:
             if self.outstanding:
                 raise RpcError("Wait for the current turn to end, or stop it.")
             self.next_command += 1
+            self.command_token = uuid.uuid4().hex
             command_id = self.next_command
             self.outstanding.add(command_id)
+            # The command token and availability change before the worker
+            # can acknowledge the command, including a command stopped in queue.
+            self.version = self.server.next_version()
         try:
             self.send({"type": "command", "id": command_id, "name": name, "params": params or {}})
         except RpcError:
             with self.lock:
                 self.outstanding.discard(command_id)
+                self.version = self.server.next_version()
             raise
 
     def send_steer(self, target, steer_id, text):
@@ -174,7 +181,7 @@ class WorkerProxy:
                 if waiter:
                     waiter.put(value)
 
-    def interrupt(self):
+    def interrupt(self, expected=None):
         """Stop each command that this proxy sent, as Ctrl-C does.
 
         The worker does not start a command that still waits, and sends
@@ -182,6 +189,8 @@ class WorkerProxy:
         that the worker has not reported as busy.
         """
         with self.lock:
+            if expected is not None and expected != self.command_token:
+                raise RpcError("The command changed.")
             upto = self.next_command
             self.interrupted = upto
             notify = self.busy
@@ -207,7 +216,10 @@ class WorkerProxy:
 
     def snapshot(self):
         with self.lock:
-            return {"alive": self.alive, "busy": self.busy, "pending_request": self.pending_request,
+            # A new worker opens the saved conversation before its first
+            # numbered command. Finishing that open does not free the worker.
+            busy = self.alive and (self.next_command == 0 or bool(self.outstanding) or self.busy)
+            return {"command_token": self.command_token, "alive": self.alive, "busy": busy, "pending_request": self.pending_request,
                     "supports_steer": self.supports_steer, "steer_target": self.steer_target,
                     "can_steer": bool(self.steer_target and self.busy and not self.pending_request),
                     "version": self.version}
@@ -285,6 +297,8 @@ class WorkerProxy:
                 with self.lock:
                     self.outstanding.discard(msg.get("id"))
                     self.exits_when_complete = True
+                    # A cancelled command can finish without a busy event.
+                    self.version = self.server.next_version()
                 self._settle_steers(None)
         self._update(alive=False, busy=False, pending_request=None, steer_target=None, supports_steer=False)
         self._settle_steers(None)
@@ -321,6 +335,10 @@ class Server:
         self.state_dir = Path(state_dir).expanduser().resolve()
         self.stdin = stdin or sys.stdin
         self.output = Output(stdout or sys.stdout)
+        from .phone import Phone
+        self.phone = Phone(self)
+        self.phone_used = False
+        self.actions = threading.RLock()
         self.workers = {}
         self.workers_lock = threading.Lock()
         self.versions = itertools.count(1)
@@ -434,7 +452,7 @@ class Server:
     def m_hello(self, params):
         return {"protocol": PROTOCOL_VERSION, "version": __version__, "state_dir": str(self.state_dir),
                 "config_path": str(config_path()), "providers": list(gui_providers()), "home": str(Path.home()),
-                "features": {"chat": True, "task_chat": True, "attachments": True, "pinned_projects": True, "speech": True, "speech_stream": True, "chat_steer": True, "task_steer": True}}
+                "features": {"chat": True, "task_chat": True, "attachments": True, "pinned_projects": True, "speech": True, "speech_stream": True, "chat_steer": True, "task_steer": True, "phone_projects": True}}
 
     def read_preferences(self):
         """Return the GUI preferences. A missing or damaged file gives the defaults."""
@@ -1108,6 +1126,13 @@ class Server:
             raise RpcError("The conversation worker is stopping. Try again after it stops.")
         # Check the mode before a worker starts. The worker checks it again.
         c = self.load(params.get("id"))
+        if "updated_at" in params and c.data["updated_at"] != params["updated_at"]:
+            raise RpcError("The conversation changed. Check the last turn and try again.")
+        if existing is None:
+            # Fail before reporting submission if another CLI owns this work.
+            # The new worker takes its own lock before opening saved state.
+            with Conversation.claim(c.directory):
+                pass
         chat = c.chat
         if chat and name not in CHAT_COMMANDS:
             raise RpcError(
@@ -1208,21 +1233,36 @@ class Server:
     def m_conversation_interrupt(self, params):
         worker = self.worker(params.get("id"), start=False)
         if worker:
-            worker.interrupt()
+            worker.interrupt(params.get("command_token"))
         return {}
 
     def m_conversation_answer(self, params):
         worker = self.worker(params.get("id"), start=False)
         if not worker:
             raise RpcError("The conversation worker is not running.")
+        with worker.lock:
+            request = worker.pending_request
+            if (not request or request["id"] != params.get("request_id")
+                    or worker.claimed_request == request["id"]
+                    or params.get("command_token", worker.command_token) != worker.command_token):
+                raise RpcError("This request is no longer open.")
+            worker.claimed_request = request["id"]
         worker.send({"type": "answer", "request_id": params.get("request_id"), "value": params.get("value") or {}})
         return {}
 
     def m_conversation_close(self, params):
         worker = self.worker(params.get("id"), start=False)
         if worker:
+            if params.get("idle_only"):
+                with worker.lock:
+                    if worker.busy or worker.outstanding or worker.command_token != params.get("command_token"):
+                        raise RpcError("The conversation changed. Check the current turn first.")
             worker.close()
         return {}
+
+    def m_phone_call(self, params):
+        self.phone_used = True
+        return self.phone.call(params)
 
     def dispatch(self, msg, *, ordered=False, receipt=None):
         rid = msg.get("id")
@@ -1237,7 +1277,17 @@ class Server:
                 wait = self._submit_steer(msg.get("params") or {})
                 threading.Thread(target=self.dispatch, args=(msg,), kwargs={"receipt": wait}, daemon=True).start()
                 return
-            result = receipt() if receipt else handler(msg.get("params") or {})
+            if method in ("conversation.command", "conversation.delete", "conversation.close", "defaults.save"):
+                with self.actions:
+                    result = handler(msg.get("params") or {})
+            else:
+                result = receipt() if receipt else handler(msg.get("params") or {})
+            if self.phone_used and method in {
+                "projects.pin", "projects.add", "projects.remove", "projects.hide", "projects.favorite",
+                "projects.reorder", "defaults.save", "conversation.delete",
+            }:
+                # The shell consumes this invalidation. Never send desktop data to a phone.
+                self.notify("phone.refresh", {})
             if rid is not None:
                 self.write({"id": rid, "result": result})
         except Exception as exc:

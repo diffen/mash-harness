@@ -19,6 +19,7 @@ export interface Roles {
 }
 
 export interface WorkerStatus {
+  command_token?: string | null;
   supports_steer?: boolean;
   can_steer?: boolean;
   steer_target?: string | null;
@@ -200,8 +201,8 @@ interface RequestBase {
 export type RequestEvent = RequestBase &
   (
     | { kind: "ask"; prompt: string }
-    | { kind: "choose"; prompt: string; choices: string[]; cancel: boolean; form_request_id?: number }
-    | { kind: "permission"; role: Role; provider: string; lines: string[]; choices: string[] }
+    | { kind: "choose"; prompt: string; choices: string[]; actions?: string[]; cancel: boolean; form_request_id?: number }
+    | { kind: "permission"; role: Role; provider: string; lines: string[]; choices: string[]; scopes?: string[] }
     | { kind: "questions"; role: Role; provider: string; form: boolean; message: string; items: QuestionItem[]; form_request_id?: number; retry_of?: number }
   );
 

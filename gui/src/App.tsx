@@ -1,3 +1,4 @@
+import { PhoneAccess, openPhone } from "./components/PhoneAccess";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { FolderPlus, X } from "lucide-react";
 import { useStore, searchTasksSelection } from "./store";
@@ -169,6 +170,7 @@ export default function App() {
   } else {
     main = (
       <div className="flex h-full flex-col items-center justify-center gap-2 px-8 text-center">
+        {desktop && <Button onClick={openPhone}>Use mash on your phone</Button>}
         <FolderPlus size={28} className="text-faint" />
         <h1 className="text-[18px] font-bold">Add a project folder to start</h1>
         <p className="max-w-[52ch] text-muted">
@@ -189,6 +191,7 @@ export default function App() {
       />
       <ProvidersDialog open={providersOpen} onOpenChange={setProvidersOpen} />
       <LogsDialog open={logsOpen} onOpenChange={setLogsOpen} />
+      {desktop && <PhoneAccess />}
       <Toast />
     </div>
   );

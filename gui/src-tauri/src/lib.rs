@@ -17,6 +17,7 @@ use tauri::{AppHandle, Emitter, Manager, RunEvent, Runtime, State, Url};
 
 mod log;
 mod speech;
+mod phone;
 
 #[derive(Default)]
 struct Backend {
@@ -183,6 +184,10 @@ fn spawn_backend(app: &AppHandle, state: &Shared) -> Result<u64, String> {
     let stderr_lines = backend.stderr.clone();
     drop(backend);
 
+    if generation == 1 {
+        phone::restore(app.clone());
+    }
+
     std::thread::spawn(move || {
         for line in BufReader::new(stderr).lines().map_while(Result::ok) {
             eprintln!("mash serve: {line}");
@@ -198,6 +203,7 @@ fn spawn_backend(app: &AppHandle, state: &Shared) -> Result<u64, String> {
     let app = app.clone();
     std::thread::spawn(move || {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if phone::route(&app, generation, &line) { continue; }
             let _ = app.emit("backend://message", Message { generation, line });
         }
         // The backend closed its output. Report the exit unless a restart replaced it.
@@ -217,6 +223,7 @@ fn spawn_backend(app: &AppHandle, state: &Shared) -> Result<u64, String> {
         let code = status.and_then(|s| s.code());
         let stderr = stderr_lines.lock().unwrap().iter().cloned().collect();
         let _ = app.emit("backend://exit", ExitInfo { code, stderr, generation });
+        if status.is_some() { app.state::<phone::Phone>().recover(&app, generation); }
     });
     Ok(generation)
 }
@@ -283,8 +290,13 @@ fn backend_send(line: String, state: State<Shared>) -> Result<u64, String> {
 async fn backend_restart(app: AppHandle) -> Result<u64, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<Shared>();
+        let phone = app.state::<phone::Phone>();
+        let _guard = phone.restart.lock().unwrap();
+        phone.reset();
         stop_backend(&state, Duration::from_secs(15), "restart");
-        spawn_backend(&app, &state)
+        let generation = spawn_backend(&app, &state)?;
+        phone.manual();
+        Ok(generation)
     })
     .await
     .map_err(|e| format!("Cannot restart the mash backend: {e}"))?
@@ -698,6 +710,12 @@ const PREFERENCES_ID: &str = "preferences";
 /// preferences. The webview gets the `menu://preferences` event.
 fn app_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
     let menu = Menu::default(app)?;
+    let phone_item = MenuItem::with_id(app, "phone", "Use mash on your phone…", true, None::<&str>)?;
+    if let Some(help) = menu.items()?.into_iter().filter_map(|i| i.as_submenu().cloned()).find(|s| s.text().is_ok_and(|t| t=="Help")) {
+        help.append(&phone_item)?;
+    } else {
+        menu.append(&Submenu::with_items(app, "Help", true, &[&phone_item])?)?;
+    }
     let preferences = MenuItem::with_id(app, PREFERENCES_ID, "Preferences…", true, Some("CmdOrCtrl+,"))?;
     for item in menu.items()? {
         if let Some(edit) = item.as_submenu() {
@@ -736,13 +754,24 @@ fn start_log() {
 }
 
 pub fn run() {
+    if phone::supervisor() { return; }
     start_log();
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .manage(Shared::default())
+        .manage(phone::Phone::default())
+        .on_window_event(|window,event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if window.state::<phone::Phone>().running() {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        })
         .menu(app_menu)
         .on_menu_event(|app, event| {
+            if event.id() == "phone" { let _ = app.emit("menu://phone", ()); }
             if event.id() == PREFERENCES_ID {
                 let _ = app.emit("menu://preferences", ());
             }
@@ -772,6 +801,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            phone::phone_control,
             backend_start,
             backend_send,
             backend_restart,
@@ -787,7 +817,32 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building the mash app")
         .run(|app, event| {
+            #[cfg(target_os="macos")]
+            if let RunEvent::Reopen { .. } = event {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.show();
+                    let _ = window.set_focus();
+                }
+            }
+            if let RunEvent::ExitRequested { ref api, .. } = event {
+                use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
+                let phone = app.state::<phone::Phone>();
+                if phone.running() && !phone.quitting.load(std::sync::atomic::Ordering::Acquire) {
+                    api.prevent_exit();
+                    let handle = app.clone();
+                    app.dialog().message("Quit mash? This ends phone access and stops all active work.")
+                        .buttons(MessageDialogButtons::OkCancel).show(move |quit| {
+                            if quit {
+                                handle.state::<phone::Phone>().quitting.store(true, std::sync::atomic::Ordering::Release);
+                                handle.exit(0);
+                            }
+                        });
+                }
+            }
             if let RunEvent::Exit = event {
+                let phone = app.state::<phone::Phone>();
+                phone.quitting.store(true, std::sync::atomic::Ordering::Release);
+                phone.stop();
                 speech::cancel_apple_speech_stream(0);
                 // Let mash stop the agent sessions and save state before the app exits.
                 stop_backend(&app.state::<Shared>(), Duration::from_secs(20), "the app quits");

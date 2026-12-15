@@ -1,4 +1,24 @@
 fn main() {
+    for path in [
+        "../phone/build.mjs",
+        "../phone/entry.ts",
+        "../phone/phone.css",
+        "../phone/icons",
+        "../phone/markdown.ts",
+        "../package.json",
+        "../package-lock.json",
+    ] {
+        println!("cargo:rerun-if-changed={path}");
+    }
+    let status = std::process::Command::new("node")
+        .arg("../phone/build.mjs")
+        .status()
+        .expect("Install Node.js to build the phone assets.");
+    assert!(
+        status.success(),
+        "Cannot build the phone assets. Run npm ci in gui."
+    );
+
     #[cfg(target_os = "macos")]
     {
         println!("cargo:rerun-if-changed=src/apple_speech.m");

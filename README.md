@@ -214,7 +214,7 @@ Mash saves each message and waits for all active tools to finish. It then sends 
 
 ## Desktop app (macOS)
 
-The desktop app and CLI share your saved conversations. You can continue a task or chat in either interface. Open each conversation in only one interface at a time.
+The desktop app and CLI share your saved conversations. You can continue a task or chat in either interface. Close a conversation in Terminal before you open it in the app. The Mac app and its paired iPhone can use one live conversation together.
 
 Highlights:
 - **Multi-project sidebar** with concurrent conversations across projects, pinned projects that you can drag to reorder, favorites (stars), hide/show filtering, and persistent multi-drafts.
@@ -226,6 +226,28 @@ Highlights:
 See the [Homebrew install instructions](#install-on-macos-with-homebrew-apple-silicon-macos-140) or [build the app from source](#desktop-app-gui).
 
 ---
+
+### Use mash on your phone
+
+Install or [upgrade the macOS app with Homebrew](#install-on-macos-with-homebrew-apple-silicon-macos-140). Open **Help → Use mash on your phone** or **Preferences → Phone access**. Select **Enable phone access**. Keep the computer awake with mash open.
+
+1. Mash checks for [Tailscale](https://tailscale.com/download) 1.106.4 or later on the computer. This app connects your devices over a private network. Install it on both devices and sign in with the same account. If a step is missing, follow the instructions in mash. It checks again automatically.
+2. Scan the QR code and open the link. On iPhone, follow the steps to add mash to your Home Screen. Open the new icon to start pairing. You can also continue in Safari without notifications.
+3. Compare the codes on both screens. If they match, select **Allow access** on the computer. The phone opens your work automatically.
+
+Approve only your own phone. Each approved phone can use all current and future mash projects, including hidden conversations, file previews and uploads. Agents can run tools with your computer account. Mash leaves your Tailscale access rules unchanged.
+
+On the phone, **Conversations** shows requests first. Tap a conversation to read it. Tap **Reply** or **Continue task** to write a message. Use the paperclip to attach a photo or file. To start a conversation, tap **New** and select **Chat** or **Task**. A task includes a reviewer.
+
+For iPhone alerts, tap **Enable alerts**, then **Allow** in the Home Screen app after pairing. Mash sends a test notification to that phone. Check Notification Center for **Alerts are working!** Mash restores alerts automatically while it has permission. To turn them off, tap the bell in **Conversations**, then tap **Disable alerts**.
+
+Mash restores phone access for approved phones when the desktop app starts or Tailscale reconnects. If you lose access, open **Phone access** on the computer to see what to do. **Turn off** keeps access off until you select **Enable phone access** again. Mash must be running. After a Mac restart, open mash or add it to Login Items to start it when you sign in.
+
+Use the same browser or Home Screen icon next time. Mash connects automatically, even after 30 minutes of inactivity. For a sensitive action, such as deletion or a lasting tool permission, check the details on your phone before you confirm. Anyone with your phone unlocked can use mash. Protect it with a screen lock.
+
+**iPhone Lockdown Mode** can stay on. If the browser cannot save a key, mash uses a protected cookie for this site. If you use Safari, use a regular tab. If an earlier setup stopped with an IndexedDB error, start pairing again on the updated computer and scan the code.
+
+To disconnect a lost phone, go to **Preferences → Phone access → Approved phones** and select **Remove**.
 
 ## Interactive commands
 

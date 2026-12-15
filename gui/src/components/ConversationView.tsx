@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, MessageCircleQuestion, MessageSquare, Pencil, Send, Square, Trash2, UserPlus } from "lucide-react";
 import { call } from "../lib/backend";
+import { BackendReplyError } from "../lib/pending";
 import {
   beginSteer,
   finishSteer,
@@ -61,6 +62,7 @@ import { Button, Field, IconButton, Modal, RoleMark, Select, Toggle, roleName } 
 // Send one conversation command. `pending` is true until the response
 // arrives, so that the controls cannot send the same command two times.
 function useCommand(id: string) {
+  const updated_at = useStore((s) => s.views[id]?.summary.updated_at);
   const setToast = useStore((s) => s.setToast);
   const [pending, setPending] = useState(false);
   const busy = useRef(false);
@@ -69,9 +71,18 @@ function useCommand(id: string) {
     busy.current = true;
     setPending(true);
     try {
-      await call("conversation.command", { id, name, params });
+      await call("conversation.command", { id, name, params, updated_at });
       return true;
     } catch (e) {
+      // Terminal changes do not send desktop notifications. Never replay the command.
+      if (e instanceof BackendReplyError && e.message === "The conversation changed. Check the last turn and try again.") {
+        try {
+          await useStore.getState().openConversation(id);
+        } catch {
+          setToast("The conversation changed. Reopen it to see the latest turn.");
+          return false;
+        }
+      }
       setToast((e as Error).message);
       return false;
     } finally {
@@ -617,7 +628,7 @@ function MessageComposer({ summary, findingsControl, pin }: { summary: Summary; 
           <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
             {findingsControl}
             {busy && (
-              <Button onClick={() => call("conversation.interrupt", { id }).catch((e) => setToast(e.message))}>
+              <Button onClick={() => call("conversation.interrupt", { id, command_token: worker.command_token }).catch((e) => setToast(e.message))}>
                 <Square size={12} fill="currentColor" /> {summary.chat ? "Stop" : "Stop turn"}
               </Button>
             )}
@@ -1221,7 +1232,7 @@ export function ConversationView({ id }: { id: string }) {
               return choice && <RoleChip key={role} role={role} choice={choice} editable={editable} onEdit={() => setEditRole(role)} />;
             })}
             <span className="mx-1 h-4 w-px bg-line" aria-hidden />
-            <Toggle checked={summary.yolo} label="Yolo" disabled={!summary.incomplete || worker.busy || pending} onChange={(v) => command("yolo", { enabled: v })} />
+            <Toggle checked={summary.yolo} label={summary.yolo ? "Yolo · automatic approval" : "Yolo"} disabled={!summary.incomplete || worker.busy || pending} onChange={(v) => command("yolo", { enabled: v })} />
             <span className="mx-1 h-4 w-px bg-line" aria-hidden />
             {chat ? (
               <span className="role-reviewer">
@@ -1378,7 +1389,7 @@ export function ConversationView({ id }: { id: string }) {
           conversation={id}
           request={request}
           findingsControl={findingsControl}
-          onStop={worker.busy ? () => call("conversation.interrupt", { id }).catch((e) => setToast(e.message)) : undefined}
+          onStop={worker.busy ? () => call("conversation.interrupt", { id, command_token: worker.command_token }).catch((e) => setToast(e.message)) : undefined}
         />
       ) : chat ? (
         <MessageComposer key={id} summary={summary} findingsControl={findingsControl} pin={() => { pinned.current = true; }} />

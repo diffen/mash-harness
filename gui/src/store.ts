@@ -61,7 +61,7 @@ export { conversationState };
 export type { Entry };
 
 // The `mash serve` protocol version that this app supports (PROTOCOL.md).
-export const PROTOCOL_VERSION = 9;
+export const PROTOCOL_VERSION = 10;
 
 export interface ConversationView {
   summary: Summary;
@@ -920,7 +920,25 @@ function persistDrafts(change: DraftChange | null): boolean {
 // Notifications from the backend.
 onNotification((method, params) => {
   const { getState: get, setState: set } = useStore;
-  if (method === "conversation") {
+  if (method === "shared") {
+    const { kind, id } = params as { kind: string; id: string };
+    if (kind === "preferences") {
+      call<Defaults>("defaults.get").then(defaults => set({defaults})).catch(() => get().setToast("Check preferences on the Mac."));
+    } else {
+      projectOrder.request(() => call<Project[]>("projects.list")).catch(() => get().setToast("Check the project list."));
+      if (kind === "deleted") {
+        if (get().selection?.conversation === id) get().select(null);
+        get().forgetConversationOutputMode(id);
+        set(s => {
+          const views = {...s.views}, workers = {...s.workers};
+          delete views[id];
+          delete workers[id];
+          const conversations = Object.fromEntries(Object.entries(s.conversations).map(([p, rows]) => [p, rows.filter(c => c.id !== id)]));
+          return { views, workers, conversations };
+        });
+      }
+    }
+  } else if (method === "conversation") {
     const summary = params as Summary;
     const workerBusy = Boolean(get().workers[summary.id]?.busy);
     syncComposerMode(summary.id, summary.chat, workerBusy, summary.chat_turn_count);

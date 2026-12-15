@@ -340,13 +340,27 @@ class Application:
         if error:
             raise ValueError(error)
 
+    locking = False
+    _engine = None
+
+    @property
+    def engine(self):
+        return self._engine
+
+    @engine.setter
+    def engine(self, value):
+        if self.locking and self._engine is not None and self._engine is not value:
+            if self._engine.c.owner:
+                self._engine.c.owner.close()
+        self._engine = value
+
     def start_task(self, text):
         if not self.select_roles():
             return
         for provider in {v['provider'] for v in self.defaults['roles'].values() if v is not None}:
             self.check_provider(provider)
         validate_efforts(self.defaults["roles"], self.workspace)
-        c = Conversation.create(self.state_dir, self.workspace, text, copy.deepcopy(self.defaults))
+        c = Conversation.create(self.state_dir, self.workspace, text, copy.deepcopy(self.defaults), claim=self.locking)
         self.engine = Engine(c, self.ui)
         self.engine.efforts_validated = True
         self.summary()
@@ -573,9 +587,18 @@ class Application:
         this one does. Conversation.reopen reads the saved state again and
         does the change under a lock.
         """
-        c = Conversation.load(directory)
+        owner = Conversation.claim(directory) if self.locking else None
+        try:
+            c = Conversation.load(directory)
+        except BaseException:
+            if owner:
+                owner.close()
+            raise
+        c.owner = owner
         wanted = c.data["status"] == "completed" if completed else c.incomplete
         if not wanted or c.data["workspace"] != str(self.workspace):
+            if owner:
+                owner.close()
             state = "complete" if completed else "incomplete"
             raise ValueError(f"The selected conversation is no longer {state} or its workspace differs.")
         self.engine = Engine(c, self.ui)
@@ -790,6 +813,7 @@ class Application:
             self.ui.show("Command is not available. Use /help.")
 
     def run(self):
+        self.locking = True
         initialize_workspace(self.workspace)
         self.ui.enable_history(config_path().parent / "repl-history.jsonl")
         if self.defaults["yolo"]:

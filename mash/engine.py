@@ -564,11 +564,19 @@ class Engine:
                 return Decision.cancel()
             prev_form_req_id = form_req_id
 
+    def _choose_action(self, prompt, choices):
+        # The worker and the phone use the same action IDs even if a label changes.
+        actions = list(choices)
+        index = self.ui.choose(prompt, list(choices.values()), actions=actions)
+        return actions[index]
+
     def resolve_limit(self):
         if not self.c.data["pending_review_limit_decision"]:
             return True
-        choice = self.ui.choose("The review limit was reached.", ["Add reviews", "Accept with blockers", "Abort"])
-        if choice == 0:
+        action = self._choose_action("The review limit was reached.", {
+            "add_reviews": "Add reviews", "accept_blockers": "Accept with blockers", "abort": "Abort",
+        })
+        if action == "add_reviews":
             while True:
                 raw = self.ui.ask("Number of additional reviews: ")
                 try:
@@ -578,7 +586,7 @@ class Engine:
                 except ValueError:
                     self.ui.show("Enter a positive integer.")
         else:
-            self.c.resolve_limit("accept" if choice == 1 else "abort")
+            self.c.resolve_limit("accept" if action == "accept_blockers" else "abort")
         return self.c.incomplete
 
     def show_notices(self):
@@ -1002,8 +1010,8 @@ class Engine:
                     self.c.interrupt("invalid_log")
                     self.ui.show(validation_error)
                     if failures >= 2:
-                        choice = self.ui.choose("Log validation failed again.", ["Retry", "Abort"])
-                        if choice == 1:
+                        action = self._choose_action("Log validation failed again.", {"retry": "Retry", "abort": "Abort"})
+                        if action == "abort":
                             self.c.data["status"] = "aborted"
                             self.c.save()
                             return

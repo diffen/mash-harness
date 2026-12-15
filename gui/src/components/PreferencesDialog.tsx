@@ -1,3 +1,4 @@
+import { openPhone } from "./PhoneAccess";
 import { useEffect, useRef, useState } from "react";
 import { Eye, EyeOff, Play } from "lucide-react";
 import { useStore } from "../store";
@@ -157,6 +158,7 @@ export function PreferencesDialog({
 
   return (
     <Modal open={open} onOpenChange={(v) => !saving && onOpenChange(v)} title="Preferences" wide>
+      {desktop && <Button className="mb-4" onClick={()=>{onOpenChange(false);openPhone()}}>Phone access…</Button>}
       {!form || !workspace ? (
         <p className="text-muted">Mash shows the preferences when the backend runs.</p>
       ) : (

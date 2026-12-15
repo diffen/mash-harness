@@ -8,6 +8,7 @@ import json
 import os
 import stat
 import tempfile
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -112,8 +113,30 @@ class Conversation:
         # save. The engine sets it from its UI (see UI.conversation_saved).
         self.observer = None
 
+    owner = None
+
+    @staticmethod
+    def claim(directory, *, probe=False):
+        # Hold this file until the application releases the conversation.
+        fd = os.open(Path(directory) / "owner.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        owner = os.fdopen(fd, "rb+")
+        try:
+            # A phone status check briefly holds this lock. Give a new owner
+            # time to acquire it. A read-only probe must never wait for an owner.
+            for attempt in range(6):
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    return owner
+                except BlockingIOError as exc:
+                    if probe or attempt == 5:
+                        raise ValueError("In use by another process. Close it in Terminal or the other app.") from exc
+                    time.sleep(0.02)
+        except BaseException:
+            owner.close()
+            raise
+
     @classmethod
-    def create(cls, state_dir, workspace, task, settings):
+    def create(cls, state_dir, workspace, task, settings, *, claim=False):
         state_dir = Path(state_dir).expanduser().resolve()
         workspace = Path(workspace).expanduser().resolve()
         if state_dir == workspace or workspace in state_dir.parents:
@@ -156,6 +179,8 @@ class Conversation:
             data.update(exchange_layout_version=1,
                         exchange_root=str(prepare_exchange(workspace, identifier)))
         obj = cls(directory, data)
+        if claim:
+            obj.owner = cls.claim(directory)
         obj.save()
         return obj
 
@@ -592,6 +617,13 @@ class Conversation:
         return conversation_batches(self.directory) - others
 
     def delete(self):
+        with self.claim(self.directory):
+            fresh = self.load(self.directory)
+            if fresh.data["updated_at"] != self.data["updated_at"]:
+                raise ValueError("The conversation changed. Refresh before deleting it.")
+            fresh._delete()
+
+    def _delete(self):
         workspace = Path(self.data["workspace"])
         target = check_exchange(workspace, self.data["id"])
         saved = self.data.get("exchange_root")

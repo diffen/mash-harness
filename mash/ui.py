@@ -155,7 +155,7 @@ class UI:
         """Show one answered form field before the review prompt."""
         self.show(text)
 
-    def choose(self, prompt, choices, cancel=False, *, form_request_id=None):
+    def choose(self, prompt, choices, cancel=False, *, form_request_id=None, actions=None):
         self.show(prompt)
         for i, choice in enumerate(choices, 1):
             self.show(f"{i}. {choice}")
