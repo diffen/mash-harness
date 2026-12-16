@@ -1,33 +1,24 @@
-<h1 align="center">MASH · Multi-Agent Super Harness using your existing subscriptions.</h1>
+<h1 align="center">MASH · Multi-Agent Super Harness</h1>
 
 <p align="center">
-  <strong>
-  Meta-harness: All your conversations with different agents, in one place. Bring your own subscription.<br>
-  AI Pair programming: One agent writes the code. Another checks it. Mash runs the implement ⇄ review loop until there are no blockers. Fewer bugs. Higher quality. Every task. <br>
-  Available on the go: Work on your computer or remotely on your phone.<br>
-  Open source: MIT license.
-  </strong>
+  <strong>Fewer bugs. Higher quality. Every task.</strong>
 </p>
 
 <p align="center">
-  <a href="https://github.com/diffen/homebrew-mash/releases"><strong>Download</strong></a> &nbsp; · &nbsp;
+  <a href="https://github.com/diffen/homebrew-mash/releases/download/v0.1.21/mash-0.1.21-macos-arm64.dmg"><strong>Download</strong></a> &nbsp; · &nbsp;
   <a href="#get-started">Get started</a> &nbsp; · &nbsp;
   <a href="#use-mash-on-your-phone">Set up on your phone</a> &nbsp; · &nbsp;
   <a href="LICENSE">MIT license</a>
 </p>
 
+- **Meta-harness:** All your conversations with different agents in one place. Bring your own subscriptions.
+- **AI pair programming:** One agent writes the code. Another checks it. Mash runs the implement ⇄ review loop until there are no blockers.
+- **Available on the go:** Work on your computer, or remotely from your phone.
+- **Open source:** MIT license.
 
 ## Watch the three-minute tour
 
 https://github.com/user-attachments/assets/d1066514-1a6e-411f-9adb-806636d59c87
-
-
-## Use your existing subscriptions
-
-**Claude Code · Codex · Antigravity · Grok · Muse · OpenCode**
-
-Mix providers or use the same model in two separate sessions. You keep your sign-ins, skills, plugins and MCP servers.
-Mash runs each provider’s command-line tool on your Mac. It uses the [Agent Client Protocol (ACP)](REFERENCE.md#supported-providers) for Antigravity, Grok and OpenCode. Your provider’s terms and usage limits still apply.
 
 ## What Mash does for you
 
@@ -35,22 +26,15 @@ Mash runs each provider’s command-line tool on your Mac. It uses the [Agent Cl
 * **Skip the copy and paste.** Mash passes the logs between agents and shares your answers with both. You can see what changed, what failed and how the team fixed it.
 * **Start with one agent.** Talk through an idea in chat. Select **Add reviewer** when you want a second opinion on the work so far.
 * **Find past work across providers.** Search a project’s chats, tasks and reviews, even if you forget which agent you used.
-* **Keep working from your phone.** Start a task, answer a question or approve a tool request from your iPhone. Tailscale connects you privately to your Mac, where the agents keep running.
+* **Keep working from your phone.** Start a task, answer a question or approve a tool request from your phone. Tailscale connects you privately to your Mac, where the agents keep running.
 
 ## Get started
 
-The Mac app is in beta. It requires **Apple Silicon, macOS 14 or later and [Python 3.11 or later](https://www.python.org/downloads/macos/)**.
+**Prerequisites:** A Mac with Apple Silicon and macOS 14 or later. At least one [supported agent CLI](REFERENCE.md#supported-providers), installed and signed in: Claude Code, Codex, Antigravity, Grok, Muse or OpenCode.
 
-1. **Set up one agent.** Install a provider’s command-line tool and sign in once. If you already use it on this Mac, skip this step. [See setup links for all six providers](REFERENCE.md#supported-providers).
-2. **[Download Mash](https://github.com/diffen/homebrew-mash/releases).** Open the `.dmg` file under **Assets** for the newest release. Drag `mash.app` to **Applications** and open it.
-3. **Check your agent.** In the sidebar, select **Providers**. Look for **Available** beside your provider. If you installed a tool while Mash was open, select **Check again**.
+Install Mash in one of these three ways. Then [try your first task](REFERENCE.md#try-your-first-task).
 
-If macOS cannot verify the developer, first check that you used the release link above or the Homebrew package below. Then go to **System Settings → Privacy & Security → Open Anyway**.
-
-<details>
-<summary><strong>Install or update with Homebrew</strong></summary>
-
-Homebrew installs the Mac app, Python and the optional terminal command. Use the full package name.
+### Install with Homebrew
 
 ```sh
 brew tap diffen/mash
@@ -58,6 +42,9 @@ brew trust --cask diffen/mash/mash-harness
 brew install --cask diffen/mash/mash-harness
 open -a mash
 ```
+
+<details>
+<summary><strong>Update or remove the Homebrew package</strong></summary>
 
 The app uses `python3` from your login shell. Put `/opt/homebrew/bin` before `/usr/bin` on your `PATH` or set `MASH_PYTHON` to the Python executable.
 
@@ -72,45 +59,24 @@ To remove the app and terminal command, run `brew uninstall --cask diffen/mash/m
 
 </details>
 
-## Try your first task
+### Or download the app
 
-1. Select **Add project** beside **Projects**. Choose a folder on your Mac. Mash opens a new conversation form.
-2. Type what you want or select **Dictate** and speak. In the tour, we ask for a change to a notes app.
+[Download the DMG for Apple Silicon](https://github.com/diffen/homebrew-mash/releases/download/v0.1.21/mash-0.1.21-macos-arm64.dmg). Open it and drag `mash.app` to **Applications**. The app also needs [Python 3.11 or later](https://www.python.org/downloads/macos/).
 
-   > Add dark mode to my notes app.
+If macOS cannot verify the developer, go to **System Settings → Privacy & Security → Open Anyway**.
 
-3. If you see **New chat**, select **Add reviewer**. Choose an **Implementer** to make the change and a **Reviewer** to check it. You can use one provider for both. Leave automatic approval off to see tool permission requests.
-4. Select **Start task**. Answer questions in the conversation. Mash shares your answers with both agents.
-5. Open **Review findings** after the first review. Select a finding to see the report, the fix and the result of the next check. Try the change yourself.
+### Or build from source
 
-### What a second agent can catch
-
-In the tour, the switch works until the reviewer reopens the app. It starts in light mode.
-The reviewer reports a blocker. The implementer fixes the bug and adds a test.
-The reviewer runs the test and opens the app again. Dark mode stays on.
-
-![The implementer adds the switch. The reviewer finds a bug. The implementer fixes it and adds a test. The reviewer verifies the fix.](assets/mash-review.png)
-
-The default limit is seven reviews. If a blocker remains at the limit, you can add reviews, accept the result with blockers or stop the task.
-
-### Change direction as you work
-
-| What you want to do | How to do it in Mash |
-| --- | --- |
-| Talk through an idea first | Select **×** on the Reviewer card and **Start chat**. When you want a second opinion, select **Add reviewer** in that chat. |
-| Show the agent what you see | Paste a screenshot, select **Attach files** or type `@` to find a project file. Use **Dictate** for voice input. |
-| Add a detail while an agent works | With Claude Code or Codex, type the instruction and select **Send**. Mash delivers it after active tools finish. |
-| Switch providers at a usage limit | Check usage in **Providers** where available. Stop the turn, then edit the role. The new agent gets the task, accepted logs and your answers. |
-| Return to a finished feature | Open the conversation, add instructions and select **Continue task**. Both agents get the follow-up. |
+See [Build from source](REFERENCE.md#build-from-source).
 
 ## Use Mash on your phone
 
-Your iPhone connects to the running Mac app over a private [Tailscale](https://tailscale.com/download) network.
+Your phone can connect to the running Mac app over a private [Tailscale](https://tailscale.com/download) network.
 **Keep your Mac awake, online and running Mash.** Both screens show the same work. Closing the phone page leaves the task running.
 
 1. Install Tailscale on both devices. Use version 1.106.4 or later on the Mac. Sign in with the same account.
 2. On the Mac, open **Preferences → Phone access** and select **Enable phone access**.
-3. Scan the QR code with your iPhone. For alerts, add Mash to your Home Screen and open the new icon. You can also use Safari without alerts.
+3. Scan the QR code with your phone. For alerts, add Mash to your Home Screen and open the new icon. You can also use Safari without alerts.
 4. Compare the codes on both screens. If they match, select **Allow access** on your Mac.
 
 Open **Conversations** to see requests that need your answer first. Tap **Enable alerts** in the Home Screen app to get notifications. Tap **New** to start a chat or task. Tap the paperclip to send a photo or file.
@@ -125,4 +91,4 @@ Mash saves conversations on your Mac. The private phone connection does not chan
 
 Mash stands for **Multi-Agent Super Harness**. It is open source under the [MIT license](LICENSE).
 
-[Desktop guide and phone help](REFERENCE.md#desktop-app) · [Providers](REFERENCE.md#supported-providers) · [Build from source](REFERENCE.md#build-from-source) · [Terminal commands](REFERENCE.md#terminal) · [Report a bug](https://github.com/diffen/homebrew-mash/issues)
+[Your first task](REFERENCE.md#try-your-first-task) · [Desktop guide and phone help](REFERENCE.md#desktop-app) · [Providers](REFERENCE.md#supported-providers) · [Build from source](REFERENCE.md#build-from-source) · [Terminal commands](REFERENCE.md#terminal) · [Report a bug](https://github.com/diffen/homebrew-mash/issues)

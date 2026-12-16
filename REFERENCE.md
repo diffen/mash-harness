@@ -1,6 +1,37 @@
 # Mash reference
 
-[Get started](README.md#get-started) · [Desktop app](#desktop-app) · [Phone access](#phone-access) · [Providers](#supported-providers) · [Build](#build-from-source) · [Terminal](#terminal) · [Storage](#configuration-and-storage)
+[Get started](README.md#get-started) · [First task](#try-your-first-task) · [Desktop app](#desktop-app) · [Phone access](#phone-access) · [Providers](#supported-providers) · [Build](#build-from-source) · [Terminal](#terminal) · [Storage](#configuration-and-storage)
+
+## Try your first task
+
+1. Select **Add project** beside **Projects**. Choose a folder on your Mac. Mash opens a new conversation form.
+2. Type what you want or select **Dictate** and speak. In the tour, we ask for a change to a notes app.
+
+   > Add dark mode to my notes app.
+
+3. If you see **New chat**, select **Add reviewer**. Choose an **Implementer** to make the change and a **Reviewer** to check it. You can use one provider for both. Leave automatic approval off to see tool permission requests.
+4. Select **Start task**. Answer questions in the conversation. Mash shares your answers with both agents.
+5. Open **Review findings** after the first review. Select a finding to see the report, the fix and the result of the next check. Try the change yourself.
+
+### What a second agent can catch
+
+In the tour, the switch works until the reviewer reopens the app. It starts in light mode.
+The reviewer reports a blocker. The implementer fixes the bug and adds a test.
+The reviewer runs the test and opens the app again. Dark mode stays on.
+
+![The implementer adds the switch. The reviewer finds a bug. The implementer fixes it and adds a test. The reviewer verifies the fix.](assets/mash-review.png)
+
+The default limit is seven reviews. If a blocker remains at the limit, you can add reviews, accept the result with blockers or stop the task.
+
+### Change direction as you work
+
+| What you want to do | How to do it in Mash |
+| --- | --- |
+| Talk through an idea first | Select **×** on the Reviewer card and **Start chat**. When you want a second opinion, select **Add reviewer** in that chat. |
+| Show the agent what you see | Paste a screenshot, select **Attach files** or type `@` to find a project file. Use **Dictate** for voice input. |
+| Add a detail while an agent works | With Claude Code or Codex, type the instruction and select **Send**. Mash delivers it after active tools finish. |
+| Switch providers at a usage limit | Check usage in **Providers** where available. Stop the turn, then edit the role. The new agent gets the task, accepted logs and your answers. |
+| Return to a finished feature | Open the conversation, add instructions and select **Continue task**. Both agents get the follow-up. |
 
 ## Desktop app
 
