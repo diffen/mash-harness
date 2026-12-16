@@ -11,6 +11,7 @@ import threading
 import time
 import uuid
 
+from .attachments import stage_attachments
 from .gui_worker import JOURNAL, gui_providers
 from .task_search import ALL_SOURCES
 from .state import Conversation, list_conversations
@@ -27,6 +28,8 @@ COMMANDS = dict(run="role text", message="text", clarify="text", reopen="text re
                 enter_chat="text", add_reviewer="text choice reviews", reinstate_review="text choice reviews",
                 max_reviews="value", set_role="role choice", yolo="enabled", reset_session="role", abort="")
 PAGE = 256 * 1024
+MAX_UPLOAD_FILES = 12
+MAX_UPLOAD_BYTES = 100 * 1024**2
 KEY = secrets.token_bytes(32)
 
 
@@ -445,16 +448,12 @@ class Phone:
         copies = []
         items = q.get("attachments", [])
         if items:
-            require(project["files"] and len(items) <= 8)
+            require(project["files"] and isinstance(items, list) and len(items) <= MAX_UPLOAD_FILES)
             require(op in ("start", "steer") or "text" in COMMANDS[q["name"]])
-            require(isinstance(items, list))
-            total = 0
             for item in items:
                 fields(item, "name data")
                 require(isinstance(item["data"], str) and isinstance(item["name"], str))
-                total += len(item["data"])
-            require(total <= 4 * ((8 * 1024**2 + 2) // 3) + 32)
-            files = s.m_attachments_stage(dict(workspace=path, items=items))["attachments"]
+            files = stage_attachments(path, items, max_total_bytes=MAX_UPLOAD_BYTES)
             copies = [item["absolute"] for item in files]
             args["text"] = args.get("text", "") + "\n" + " ".join("@" + json.dumps(f["path"]) for f in files)
         try:
@@ -478,7 +477,7 @@ class Phone:
             return self.project(q, path, roots)
         if op in ("start", "preferences"):
             settings = fields(q["settings"], PREFS if op == "preferences" else "roles yolo max_reviews")
-            if settings["yolo"] and not verified:
+            if op == "preferences" and settings["yolo"] and not verified:
                 return {"verify": True}
             self.roles(settings, path)
             check_root(project)

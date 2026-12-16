@@ -26,6 +26,12 @@ fn main() {
             .file("src/apple_speech.m")
             .flag("-fobjc-arc")
             .compile("mash_apple_speech");
+        println!("cargo:rerun-if-changed=src/apple_notifications.m");
+        cc::Build::new()
+            .file("src/apple_notifications.m")
+            .flag("-fobjc-arc")
+            .compile("mash_apple_notifications");
+        println!("cargo:rustc-link-lib=framework=UserNotifications");
         println!("cargo:rustc-link-lib=framework=Speech");
         println!("cargo:rustc-link-lib=framework=AVFoundation");
         println!("cargo:rustc-link-lib=framework=Foundation");

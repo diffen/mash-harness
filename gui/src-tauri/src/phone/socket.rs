@@ -7,6 +7,10 @@ use web_push::{
     WebPushMessageBuilder,
 };
 
+// Allow for base64 expansion of 100 MiB, padding, file names and message text.
+const MAX_UPLOAD_ENVELOPE: usize = 135 * 1024 * 1024;
+const UPLOAD_TIMEOUT: Duration = Duration::from_secs(300);
+
 fn subscription(v: &Value) -> Result<SubscriptionInfo, String> {
     let sub: SubscriptionInfo = serde_json::from_value(v.clone()).map_err(err)?;
     let url = Url::parse(&sub.endpoint).map_err(err)?;
@@ -526,7 +530,9 @@ pub(super) async fn serve(
         }
         let v = match input {
             Input::Heartbeat => {
-                if last.elapsed() > Duration::from_secs(45) {
+                if last.elapsed() > Duration::from_secs(45)
+                    || (!buffer.is_empty() && upload.elapsed() >= UPLOAD_TIMEOUT)
+                {
                     break;
                 }
                 ensure(
@@ -695,17 +701,18 @@ pub(super) async fn serve(
                     if buffer.is_empty() {
                         upload = last
                     }
-                    buffer.push_str(string(&v["data"])?);
+                    let chunk = string(&v["data"])?;
                     ensure(
-                        upload.elapsed() < Duration::from_secs(60)
-                            && buffer.len() <= 12 * 1024 * 1024,
+                        upload.elapsed() < UPLOAD_TIMEOUT
+                            && buffer.len() + chunk.len() <= MAX_UPLOAD_ENVELOPE,
                         "Upload too large.",
                     )?;
+                    buffer.push_str(chunk);
                     if v["end"] != true {
                         continue;
                     }
                     v = serde_json::from_str(&buffer).map_err(err)?;
-                    buffer.clear();
+                    buffer = String::new();
                     ensure(
                         v["request"]["attachments"].is_array(),
                         "Expected attachments.",

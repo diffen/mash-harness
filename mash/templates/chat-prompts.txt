@@ -36,6 +36,7 @@ Workspace: `<workspace-path>`
 - Answer each user message in your reply text. Mash saves your reply text as the record of the chat.
 - Do not write a protocol log. A chat has no Markdown log protocol.
 - You can use your normal tools. You can change workspace files when the user asks for it. Mash gives each permission prompt to the user.
+- When you change files, check that the result meets the request and preserves other required behavior. For code changes, run focused tests when possible. Tell the user about important checks that failed or that you could not do.
 - If you need a user decision, use your built-in user-question tool. Mash asks the user and returns the answer in the same turn.
 - A user message can refer to a workspace file as `@path` or `@"path"`. The path is relative to the workspace. A quoted path uses JSON string escapes, for example `\"` for a quotation mark and `\\` for a backslash.
 - Write your replies in the language and style of the user.

@@ -201,7 +201,7 @@ def _create(path):
     return os.fdopen(os.open(path, flags, 0o600), "wb")
 
 
-def _read_item(workspace, index, item):
+def _read_item(workspace, index, item, remaining):
     """Return ("reference", result) or ("copy", source, name) or ("data", bytes, name)."""
     if not isinstance(item, dict):
         raise AttachmentError(f"Attachment {index + 1} is not valid.")
@@ -234,19 +234,22 @@ def _read_item(workspace, index, item):
         data = item["data"]
         if not isinstance(data, str):
             raise AttachmentError(f"Attachment {index + 1} has data that is not valid.")
-        if len(data) > (MAX_DATA_BYTES * 4) // 3 + 8:
-            raise AttachmentError(f"The pasted file is too large. The limit is {MAX_DATA_BYTES // (1024 * 1024)} MB.")
+        limit = MAX_DATA_BYTES if remaining is None else remaining
+        error = (f"The pasted file is too large. The limit is {MAX_DATA_BYTES // (1024 * 1024)} MB."
+                 if remaining is None else "The attachments are too large.")
+        if len(data) > 4 * ((limit + 2) // 3):
+            raise AttachmentError(error)
         try:
             body = base64.b64decode(data, validate=True)
         except (binascii.Error, ValueError):
             raise AttachmentError(f"Attachment {index + 1} has data that is not valid.") from None
-        if len(body) > MAX_DATA_BYTES:
-            raise AttachmentError(f"The pasted file is too large. The limit is {MAX_DATA_BYTES // (1024 * 1024)} MB.")
+        if len(body) > limit:
+            raise AttachmentError(error)
         return ("data", body, safe_name(item.get("name"), "pasted-file"))
     raise AttachmentError(f"Attachment {index + 1} has no file path and no data.")
 
 
-def stage_attachments(workspace, items):
+def stage_attachments(workspace, items, *, max_total_bytes=None):
     """Prepare the attachments of one message.
 
     `workspace` is the resolved project folder. Each item is `{"path": ABS}`
@@ -254,13 +257,21 @@ def stage_attachments(workspace, items):
     item, in the same order: `{"path", "absolute", "name", "copied", "folder"}`.
     `path` is relative to the workspace, with `/` separators. If one item
     fails, mash removes the copies of this request and raises AttachmentError.
+    Phone uploads use a total decoded byte limit in place of the desktop
+    limit for each pasted file.
     """
     workspace = Path(workspace)
     if not isinstance(items, list) or not items:
         raise AttachmentError("The attachment list must contain one or more files.")
     if len(items) > MAX_ITEMS:
         raise AttachmentError(f"Mash cannot attach more than {MAX_ITEMS} files at one time.")
-    plans = [_read_item(workspace, i, item) for i, item in enumerate(items)]
+    plans = []
+    remaining = max_total_bytes
+    for i, item in enumerate(items):
+        plan = _read_item(workspace, i, item, remaining)
+        if remaining is not None and plan[0] == "data":
+            remaining -= len(plan[1])
+        plans.append(plan)
     results = [None] * len(plans)
     batch = None
     used = set()

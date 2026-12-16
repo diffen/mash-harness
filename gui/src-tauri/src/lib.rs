@@ -16,6 +16,8 @@ use tauri::webview::{NewWindowResponse, WebviewWindowBuilder};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, Runtime, State, Url};
 
 mod log;
+#[cfg(target_os = "macos")]
+mod notifications;
 mod speech;
 mod phone;
 
@@ -756,9 +758,12 @@ fn start_log() {
 pub fn run() {
     if phone::supervisor() { return; }
     start_log();
-    tauri::Builder::default()
-        .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_notification::init())
+    let builder = tauri::Builder::default().plugin(tauri_plugin_dialog::init());
+    #[cfg(not(target_os = "macos"))]
+    let builder = builder.plugin(tauri_plugin_notification::init());
+    #[cfg(target_os = "macos")]
+    notifications::install();
+    builder
         .manage(Shared::default())
         .manage(phone::Phone::default())
         .on_window_event(|window,event| {
@@ -801,6 +806,12 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            #[cfg(target_os = "macos")]
+            notifications::listen_for_clicks,
+            #[cfg(target_os = "macos")]
+            notifications::show_notification,
+            #[cfg(target_os = "macos")]
+            notifications::remove_prompt,
             phone::phone_control,
             backend_start,
             backend_send,
@@ -840,6 +851,8 @@ pub fn run() {
                 }
             }
             if let RunEvent::Exit = event {
+                #[cfg(target_os = "macos")]
+                notifications::shutdown();
                 let phone = app.state::<phone::Phone>();
                 phone.quitting.store(true, std::sync::atomic::Ordering::Release);
                 phone.stop();

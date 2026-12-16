@@ -2,22 +2,23 @@
 // the user. lib/attention.ts has the rules. In a browser (development), only
 // web notifications appear, and only if the browser already permits them.
 
+import { PromptAlerts } from "./lib/promptAlerts";
 import { useStore, type State } from "./store";
 import { desktop, logMessage, reportError } from "./lib/backend";
-import { completionKey, detect, inputRequestKey, playsSystemSound, stillStopped, stoppedNotice, waitingCount, type Notice, type Snapshot } from "./lib/attention";
+import { completionKey, detect, playsSystemSound, stillStopped, stoppedNotice, waitingCount, type Notice, type Snapshot } from "./lib/attention";
 import { installChimeUnlock, playCompletionChime, playInputChime } from "./lib/chime";
 
 // A stop is shown only if the task still waits after this time. The
 // completion or a new prompt often arrives just after the turns stop.
 const STOP_DELAY_MS = 1500;
+const mac = desktop && /Mac/.test(navigator.userAgent);
 
 const shown = new Set<string>();
 const chimed = new Set<string>();
-const inputChimed = new Set<string>();
+
 // Notification id -> conversation, for clicks that do not return the extra data.
 const conversationOf = new Map<number, string>();
-// Conversation -> ids of its prompt notifications, removed after the answer.
-const promptIds = new Map<string, number[]>();
+const prompts = new PromptAlerts();
 let nextId = 1;
 let stops = 0;
 let badge = 0;
@@ -41,8 +42,13 @@ async function currentWindow() {
 }
 
 async function show(notice: Notice, inputChimePlayed?: Promise<boolean>) {
-  if (shown.has(notice.key)) return;
-  shown.add(notice.key);
+  const prompt = notice.key.startsWith("request:");
+  // Request numbers can start again when a worker restarts. detect() already
+  // reports only a transition to a new request.
+  if (!prompt) {
+    if (shown.has(notice.key)) return;
+    shown.add(notice.key);
+  }
   if (visible(notice.conversation)) return;
   if (!desktop) {
     // Development in a browser: use web notifications if the user allowed them.
@@ -55,24 +61,27 @@ async function show(notice: Notice, inputChimePlayed?: Promise<boolean>) {
     }
     return;
   }
+  const id = nextId++;
+  if (prompt) prompts.track(notice.conversation, notice.key, id);
+  const current = () => !prompt || prompts.current(notice.conversation, id);
   try {
-    const plugin = await import("@tauri-apps/plugin-notification");
-    if (!(await plugin.isPermissionGranted()) && (await plugin.requestPermission()) !== "granted") return;
     const played = inputChimePlayed ? await inputChimePlayed : false;
-    const id = nextId++;
-    conversationOf.set(id, notice.conversation);
-    if (notice.key.startsWith("request:")) promptIds.set(notice.conversation, [...(promptIds.get(notice.conversation) ?? []), id]);
-    // A prompt uses the app input chime instead of the system sound when the
-    // chime played, so that the two sounds do not play together. If the chime
-    // is off or cannot play, the background prompt keeps its system sound.
-    const playSystemSound = playsSystemSound(notice, played);
-    plugin.sendNotification({
-      id,
-      title: notice.title,
-      body: notice.body,
-      extra: { conversation: notice.conversation },
-      ...(playSystemSound ? { sound: "Ping" } : {}),
-    });
+    if (!current()) return;
+    const sound = playsSystemSound(notice, played);
+    const { conversation, title, body } = notice;
+    if (mac) {
+      const { invoke } = await import("@tauri-apps/api/core");
+      if (!current()) return;
+      await invoke("show_notification", { id, conversation, title, body, sound, prompt });
+      // The request may have closed while the command crossed the bridge.
+      if (!current()) return removePrompt(id);
+    } else {
+      const plugin = await import("@tauri-apps/plugin-notification");
+      if (!(await plugin.isPermissionGranted()) && (await plugin.requestPermission()) !== "granted") return;
+      if (!current()) return;
+      conversationOf.set(id, conversation);
+      plugin.sendNotification({ id, title, body, extra: { conversation }, ...(sound ? { sound: "Ping" } : {}) });
+    }
     logMessage("info", `Notification: ${notice.title} (${notice.conversation})`);
     if (notice.urgent && !document.hasFocus()) {
       const { UserAttentionType } = await import("@tauri-apps/api/window");
@@ -84,15 +93,13 @@ async function show(notice: Notice, inputChimePlayed?: Promise<boolean>) {
 }
 
 // A prompt notification is out of date after the answer or the stop.
-async function removePrompts(conversation: string) {
-  const ids = promptIds.get(conversation);
-  if (!ids || !desktop) return;
-  promptIds.delete(conversation);
+async function removePrompt(id: number) {
+  conversationOf.delete(id);
   try {
-    const plugin = await import("@tauri-apps/plugin-notification");
-    await plugin.removeActive(ids.map((id) => ({ id })));
-  } catch {
-    // The user can have removed them already.
+    if (mac) await (await import("@tauri-apps/api/core")).invoke("remove_prompt", { id });
+    else await (await import("@tauri-apps/plugin-notification")).removeActive([{ id }]);
+  } catch (e) {
+    reportError(e, "Cannot remove a prompt notification.");
   }
 }
 
@@ -138,13 +145,8 @@ function update(state: State, prev: State) {
   if (shouldCompletionChime && (state.defaults?.completion_chime ?? true)) {
     void playCompletionChime();
   }
-  let shouldInputChime = false;
-  for (const item of inputRequests) {
-    const key = inputRequestKey(item.conversation, item.request);
-    if (inputChimed.has(key)) continue;
-    inputChimed.add(key);
-    shouldInputChime = true;
-  }
+  prompts.closeObsolete(after.workers, removePrompt);
+  const shouldInputChime = inputRequests.length > 0;
   const inputChimePlayed = shouldInputChime && (state.defaults?.input_chime ?? true) ? playInputChime() : undefined;
   for (const notice of notices) void show(notice, notice.key.startsWith("request:") ? inputChimePlayed : undefined);
   for (const id of stopped) {
@@ -153,16 +155,13 @@ function update(state: State, prev: State) {
       if (stillStopped(now, id)) void show(stoppedNotice(id, now.summaries[id], ++stops));
     }, STOP_DELAY_MS);
   }
-  for (const id of promptIds.keys()) {
-    if (!after.workers[id]?.pending_request) void removePrompts(id);
-  }
   void setBadge(waitingCount(state.workers));
 }
 
 export function installNotifications() {
   installChimeUnlock();
   useStore.subscribe(update);
-  if (!desktop) return;
+  if (!desktop || mac) return;
   import("@tauri-apps/plugin-notification")
     .then((plugin) =>
       plugin.onAction((event) => {
@@ -173,4 +172,17 @@ export function installNotifications() {
       }),
     )
     .catch((e) => reportError(e, "Cannot receive notification clicks."));
+}
+
+// A click can start the Mac app. Wait for init() to load the conversations
+// before the native delegate sends its saved click.
+export async function listenForMacClicks() {
+  if (!mac) return;
+  try {
+    const { Channel, invoke } = await import("@tauri-apps/api/core");
+    const listener = new Channel<string>((id) => void openTask(id));
+    await invoke("listen_for_clicks", { listener });
+  } catch (e) {
+    reportError(e, "Cannot receive notification clicks.");
+  }
 }

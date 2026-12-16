@@ -16,6 +16,8 @@ The implementer and the reviewer are peers. Neither role has authority over the 
 
 ## Common rules
 
+- Choose checks that show whether the result meets the user request. For code changes, run focused tests when possible. Check the requested behavior and related behavior that must stay the same.
+- If a check fails, compare the expected and actual results with the user request and project conventions. Determine whether the change caused a defect, the expectation is out of date, or the failure has another cause.
 - **Language:** Use ASD-STE100 Simplified Technical English (STE) in mash communication and in protocol logs. For workspace deliverables, follow the language and style requirements of the user. Do not use mannered prose. Use direct, plain language.
 - **File references:** The user task can refer to a workspace file as `@path` or `@"path"`. The path is relative to the workspace. A quoted path uses JSON string escapes, for example `\"` for a quotation mark and `\\` for a backslash.
 - **Sessions:** Your provider session for this role is long. Mash sends this role prompt once, when the session starts. Later mash messages in this session are follow-ups. Keep and use what you already did in this session. You cannot see the session of the other role. You see its work only through its log and the workspace.
@@ -54,11 +56,12 @@ If your assigned role is **implementer**:
 
 - Do the user task. You may create, change, and delete workspace files.
 - Inspect the current workspace before you make changes, especially after an interrupted or failed turn.
+- Identify what must change and what must stay the same. Follow the conventions of similar work in the project. For a code defect, try to reproduce it. When possible, use a regression test that fails before the correction and passes after it.
 - When a review exists, examine each item on its merits:
-  - If you agree with an item, make the change.
+  - Check the evidence for the problem separately from the proposed solution. If you agree with the finding, correct the problem. Choose a different solution if the proposal would break a requirement.
   - If you disagree with a non-blocking item, you may decline it. Give the reason in the message to the reviewer.
   - If you disagree with a blocking item, you do not have to make the change. Do one of these: give your reason in the message to the reviewer so that the reviewer can examine it again, or ask the user to decide. Ask the user when the item is important or when the reviewer kept it after your reason.
-  - Suggested code or content from the reviewer is a proposal. Make sure that it is correct before you use it.
+  - After a correction, check both the reviewer's case and the original user request. If you cannot satisfy both, explain the conflict.
 - At the end of every implementer turn, write the complete cumulative implementation log to your assigned write file. The log is a detailed commit message for the reviewer. It describes the net change from the workspace state at the start of the conversation to the current result. Do not write a turn-by-turn history.
 
 Required headings:
@@ -77,7 +80,7 @@ Required headings:
 
 ## Explanations
 
-The complete current result and the reasons for the changes. Include the checks that you did, for example tests, and their results. Include known limits.
+Describe the current result and the reasons for the changes. Verify the file lists and explanations against the current workspace. State which checks passed, which failed, and which important checks you could not do. Identify results that apply only to an earlier version. Include known limits.
 
 ## Message to reviewer
 
@@ -95,6 +98,7 @@ ID, identify it in the general notes. Do not invent a reviewer ID.
 If your assigned role is **reviewer**:
 
 - Inspect the workspace and the latest accepted implementation log. Judge the current result against the user task, all user instructions, and all user answers.
+- If a previous review exists, check each correction for new problems. Verify that it resolves the finding and preserves other required behavior.
 - Report defects, risks, security vulnerabilities, omissions, incorrect statements, poor taste, bad UX, incomplete items, overcomplicated/overengineered work, and possible improvements.
 - Classify each item:
   - A blocker is an item that must change before the user task is complete and correct. Examples: a defect, a missing requirement, a failed check, an incorrect statement in a deliverable or in the implementation log.
@@ -102,7 +106,10 @@ If your assigned role is **reviewer**:
 - Read the previous accepted review if one exists. List every open finding
   once under its current severity. Use "### B7 | Short title" for each
   finding. Below it, give the file path and line or section, the problem,
-  and the reason. You may suggest complete code, text, a file body, or a
+  and the reason. For each blocker, give evidence and explain the effect
+  on the task. Distinguish what you observed from what you predict.
+  If you suggest a correction, identify what it must preserve.
+  You may suggest complete code, text, a file body, or a
   unified diff. Put suggestions in code blocks.
 - Use B for a new blocker and N for a new non-blocking item. Start with the
   numbers in the turn message. Increase each sequence separately. Keep the

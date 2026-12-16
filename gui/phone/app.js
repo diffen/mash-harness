@@ -355,6 +355,8 @@ let earlier = [],
   requestKey,
   uploading = false;
 const send = (v) => ws.send(JSON.stringify(v));
+const maxUploadFiles = 12,
+  maxUploadMiB = 100;
 function call(op, fields = {}, change = false) {
   if (!signed) return Promise.reject(Error("Offline. Wait for mash to reconnect."));
   const id = ++serial;
@@ -363,9 +365,13 @@ function call(op, fields = {}, change = false) {
   const data = JSON.stringify({ id, request });
   return new Promise((resolve, reject) => {
     const prompt = op === "answer" && current?.request?.id === request.request ? current.request : null;
-    pending.set(id, { resolve, reject, request: change ? JSON.parse(data).request : request, prompt });
+    // Confirmation needs a snapshot of the file names, without a second copy of the bytes.
+    const summary = fields.attachments?.length
+      ? { ...request, attachments: fields.attachments.map(({ name }) => ({ name })) }
+      : request;
+    pending.set(id, { resolve, reject, request: change ? JSON.parse(JSON.stringify(summary)) : summary, prompt });
     try {
-      if (new TextEncoder().encode(data).length <= 65536) ws.send(data);
+      if (data.length <= 65536 && new TextEncoder().encode(data).length <= 65536) ws.send(data);
       else if (fields.attachments?.length) {
         if (uploading) throw Error("Wait for the upload.");
         uploading = true;
@@ -373,13 +379,17 @@ function call(op, fields = {}, change = false) {
         (async () => {
           // Leave room for heartbeats and refresh calls under the 300 frames/s limit.
           for (let i = 0, count = 0; i < data.length; ) {
-            if (connection !== ws) throw Error("Upload cancelled.");
-            let end = Math.min(data.length, i + 15000);
+            while (signed && connection === ws && connection.bufferedAmount > 512 * 1024)
+              await new Promise((r) => setTimeout(r, 25));
+            if (!signed || connection !== ws) throw Error("Upload cancelled.");
+            // Base64 needs one byte per character. Leave room for UTF-8 and JSON escapes elsewhere.
+            let end = Math.min(data.length, i + 60000);
+            if (/[^A-Za-z0-9+/=]/.test(data.slice(i, end))) end = Math.min(end, i + 15000);
             // Keep both halves of a Unicode character in the same JSON frame.
             if (end < data.length && /[\uD800-\uDBFF]/.test(data[end - 1])) end--;
             send({ type: "chunk", data: data.slice(i, end), end: end === data.length });
             i = end;
-            if (i < data.length && (++count % 75 === 0 || connection.bufferedAmount > 200000))
+            if (i < data.length && ++count % 75 === 0)
               await new Promise((r) => setTimeout(r, 400));
           }
         })()
@@ -474,7 +484,6 @@ function confirmAction({ request: req, prompt }) {
       yolo: ["Enable yolo", "Tools can run without permission prompts in this conversation."],
       abort: ["Abort task", "This permanently stops the task."],
       accept_blockers: ["Accept with blockers", "This completes the task with unresolved blockers."],
-      start: ["Start conversation", "Tools can run without permission prompts."],
       answer: req.value?.yolo
         ? ["Approve and enable yolo", "Approve this tool action and allow future tools without prompts."]
         : scope === "session"
@@ -1412,8 +1421,8 @@ function compose(key, proj, submit, action, optional = false) {
   }
   function add(items) {
     const all = [...(files.get(key) || []), ...items];
-    if (all.length > 8 || all.reduce((n, f) => n + f.size, 0) > 8 * 1024 * 1024)
-      return notice("Choose up to eight files and 8 MiB total.");
+    if (all.length > maxUploadFiles || all.reduce((n, f) => n + f.size, 0) > maxUploadMiB * 1024 * 1024)
+      return notice(`Choose up to ${maxUploadFiles} files and ${maxUploadMiB} MiB total.`);
     files.set(key, all);
     showFiles();
   }

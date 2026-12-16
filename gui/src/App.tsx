@@ -2,6 +2,7 @@ import { PhoneAccess, openPhone } from "./components/PhoneAccess";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { FolderPlus, X } from "lucide-react";
 import { useStore, searchTasksSelection } from "./store";
+import { listenForMacClicks } from "./notifications";
 import { TOAST_ID } from "./focus";
 import { Sidebar } from "./components/Sidebar";
 import { NewTask } from "./components/NewTask";
@@ -108,7 +109,7 @@ export default function App() {
   useWaitingTitle();
 
   useEffect(() => {
-    init();
+    void init().then(listenForMacClicks);
   }, [init]);
 
   // Edit > Preferences in the desktop menu, and its shortcut. The webview can

@@ -133,7 +133,7 @@ Inspect the current workspace at:
 
 `<workspace-path>`
 
-Examine each review item under your implementer instructions. Make the changes that you agree with. For a blocker that you disagree with, give your reason in the log or ask the user to decide. Write the complete cumulative implementation log to:
+Examine each review item under your implementer instructions. Correct the problems you confirm. For a blocker that you disagree with, give your reason in the log or ask the user to decide. Check the revised result against the user task and the review findings. Write the complete cumulative implementation log to:
 
 `<assigned-log-path>`
 
@@ -153,11 +153,11 @@ The implementer finished. Read the implementation log in:
 
 `<latest-implementation-log-path>`
 
-You may also inspect the current workspace at:
+Inspect the current workspace at:
 
 `<workspace-path>`
 
-Judge whether the user task is complete. Report defects, risks, omissions, and incorrect statements. Write your review to:
+Judge whether the user task is complete. Check whether the corrections introduced new problems. Report defects, risks, omissions, and incorrect statements. Give evidence for each blocker. Write your review to:
 
 `<assigned-log-path>`
 

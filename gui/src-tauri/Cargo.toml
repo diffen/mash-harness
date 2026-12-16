@@ -1,6 +1,6 @@
 [package]
 name = "mash-desktop"
-version = "0.1.21"
+version = "0.1.22"
 description = "Desktop GUI for mash"
 license = "MIT"
 edition = "2021"
@@ -14,6 +14,11 @@ tauri-build = { version = "2", features = [] }
 
 [target.'cfg(target_os = "macos")'.build-dependencies]
 cc = "1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Build OpenSSL into the app for web-push (via ece). macOS can reject
+# Homebrew libraries on another Mac before the app starts.
+openssl = { version = "0.10", features = ["vendored"] }
 
 [dependencies]
 tauri = { version = "2", features = [] }
