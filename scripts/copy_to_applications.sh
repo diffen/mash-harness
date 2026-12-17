@@ -33,6 +33,8 @@ if pgrep -f "$APP/Contents/" >/dev/null; then
 fi
 
 snapshot "$DEST"
+# Mark both build paths. Cargo tracks this value when it compiles the desktop app.
+export MASH_LOCAL_BUILD=1
 if [ "$TESTS" = 1 ]; then
   check "$DEST" app
 else

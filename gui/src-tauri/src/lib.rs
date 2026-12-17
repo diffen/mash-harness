@@ -706,12 +706,36 @@ async fn cancel_apple_speech_stream(session_id: u64) -> Result<(), String> {
 /// The menu item that opens the preferences.
 const PREFERENCES_ID: &str = "preferences";
 
+// Only copy_to_applications.sh sets this at compile time. Both the local app
+// and the published app use the release profile and the same package version.
+fn local_build() -> bool {
+    option_env!("MASH_LOCAL_BUILD") == Some("1")
+}
+
+const LOCAL_SUFFIX: &str = " [local build]";
+
 /// The menu bar: the Tauri default menu with Edit > Preferences.
 ///
 /// Command-Comma on macOS and Ctrl-Comma on Windows and Linux open the
 /// preferences. The webview gets the `menu://preferences` event.
 fn app_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
     let menu = Menu::default(app)?;
+    #[cfg(target_os = "macos")]
+    if local_build() {
+        // Tauri puts About first in the macOS application menu.
+        if let Some(application) = menu.items()?.first().and_then(|item| item.as_submenu()) {
+            let package = app.package_info();
+            let about = tauri::menu::AboutMetadata {
+                name: Some(package.name.clone()),
+                version: Some(format!("{}{LOCAL_SUFFIX}", package.version)),
+                // Suppress the second copy of the version from CFBundleVersion.
+                short_version: Some(String::new()),
+                ..Default::default()
+            };
+            application.remove_at(0)?;
+            application.prepend(&PredefinedMenuItem::about(app, None, Some(about))?)?;
+        }
+    }
     let phone_item = MenuItem::with_id(app, "phone", "Use mash on your phone…", true, None::<&str>)?;
     if let Some(help) = menu.items()?.into_iter().filter_map(|i| i.as_submenu().cloned()).find(|s| s.text().is_ok_and(|t| t=="Help")) {
         help.append(&phone_item)?;
@@ -742,7 +766,7 @@ fn start_log() {
             log.write("app", &format!("The previous app run did not quit normally. Its last app entry: {line}"));
         }
     }
-    let build = if cfg!(debug_assertions) { "development" } else { "release" };
+    let build = if local_build() { "local" } else if cfg!(debug_assertions) { "development" } else { "release" };
     log.write(
         "app",
         &format!("Started mash desktop {} ({build} build, pid {}).", env!("CARGO_PKG_VERSION"), std::process::id()),
@@ -783,13 +807,16 @@ pub fn run() {
         })
         .setup(|app| {
             let dev_url = app.config().build.dev_url.clone();
-            let config = app
+            let mut config = app
                 .config()
                 .app
                 .windows
                 .first()
                 .ok_or("No main window configuration is present.")?
                 .clone();
+            if local_build() {
+                config.title.push_str(LOCAL_SUFFIX);
+            }
             WebviewWindowBuilder::from_config(app.handle(), &config)?
                 .on_navigation(move |url| {
                     let allowed = is_allowed_navigation(url, dev_url.as_ref(), tauri::is_dev());
@@ -828,11 +855,14 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building the mash app")
         .run(|app, event| {
-            #[cfg(target_os="macos")]
-            if let RunEvent::Reopen { .. } = event {
+            // On macOS, request focus after setup creates the main window.
+            #[cfg(target_os = "macos")]
+            if let RunEvent::Ready | RunEvent::Reopen { .. } = event {
                 if let Some(window) = app.get_webview_window("main") {
                     let _ = window.show();
-                    let _ = window.set_focus();
+                    if let Err(error) = window.set_focus() {
+                        log::write("app", &format!("Cannot focus the main window: {error}"));
+                    }
                 }
             }
             if let RunEvent::ExitRequested { ref api, .. } = event {
