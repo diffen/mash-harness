@@ -706,10 +706,10 @@ async fn cancel_apple_speech_stream(session_id: u64) -> Result<(), String> {
 /// The menu item that opens the preferences.
 const PREFERENCES_ID: &str = "preferences";
 
-// Only copy_to_applications.sh sets this at compile time. Both the local app
-// and the published app use the release profile and the same package version.
+// A release can run inside a local copy of mash. Use an explicit Cargo
+// feature so that child processes cannot inherit the local build setting.
 fn local_build() -> bool {
-    option_env!("MASH_LOCAL_BUILD") == Some("1")
+    cfg!(feature = "local-build")
 }
 
 const LOCAL_SUFFIX: &str = " [local build]";
@@ -855,13 +855,21 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building the mash app")
         .run(|app, event| {
-            // On macOS, request focus after setup creates the main window.
             #[cfg(target_os = "macos")]
             if let RunEvent::Ready | RunEvent::Reopen { .. } = event {
                 if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.show();
-                    if let Err(error) = window.set_focus() {
-                        log::write("app", &format!("Cannot focus the main window: {error}"));
+                    extern "C" {
+                        fn mash_present_window(window: *mut std::ffi::c_void);
+                    }
+                    match window.ns_window() {
+                        // SAFETY: Tauri delivers these events on the main thread.
+                        // AppKit retains the NSWindow for the queued operation.
+                        Ok(native) => unsafe { mash_present_window(native) },
+                        Err(error) => {
+                            log::write("app", &format!("Cannot get the main window: {error}"));
+                            let _ = window.show();
+                            let _ = window.set_focus();
+                        }
                     }
                 }
             }

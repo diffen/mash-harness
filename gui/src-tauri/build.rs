@@ -31,6 +31,12 @@ fn main() {
             .file("src/apple_notifications.m")
             .flag("-fobjc-arc")
             .compile("mash_apple_notifications");
+        println!("cargo:rerun-if-changed=src/apple_window.m");
+        cc::Build::new()
+            .file("src/apple_window.m")
+            .flag("-fobjc-arc")
+            .compile("mash_apple_window");
+        println!("cargo:rustc-link-lib=framework=AppKit");
         println!("cargo:rustc-link-lib=framework=UserNotifications");
         println!("cargo:rustc-link-lib=framework=Speech");
         println!("cargo:rustc-link-lib=framework=AVFoundation");

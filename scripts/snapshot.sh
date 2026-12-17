@@ -342,7 +342,7 @@ check() (
       local min_macos
       min_macos="$(cd "$dest/gui/src-tauri" && node -p 'require("./tauri.conf.json").bundle.macOS.minimumSystemVersion')"
       (cd "$dest/gui/src-tauri" && exec env MACOSX_DEPLOYMENT_TARGET="$min_macos" \
-        cargo test --lib --release --features tauri/custom-protocol --quiet) >"$log_dir/rust" 2>&1 &
+        cargo test --lib --release --features tauri/custom-protocol,local-build --quiet) >"$log_dir/rust" 2>&1 &
       finish_check "$!" "Rust tests" rust
     fi
   else
@@ -360,7 +360,7 @@ check() (
 
   if [ "$mode" = app ]; then
     say "Building the app"
-    (cd "$dest/gui" && npm run --silent desktop:build -- --bundles app \
+    (cd "$dest/gui" && npm run --silent desktop:build -- --bundles app --features local-build \
       --config '{"build":{"beforeBuildCommand":""}}') || fail "The app build failed."
   fi
 )
