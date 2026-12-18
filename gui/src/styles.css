@@ -108,7 +108,25 @@ body {
   outline-offset: 2px;
 }
 
-/* A text box inside a composer frame. The frame shows the focus ring. */
+::highlight(mash-find) {
+  color: #1b2130;
+  background-color: #ffe586;
+}
+
+::highlight(mash-find-active) {
+  color: #14171d;
+  background-color: #ff9845;
+}
+
+/* Keep the title at three lines while Find shows a match in it. */
+.conversation-find[data-title-match="true"] ~ div h1.line-clamp-3 {
+  display: block;
+  -webkit-line-clamp: unset;
+  max-height: 3lh;
+}
+
+/* The frame shows focus for these text boxes. */
+.conversation-find input:focus-visible,
 .composer-input:focus-visible {
   outline: none;
 }

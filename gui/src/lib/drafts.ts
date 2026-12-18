@@ -50,7 +50,7 @@ export function newTaskSelection(project: string, id: string = newDraftId()): Se
   return { project, conversation: null, draft: id };
 }
 
-// The Search tasks screen in a project.
+// The Search conversations screen in a project.
 export function searchTasksSelection(project: string): Selection {
   return { project, conversation: null, view: "search" };
 }

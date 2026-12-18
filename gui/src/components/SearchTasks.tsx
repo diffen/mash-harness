@@ -255,7 +255,7 @@ export function SearchTasks({ project }: { project: Project }) {
       <div className="mx-auto flex max-w-[860px] flex-col gap-5 px-8 py-10">
         <header className="flex flex-wrap items-start justify-between gap-3">
           <div>
-            <h1 className="text-[22px] font-bold leading-tight">Search tasks in {project.name}</h1>
+            <h1 className="text-[22px] font-bold leading-tight">Search conversations in {project.name}</h1>
             <p className="mt-1 font-mono text-[12px] text-faint">{project.path}</p>
           </div>
           {(prefs.query !== "" || !isDefaultOptions) && (
@@ -285,8 +285,8 @@ export function SearchTasks({ project }: { project: Project }) {
               type="text"
               value={prefs.query}
               onChange={(e) => setSearchPrefs(project.path, { query: e.target.value })}
-              placeholder='Search tasks and chats... (use "quotes" for exact phrases)'
-              aria-label={`Search tasks in ${project.name}`}
+              placeholder='Search conversations... (use "quotes" for exact phrases)'
+              aria-label={`Search conversations in ${project.name}`}
               className="composer-input min-w-0 flex-1 bg-transparent py-2.5 text-[14px] text-ink placeholder:text-faint focus:outline-none"
             />
             {prefs.query && (

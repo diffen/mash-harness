@@ -703,8 +703,15 @@ async fn cancel_apple_speech_stream(session_id: u64) -> Result<(), String> {
     Ok(())
 }
 
-/// The menu item that opens the preferences.
+const FIND_ID: &str = "find";
 const PREFERENCES_ID: &str = "preferences";
+
+struct FindMenuItem<R: Runtime>(MenuItem<R>);
+
+#[tauri::command]
+fn set_find_enabled<R: Runtime>(app: AppHandle<R>, enabled: bool) -> Result<(), String> {
+    app.state::<FindMenuItem<R>>().0.set_enabled(enabled).map_err(|e| e.to_string())
+}
 
 // A release can run inside a local copy of mash. Use an explicit Cargo
 // feature so that child processes cannot inherit the local build setting.
@@ -714,10 +721,7 @@ fn local_build() -> bool {
 
 const LOCAL_SUFFIX: &str = " [local build]";
 
-/// The menu bar: the Tauri default menu with Edit > Preferences.
-///
-/// Command-Comma on macOS and Ctrl-Comma on Windows and Linux open the
-/// preferences. The webview gets the `menu://preferences` event.
+/// The conversation view enables Find when it can receive the menu event.
 fn app_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
     let menu = Menu::default(app)?;
     #[cfg(target_os = "macos")]
@@ -742,17 +746,20 @@ fn app_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
     } else {
         menu.append(&Submenu::with_items(app, "Help", true, &[&phone_item])?)?;
     }
+    let find = MenuItem::with_id(app, FIND_ID, "Find…", false, Some("CmdOrCtrl+F"))?;
+    app.manage(FindMenuItem(find.clone()));
     let preferences = MenuItem::with_id(app, PREFERENCES_ID, "Preferences…", true, Some("CmdOrCtrl+,"))?;
     for item in menu.items()? {
         if let Some(edit) = item.as_submenu() {
             if edit.text()? == "Edit" {
                 edit.append(&PredefinedMenuItem::separator(app)?)?;
+                edit.append(&find)?;
                 edit.append(&preferences)?;
                 return Ok(menu);
             }
         }
     }
-    menu.append(&Submenu::with_items(app, "Edit", true, &[&preferences])?)?;
+    menu.append(&Submenu::with_items(app, "Edit", true, &[&find, &preferences])?)?;
     Ok(menu)
 }
 
@@ -801,6 +808,9 @@ pub fn run() {
         .menu(app_menu)
         .on_menu_event(|app, event| {
             if event.id() == "phone" { let _ = app.emit("menu://phone", ()); }
+            if event.id() == FIND_ID {
+                let _ = app.emit("menu://find", ());
+            }
             if event.id() == PREFERENCES_ID {
                 let _ = app.emit("menu://preferences", ());
             }
@@ -840,6 +850,7 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             notifications::remove_prompt,
             phone::phone_control,
+            set_find_enabled,
             backend_start,
             backend_send,
             backend_restart,

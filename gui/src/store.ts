@@ -144,7 +144,7 @@ export interface State {
   showHidden: Record<string, boolean>; // by project path
   // Projects that filter their list to favorites. This lasts until the app restarts.
   showFavorites: Record<string, boolean>; // by project path
-  // Per-project query and checkbox overrides on the Search tasks screen.
+  // Per-project query and checkbox overrides on the Search conversations screen.
   searchPrefs: Record<string, ProjectSearchState>; // by project path
   // Session-only output detail overrides, by conversation id.
   outputModeOverrides: Record<string, TaskOutputMode>;

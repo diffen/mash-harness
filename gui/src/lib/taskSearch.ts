@@ -1,4 +1,4 @@
-// Pure helpers for the Search tasks screen. No runtime DOM imports, so
+// Pure helpers for the Search conversations screen. No runtime DOM imports, so
 // `npm test` can run it in Node.
 
 import type { SearchSource } from "./types";
@@ -77,7 +77,7 @@ export interface SearchDefaults {
 
 export interface ProjectSearchState {
   query: string;
-  // Explicit checkbox overrides for one project's Search tasks screen.
+  // Explicit checkbox overrides for one project's Search conversations screen.
   // Absent fields follow the saved Search preferences.
   sources?: SearchSource[];
   includeHidden?: boolean;
@@ -197,10 +197,17 @@ export interface ShortcutKeyEvent {
   key: string;
 }
 
-// Command-Shift-F on macOS, Control-Shift-F on other systems.
-export function isSearchShortcut(e: ShortcutKeyEvent, isMac: boolean): boolean {
+function hasFindKeys(e: ShortcutKeyEvent, isMac: boolean): boolean {
   const modifier = isMac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
-  return modifier && e.shiftKey && !e.altKey && e.key.toLowerCase() === "f";
+  return modifier && !e.altKey && e.key.toLowerCase() === "f";
+}
+
+export function isSearchShortcut(e: ShortcutKeyEvent, isMac: boolean): boolean {
+  return e.shiftKey && hasFindKeys(e, isMac);
+}
+
+export function isFindShortcut(e: ShortcutKeyEvent, isMac: boolean): boolean {
+  return !e.shiftKey && hasFindKeys(e, isMac);
 }
 
 export type PendingScrollAction = "scroll" | "wait" | "clear";

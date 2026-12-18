@@ -4,6 +4,7 @@
 
 import { DesktopTransport, type DesktopMessage, type ExitInfo } from "./desktop";
 import { PendingCalls } from "./pending";
+import { serialQueue } from "./serial";
 import { Reporter, describeError, type Level } from "./logging";
 import type { FileLinkHandler, SpeechStreamStartResult, SpeechTranscribeResult } from "./types";
 
@@ -186,6 +187,14 @@ export async function onMenu(name: string, listener: () => void): Promise<() => 
   if (!isTauri) return () => undefined;
   const { listen } = await import("@tauri-apps/api/event");
   return listen(`menu://${name}`, () => listener());
+}
+
+// Keep the final menu state correct when the user changes views quickly.
+const updateFindMenu = serialQueue();
+export function setFindEnabled(enabled: boolean) {
+  if (!isTauri) return;
+  void updateFindMenu(() => tauriInvoke("set_find_enabled", { enabled }))
+    .catch((e) => reportError(e, "Cannot update the Find menu item."));
 }
 
 // The app log (~/.mash/logs/mash.log). Only the desktop app has one. In a

@@ -383,7 +383,7 @@ export function PreferencesDialog({
                 Search preferences
               </h3>
               <p className="text-[12px] text-muted">
-                New Search tasks screens start with these checkboxes selected.
+                These checkboxes start selected when you open a new search in Search conversations.
               </p>
             </div>
 

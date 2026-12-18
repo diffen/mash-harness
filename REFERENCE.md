@@ -45,7 +45,8 @@ Use **Providers** to check the tools on your Mac and see usage where the provide
 * Open the project menu to pin the project. Drag projects to change their order within the pinned or unpinned group.
 * Mash keeps multiple drafts. Start a draft or discard it when you finish.
 * Use the conversation menu to mark a favorite or hide a conversation. Hiding a conversation keeps its files and history.
-* Select **Search tasks** (Command-Shift-F) to search the current project. Select the sources to include. You can search agent replies, follow-ups, questions, answers and logs.
+* In a task or chat, select **Edit > Find…** or press **Command-F** on macOS or **Ctrl-F** on Windows and Linux. Type in the floating bar to find text in the title and the open pane. Expand a collapsed section to include its text. Press **Enter** for the next match, **Shift-Enter** for the previous match, or **Escape** to close Find.
+* Select **Search conversations** (Command-Shift-F on macOS or Ctrl-Shift-F on Windows and Linux) to search the current project. Select the sources to include. You can search agent replies, follow-ups, questions, answers and logs.
 
 ### Chats and reviews
 

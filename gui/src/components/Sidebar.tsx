@@ -489,7 +489,7 @@ function ProjectGroup({ project, onDelete, drag }: { project: Project; onDelete:
           <IconButton label={`More actions for ${project.name}`} className="h-6 w-6" onClick={() => setMenu(!menu)}>
             <MoreHorizontal size={15} />
           </IconButton>
-          <IconButton label={`Search tasks in ${project.name}`} className="h-6 w-6" onClick={() => select(searchTasksSelection(project.path))}>
+          <IconButton label={`Search conversations in ${project.name}`} className="h-6 w-6" onClick={() => select(searchTasksSelection(project.path))}>
             <Search size={14} />
           </IconButton>
           <IconButton label={`New task in ${project.name}`} className="h-6 w-6" onClick={() => select(newTaskSelection(project.path))}>
@@ -519,7 +519,7 @@ function ProjectGroup({ project, onDelete, drag }: { project: Project; onDelete:
                 select(searchTasksSelection(project.path));
               }}
             >
-              <Search size={14} /> Search tasks
+              <Search size={14} /> Search conversations
             </button>
             <button
               className={menuItem}
@@ -780,7 +780,7 @@ export function Sidebar({ onPreferences, onProviders, onLogs }: { onPreferences:
         <IconButton label="New task" onClick={newTask}>
           <SquarePen size={17} />
         </IconButton>
-        <IconButton label={`Search tasks (${SEARCH_SHORTCUT})`} onClick={searchTasks} disabled={!currentProject}>
+        <IconButton label={`Search conversations (${SEARCH_SHORTCUT})`} onClick={searchTasks} disabled={!currentProject}>
           <Search size={17} />
         </IconButton>
         <div className="flex-1" />
@@ -823,7 +823,7 @@ export function Sidebar({ onPreferences, onProviders, onLogs }: { onPreferences:
             (selection?.view === "search" ? "bg-side-active" : "enabled:hover:bg-side-hover")
           }
         >
-          <Search size={16} className="text-muted" /> Search tasks
+          <Search size={16} className="text-muted" /> Search conversations
         </button>
       </div>
 

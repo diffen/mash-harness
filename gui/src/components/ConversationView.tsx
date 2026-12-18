@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
 import { Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, MessageCircleQuestion, MessageSquare, Pencil, Send, Square, Trash2, UserPlus } from "lucide-react";
 import { call } from "../lib/backend";
 import { BackendReplyError } from "../lib/pending";
@@ -50,6 +50,7 @@ const IDLE: WorkerStatus = { alive: false, busy: false, pending_request: null };
 // Hide the per-conversation output selector for now. Users set the output mode in Preferences.
 const SHOW_CONVERSATION_OUTPUT_SELECTOR = false;
 import { RequestPanel } from "./RequestPanel";
+import { ConversationFind } from "./ConversationFind";
 import { SentAttachments, stageAttachments, useComposeMessage } from "./Attachments";
 import { DeleteTaskDialog } from "./DeleteTaskDialog";
 import { QaHistoryDialog } from "./QaHistoryDialog";
@@ -97,10 +98,13 @@ function useCommand(id: string) {
 // button shows the full text, and a second button shows only 3 lines again.
 // Both forms keep the line breaks that the user typed. Thus a task with many
 // short lines also gets the button.
-function TaskTitle({ task: fullTask, workspace }: { task: string; workspace: string }) {
+function TaskTitle({ task: fullTask, workspace, ref }: {
+  task: string;
+  workspace: string;
+  ref: RefObject<HTMLHeadingElement | null>;
+}) {
   // The attached files show as chips below the title, not as the text list.
   const { body: task, paths } = splitAttachments(fullTask);
-  const ref = useRef<HTMLHeadingElement>(null);
   const [expanded, setExpanded] = useState(false);
   const [clamped, setClamped] = useState(false);
 
@@ -114,7 +118,7 @@ function TaskTitle({ task: fullTask, workspace }: { task: string; workspace: str
     const observer = new ResizeObserver(measure);
     observer.observe(el);
     return () => observer.disconnect();
-  }, [task, expanded]);
+  }, [task, expanded, ref]);
 
   return (
     <div className="min-w-0 flex-1">
@@ -952,6 +956,7 @@ export function ConversationView({ id }: { id: string }) {
   const [qaOpen, setQaOpen] = useState(false);
   const [editLimit, setEditLimit] = useState(false);
   const [limit, setLimit] = useState(0);
+  const title = useRef<HTMLHeadingElement>(null);
   const scroller = useRef<HTMLDivElement>(null);
   const findingsScroller = useRef<HTMLDivElement>(null);
   const findingsButton = useRef<HTMLButtonElement>(null);
@@ -1217,11 +1222,16 @@ export function ConversationView({ id }: { id: string }) {
   syncComposerMode(id, chat, worker.busy, summary.chat_turn_count);
 
   return (
-    <div className="flex h-full min-w-0 flex-col">
-      <header className="border-b border-line bg-panel">
+    <div className="isolate flex h-full min-w-0 flex-col">
+      <header className="relative border-b border-line bg-panel">
+        <ConversationFind
+          key={findingsVisible ? "findings" : "timeline"}
+          title={title}
+          pane={findingsVisible ? findingsScroller : scroller}
+        />
         <div className="mx-auto flex max-w-[900px] flex-col gap-3 px-8 pb-3 pt-5">
           <div className="flex items-start gap-3">
-            <TaskTitle task={summary.task} workspace={summary.workspace} />
+            <TaskTitle ref={title} task={summary.task} workspace={summary.workspace} />
             <IconButton label={chat ? "Delete chat" : "Delete task"} onClick={() => setConfirmDelete(true)} disabled={worker.busy}>
               <Trash2 size={15} />
             </IconButton>
