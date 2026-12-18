@@ -16,16 +16,24 @@ fn cli() -> Result<PathBuf, String> {
     crate::find_on_path("tailscale", crate::cached_login_path().as_deref()).ok_or("install".into())
 }
 
+fn tailscale_command(program: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new(program);
+    // Finder and Dock launches can lack the terminal variables that select CLI mode.
+    command
+        .env("TAILSCALE_BE_CLI", "1")
+        .args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    command
+}
+
 fn unavailable(error: std::io::Error) -> String {
     crate::log::write("phone", &format!("Tailscale command failed: {error}"));
     "busy".into()
 }
 
 fn run(args: &[&str]) -> Result<String, String> {
-    let mut child = Command::new(cli()?)
-        .args(args)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
+    let mut child = tailscale_command(&cli()?, args)
         .stdout(Stdio::piped())
         .spawn()
         .map_err(unavailable)?;
@@ -223,9 +231,13 @@ pub fn supervise(port: u16) {
     }
     drop(inherited);
     let target = format!("http://127.0.0.1:{port}");
-    let Ok(program)=cli() else{return};
-    let Ok(mut serve)=Command::new(program).args(["serve","--https=8443",&target])
-        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else{return};
+    let Ok(program) = cli() else { return };
+    let Ok(mut serve) = tailscale_command(&program, &["serve", "--https=8443", &target])
+        .stdout(Stdio::null())
+        .spawn()
+    else {
+        return;
+    };
     let (tx, rx) = std::sync::mpsc::channel();
     thread::spawn(move || {
         let _ = std::io::stdin().read(&mut [0]);
@@ -327,6 +339,19 @@ pub fn start(s: &Arc<Service>, listener: &TcpListener) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn force_cli_mode_for_queries_and_serve() {
+        for args in [
+            &["status", "--json"][..],
+            &["serve", "--https=8443", "http://127.0.0.1:4321"],
+        ] {
+            let command = tailscale_command(Path::new("tailscale"), args);
+            assert!(command.get_envs().any(|(key, value)| {
+                key == "TAILSCALE_BE_CLI" && value == Some(std::ffi::OsStr::new("1"))
+            }));
+        }
+    }
 
     #[test]
     fn compare_tailscale_versions_numerically() {
