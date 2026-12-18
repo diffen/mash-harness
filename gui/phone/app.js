@@ -2269,9 +2269,11 @@ const nearEnd = () => main.scrollHeight - main.scrollTop - main.clientHeight < 2
 // Use journal markers for placement. A terminal run or a worker exit after
 // acceptance can leave a saved log without a marker. Insert it at the next
 // task boundary. Leave earlier pages out until the user opens them.
-function withTurnLogs(events, accepted = [], hasEarlier) {
+function withTurnLogs(events, accepted = [], hasEarlier, completedTurn = Infinity) {
   const result = [];
-  let first = hasEarlier ? Infinity : 0;
+  // Completion can precede the log marker. The final turn ends on this page
+  // even if its start is on an earlier page.
+  let first = hasEarlier ? completedTurn : 0;
   let index = 0;
   function includeThrough(number) {
     while (index < accepted.length && accepted[index].turn_number <= number) {
@@ -2536,6 +2538,7 @@ function conversation(c) {
   const visible = list.filter(
     (e) => !(e.type === "request" && activeRequest != null && e.request_id === activeRequest),
   );
+  const completedTurn = c.status === "completed" ? c.turn_number : undefined;
   const verdict =
     !c.chat &&
     !w.busy &&
@@ -2551,7 +2554,7 @@ function conversation(c) {
       ...content([
         older,
         !cursor && !(c.chat_origin ?? c.chat) && el("article.mine", messageText(c.task)),
-        timeline(withTurnLogs(visible, c.accepted_turns, cursor)),
+        timeline(withTurnLogs(visible, c.accepted_turns, cursor, completedTurn)),
         !list.length && button("Saved history", historyView),
         live,
         verdict,

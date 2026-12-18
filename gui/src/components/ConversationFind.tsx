@@ -1,14 +1,17 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
-import { Search } from "lucide-react";
+import { ChevronDown, ChevronUp, Search } from "lucide-react";
 import { desktop, onMenu, reportError, setFindEnabled } from "../lib/backend";
 import { findBarOffset, findRanges, revealMatch } from "../lib/conversationFind";
 import { isFindShortcut } from "../lib/taskSearch";
 import { IS_MAC } from "./PreferencesDialog";
+import { IconButton } from "./ui";
 
 interface FindProps {
   title: RefObject<HTMLHeadingElement | null>;
   pane: RefObject<HTMLDivElement | null>;
 }
+
+const arrowStyle = "enabled:hover:bg-impl/15 disabled:opacity-45 disabled:hover:bg-transparent";
 
 // Older webviews have no CSS highlights. Drawing the current match keeps
 // the selection in the input so that typing and pasting still work.
@@ -54,7 +57,7 @@ export function ConversationFind({ title, pane }: FindProps) {
     const show = () => {
       if (inDialog()) return;
       const active = document.activeElement;
-      if (active instanceof HTMLElement && active !== input.current) previousFocus.current = active;
+      if (active instanceof HTMLElement && !bar.current?.contains(active)) previousFocus.current = active;
       setOpen(true);
       input.current?.focus();
       input.current?.select();
@@ -67,7 +70,7 @@ export function ConversationFind({ title, pane }: FindProps) {
       } else if (input.current && e.key === "Escape" && !inDialog()) {
         e.preventDefault();
         setOpen(false);
-        if (document.activeElement === input.current) previousFocus.current?.focus({ preventScroll: true });
+        if (bar.current?.contains(document.activeElement)) previousFocus.current?.focus({ preventScroll: true });
       }
     };
     window.addEventListener("keydown", onKey);
@@ -179,13 +182,20 @@ export function ConversationFind({ title, pane }: FindProps) {
   }, [active]);
 
   if (!open) return null;
+  function move(step: -1 | 1) {
+    if (!count) return;
+    const next = (index + step + count) % count;
+    setIndex(next);
+    revealInPane(matches[next]);
+  }
+
   return (
     <div
       ref={bar}
       role="search"
       aria-label="Find in conversation"
       data-title-match={!!titleMatch}
-      className="conversation-find absolute right-3 top-full z-10 mt-2 flex w-88 items-center gap-2 rounded-lg border border-impl/70 bg-impl-soft px-3 py-2 text-ink shadow-lg focus-within:border-impl focus-within:ring-2 focus-within:ring-impl/20"
+      className="conversation-find absolute right-3 top-full z-10 mt-2 flex w-88 items-center gap-2 rounded-lg border border-impl/70 bg-impl-soft px-3 py-1.5 text-ink shadow-lg focus-within:border-impl focus-within:ring-2 focus-within:ring-impl/20"
     >
       <Search size={16} className="text-impl" aria-hidden />
       <input
@@ -200,15 +210,27 @@ export function ConversationFind({ title, pane }: FindProps) {
         onKeyDown={(e) => {
           if (e.key !== "Enter" || e.nativeEvent.isComposing) return;
           e.preventDefault();
-          if (!count) return;
-          const next = (index + (e.shiftKey ? -1 : 1) + count) % count;
-          setIndex(next);
-          revealInPane(matches[next]);
+          move(e.shiftKey ? -1 : 1);
         }}
       />
       <span role="status" className="text-[13px] font-medium tabular-nums">
         {query && (count ? `${index + 1} of ${count}` : "No matches")}
       </span>
+      <div
+        className="flex gap-1"
+        onMouseDown={(e) => {
+          // Keep Enter and Shift-Enter available after a click.
+          e.preventDefault();
+          input.current?.focus();
+        }}
+      >
+        <IconButton type="button" label="Previous match (Shift-Enter)" disabled={!count} className={arrowStyle} onClick={() => move(-1)}>
+          <ChevronUp size={18} className="text-impl" aria-hidden />
+        </IconButton>
+        <IconButton type="button" label="Next match (Enter)" disabled={!count} className={arrowStyle} onClick={() => move(1)}>
+          <ChevronDown size={18} className="text-impl" aria-hidden />
+        </IconButton>
+      </div>
       <kbd className="border-l border-impl/50 pl-2 font-sans text-[12px] font-bold text-impl">Esc</kbd>
       {!CSS.highlights && active && <MatchOverlay range={active} root={titleMatch ? title : pane} />}
     </div>
