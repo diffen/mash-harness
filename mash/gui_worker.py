@@ -876,7 +876,7 @@ class Worker:
             if self.app.engine is not None:
                 c = self.app.engine.c
                 if c.incomplete:
-                    c.save()
+                    c.save_on_exit()
                 self.app.engine.stop()
             self.write({"type": "exit"})
         return 0

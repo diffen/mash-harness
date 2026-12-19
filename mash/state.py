@@ -513,6 +513,23 @@ class Conversation:
         if self.observer is not None:
             self.observer(self)
 
+    def save_on_exit(self):
+        """Save pending changes on exit. Keep idle conversations in their current order."""
+        if self._saved_as(self.data):
+            return
+        # Loading a conversation can add defaults for fields absent from the file.
+        try:
+            saved = self.load(self.directory).data
+            # Each task resume sets both preambles again. The selection alone
+            # does not need a write when the user exits before the first turn.
+            saved["resume_pending"] = self.data["resume_pending"]
+            if saved == self.data:
+                return
+        except (OSError, ValueError, KeyError, TypeError):
+            # Keep the exit save if the previous record is missing or invalid.
+            pass
+        self.save()
+
     def event(self, kind, **values):
         fd = os.open(self.directory / "events.ndjson", os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         with os.fdopen(fd, "a", encoding="utf-8") as f:
@@ -834,7 +851,11 @@ class Conversation:
             return
         if self.data["turn_phase"] == "finalizing":
             self.finalize()
-        elif self.data["turn_phase"] == "running":
+        elif self.data["turn_phase"] == "running" and (
+                self.data["status"] != "interrupted"
+                or any(e["status"] == "queued" for e in self.data.get("task_steers", []))):
+            # A stopped attempt keeps its running phase for a retry. Recover
+            # only if the stop or a pending message still needs a saved outcome.
             self.interrupt()
         self.migrate_exchange()
 

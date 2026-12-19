@@ -608,30 +608,23 @@ class Application:
             self.defaults = self.conversation_settings(c, keep_limit=True)
             self.summary()
             return
-        if c.chat:
-            # A stopped chat turn gets the outcome `interrupted`. No turn starts.
-            # Task-derived chats also sync accepted workspace exchange logs.
-            c.recover()
-            while c.notices:
-                self.ui.show(c.notices.pop(0))
-            self.defaults = self.conversation_settings(c)
-            self.summary()
-            self.show_last_chat_turn(c)
-            if c.data["yolo"]:
-                self.engine.set_yolo(True)
-            self.ui.show("Enter the next message.")
-            return
         c.recover()
         while c.notices:
             self.ui.show(c.notices.pop(0))
-        c.data["resume_pending"] = ["implementer", "reviewer"]
-        c.save()
+        if not c.chat and c.incomplete:
+            # The next task turn saves the pending preambles with its other state.
+            c.data["resume_pending"] = ["implementer", "reviewer"]
         self.defaults = self.conversation_settings(c)
         self.summary()
-        self.ui.show("The workspace may have changed while mash was stopped.")
+        if c.chat:
+            self.show_last_chat_turn(c)
+        else:
+            self.ui.show("The workspace may have changed while mash was stopped.")
         if c.data["yolo"]:
-            self.engine.set_yolo(True)
-        if not c.incomplete:
+            self.ui.show(YOLO_WARNING)
+        if c.chat:
+            self.ui.show("Enter the next message.")
+        elif not c.incomplete:
             self.ui.show("Conversation completed. The reviewer reported no blocking issue.")
 
     def show_last_chat_turn(self, c):
@@ -850,7 +843,7 @@ class Application:
         finally:
             if self.current:
                 c = self.current
-                c.save()
+                c.save_on_exit()
                 kind = "chat" if c.chat else "conversation"
                 self.ui.show(f"Saved {kind}: {c.data['id']}\nWorkspace: {self.workspace}\nState directory: {self.state_dir}\nStart mash with --workspace and --state-dir set to these paths. Enter /resume and select this {kind}.")
             if self.engine:
