@@ -1,4 +1,4 @@
-import { createContext, memo, useContext, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createContext, memo, useContext, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, CornerDownRight, Bug, Check, ChevronDown, ChevronRight, Copy, FileText, MessageCircleQuestion, MessageSquare, UserPlus, Wrench } from "lucide-react";
 import { chatParts, chatTurnState, timelineGroups, turnOfPath, type ChatOutcomes, type Entry, type Group, type LogEntry, type ModeChangeEntry, type ReopenEntry, type TurnEntry } from "../lib/merge";
 import { logCardId, type FindingSource, type FindingsWarning } from "../lib/reviewFindings";
@@ -193,6 +193,23 @@ function PermissionView({ permission }: { permission: PermissionEntry }) {
   );
 }
 
+const ReplyMarkdown = memo(Md);
+
+function StreamingReply({ text, open, workspace }: { text: string; open?: boolean; workspace?: string }) {
+  const [shown, setShown] = useState(text);
+  const pending = open && shown !== text;
+  const showLatest = useEffectEvent(() => setShown(text));
+
+  // New chunks must not restart the timer. Use the final text immediately.
+  useEffect(() => {
+    if (!pending) return;
+    const timer = window.setTimeout(showLatest, 75);
+    return () => window.clearTimeout(timer);
+  }, [pending, shown]);
+
+  return <ReplyMarkdown text={open ? shown : text} workspace={workspace} hideImages={!!open} />;
+}
+
 function EntryView({ entry, lastLog, workspace }: { entry: Entry; lastLog: boolean; workspace?: string }) {
   switch (entry.type) {
     case "stream":
@@ -203,7 +220,7 @@ function EntryView({ entry, lastLog, workspace }: { entry: Entry; lastLog: boole
         );
       return (
         <div className="my-2">
-          {entry.open ? <p className="max-w-[76ch] whitespace-pre-wrap">{entry.text}</p> : <Md text={entry.text} workspace={workspace} />}
+          <StreamingReply text={entry.text} open={entry.open} workspace={workspace} />
         </div>
       );
     case "activity":

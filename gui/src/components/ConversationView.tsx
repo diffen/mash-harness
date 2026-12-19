@@ -958,6 +958,7 @@ export function ConversationView({ id }: { id: string }) {
   const [limit, setLimit] = useState(0);
   const title = useRef<HTMLHeadingElement>(null);
   const scroller = useRef<HTMLDivElement>(null);
+  const timelineContent = useRef<HTMLDivElement>(null);
   const findingsScroller = useRef<HTMLDivElement>(null);
   const findingsButton = useRef<HTMLButtonElement>(null);
   const sourceOpener = useRef<HTMLButtonElement | null>(null);
@@ -1147,7 +1148,8 @@ export function ConversationView({ id }: { id: string }) {
     }
   }, [outputMode, findingsVisible, logNavigation]);
 
-  // Keep the newest activity visible when a prompt panel opens or closes.
+  // Markdown can change the height of a reply between stream events.
+  const streaming = view?.entries.at(-1)?.open;
   useEffect(() => {
     const el = scroller.current;
     if (!el || findingsVisible || logNavigation) return;
@@ -1155,8 +1157,9 @@ export function ConversationView({ id }: { id: string }) {
       if (pinned.current) el.scrollTop = el.scrollHeight;
     });
     observer.observe(el);
+    if (streaming && timelineContent.current) observer.observe(timelineContent.current);
     return () => observer.disconnect();
-  }, [view != null, findingsVisible, logNavigation]);
+  }, [view != null, findingsVisible, logNavigation, streaming]);
 
   useEffect(() => {
     pinned.current = useStore.getState().pendingScroll?.conversation !== id;
@@ -1336,7 +1339,7 @@ export function ConversationView({ id }: { id: string }) {
           visibleAnchor.current = captureVisibleAnchor(el);
         }}
       >
-        <div className="mx-auto max-w-[900px] px-8 py-6">
+        <div ref={timelineContent} className="mx-auto max-w-[900px] px-8 py-6">
           {view.entries.length === 0 &&
           view.logs.length === 0 &&
           view.askUserHistory.length === 0 &&

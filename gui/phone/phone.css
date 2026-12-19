@@ -1125,7 +1125,7 @@ body.locked > *:not(header) {
   pointer-events: none;
   opacity: 0.65;
 }
-/* Limit formatting to finished responses and document previews. */
+/* Limit formatting to Markdown content, including live replies. */
 .markdown,
 .markdown p {
   white-space: normal;

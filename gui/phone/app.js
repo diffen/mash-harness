@@ -351,6 +351,7 @@ const pending = new Map(),
   files = new Map();
 let earlier = [],
   partial = "",
+  partialTimer,
   cursor,
   requestKey,
   uploading = false;
@@ -412,6 +413,21 @@ async function change(op, fields = {}) {
   schedule(["answer", "command", "steer", "stop"].includes(op) ? fields.id : undefined);
   return result;
 }
+function resetPartial() {
+  clearTimeout(partialTimer);
+  partialTimer = undefined;
+  partial = "";
+}
+function partialBody() {
+  return markdown(partial) || p(partial);
+}
+function showPartial() {
+  const live = $("#partial");
+  if (!live) return;
+  const atEnd = nearEnd();
+  live.replaceChildren(partialBody());
+  if (atEnd) main.scrollTop = main.scrollHeight;
+}
 function clearPrivate() {
   cancelRefresh();
   activeAt = 0;
@@ -425,7 +441,7 @@ function clearPrivate() {
   files.clear();
   uncertain.clear();
   earlier = [];
-  partial = "";
+  resetPartial();
   requestKey = null;
   page++;
   dialog.close();
@@ -596,16 +612,21 @@ async function incoming(m) {
       if (!r.pending) uncertain.delete(operation);
     }
   } else if (m.changed) {
-    if (m.final && m.id === openId) partial = "";
+    if (m.final && m.id === openId) {
+      // The final notification has no text. Keep the preview until the next read.
+      if (partialTimer) showPartial();
+      resetPartial();
+    }
     schedule(m.id, m.waiting);
   } else if (m.partial && m.id === openId) {
+    const first = !partial;
     partial = (partial + m.partial).slice(-64000);
-    const live = $("#partial");
-    if (live) {
-      const atEnd = nearEnd();
-      live.textContent = partial;
-      if (atEnd) main.scrollTop = main.scrollHeight;
-    }
+    if (first) showPartial();
+    else if (!partialTimer)
+      partialTimer = setTimeout(() => {
+        partialTimer = undefined;
+        showPartial();
+      }, 75);
   } else if (m.id && pending.has(m.id)) {
     const req = pending.get(m.id);
     pending.delete(m.id);
@@ -778,6 +799,7 @@ function applyHome(result) {
     drafts.delete(openId);
     files.delete(openId);
     openId = null;
+    resetPartial();
     dialog.close();
     bottom.replaceChildren();
   }
@@ -822,7 +844,7 @@ function navigate(id, proj = project) {
   openId = id;
   current = null;
   earlier = [];
-  partial = "";
+  resetPartial();
   cursor = null;
   main.replaceChildren();
   bottom.replaceChildren();
@@ -2508,7 +2530,7 @@ function conversation(c) {
       control("more", "Conversation details", () => actions(c)),
     ),
   );
-  if (!w.busy) partial = "";
+  if (!w.busy) resetPartial();
   if (!earlier.length) cursor = c.cursor;
   const bySeq = new Map([...earlier, ...c.events].map((e) => [e.seq, e]));
   const list = Array.from(bySeq.values());
@@ -2532,7 +2554,7 @@ function conversation(c) {
     main.className = "thread";
     main.replaceChildren(el("div.messages"), el("div.next"));
   }
-  const live = p(partial);
+  const live = el("div", partial ? partialBody() : null);
   live.id = "partial";
   const activeRequest = c.request?.id;
   const visible = list.filter(
