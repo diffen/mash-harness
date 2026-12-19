@@ -1,14 +1,19 @@
 """Atomic conversation records and turn acceptance."""
 from __future__ import annotations
+from contextlib import contextmanager
+from functools import lru_cache
 import copy
 import fcntl
 import hashlib
 import shutil
 import json
 import os
+import re
 import stat
+import sys
 import tempfile
 import time
+import unicodedata
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -51,6 +56,76 @@ def atomic_write(path: Path, data: bytes):
     finally:
         if os.path.exists(name):
             os.unlink(name)
+
+
+@contextmanager
+def _directory_lock(directory, *, probe=False):
+    # Lock the directory itself. A file created during rmtree can prevent rmdir.
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | (fcntl.LOCK_NB if probe else 0))
+        if not os.path.samestat(os.fstat(fd), os.lstat(directory)):
+            raise ValueError("The conversation directory changed.")
+        yield fd
+    finally:
+        os.close(fd)
+
+
+# Bidirectional controls, zero-width space, word joiner and byte order mark.
+# Preserve joiners used in scripts and emoji. Reject the extra control
+# characters that Python strip() removes but JavaScript trim() keeps.
+_NAME_CONTROLS = re.compile(r"[\x1c-\x1f\x85\u061c\u200b\u200e\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]")
+
+
+def conversation_name(value):
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("Enter a conversation name as text.")
+    if _NAME_CONTROLS.search(value):
+        raise ValueError("Remove invisible controls from the conversation name.")
+    value = value.strip()
+    if len(value) > 200 or any(unicodedata.category(c) in {"Cc", "Cs", "Zl", "Zp"} for c in value):
+        raise ValueError("Use one line of up to 200 characters without control characters.")
+    return value or None
+
+
+@lru_cache(maxsize=128)
+def _warn_metadata(path, stamp):
+    # Key the warning by file version so list and search do not repeat it.
+    print(f"Cannot read {path}. Check the conversation metadata.", file=sys.stderr)
+
+
+def read_name(directory, *, for_edit=False):
+    path = directory / "metadata.json"
+    raw = None
+    try:
+        if not regular_file(path, missing=True):
+            return dict(name=None, name_revision=0)
+        raw = path.read_bytes()
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("Invalid conversation metadata.")
+        revision = data.get("name_revision", 0)
+        if type(revision) is not int or revision < 0:
+            raise ValueError("Invalid name revision.")
+        return dict(data, name=conversation_name(data.get("name")), name_revision=revision)
+    except (OSError, ValueError, RecursionError) as exc:
+        if for_edit and raw is None:
+            raise ValueError(f"Cannot read {path}. Check the conversation metadata.") from exc
+        try:
+            stamp = tuple(_log_stamp(path.lstat()))
+        except OSError:
+            stamp = None
+        _warn_metadata(path, stamp)
+        if for_edit:
+            # Only an explicit edit under the directory lock can replace
+            # damaged bytes. Preserve them first. A failed copy stops the edit.
+            atomic_write(directory / f"metadata.damaged-{uuid.uuid4().hex}.json", raw)
+            # The old revision is unknown. Start above normal cached counters
+            # with a microsecond timestamp that fits a JavaScript integer.
+            return dict(name_revision=time.time_ns() // 1000)
+        return dict(name=None, name_revision=0)
 
 
 def valid_steer_id(value):
@@ -118,7 +193,17 @@ class Conversation:
     @staticmethod
     def claim(directory, *, probe=False):
         # Hold this file until the application releases the conversation.
-        fd = os.open(Path(directory) / "owner.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        flags = os.O_RDWR | os.O_NOFOLLOW
+        try:
+            fd = os.open(Path(directory) / "owner.lock", flags)
+        except FileNotFoundError:
+            # Serialize creation with deletion. Release the directory lock
+            # before trying to acquire ownership. A phone probe never waits.
+            try:
+                with _directory_lock(directory, probe=probe) as parent:
+                    fd = os.open("owner.lock", flags | os.O_CREAT, 0o600, dir_fd=parent)
+            except BlockingIOError as exc:
+                raise ValueError("In use by another process.") from exc
         owner = os.fdopen(fd, "rb+")
         try:
             # A phone status check briefly holds this lock. Give a new owner
@@ -633,8 +718,28 @@ class Conversation:
         others = workspace_batches(self.directory.parent, workspace, exclude=self.directory)
         return conversation_batches(self.directory) - others
 
+    @contextmanager
+    def _name_lock(self):
+        with _directory_lock(self.directory):
+            if not (self.directory / "conversation.json").is_file():
+                raise ValueError("The conversation does not exist.")
+            yield
+
+    def name_fields(self):
+        data = read_name(self.directory)
+        return dict(name=data["name"], name_revision=data["name_revision"])
+
+    def rename(self, name):
+        name = conversation_name(name)
+        with self._name_lock():
+            data = read_name(self.directory, for_edit=True)
+            if "name" not in data or name != data["name"]:
+                data.update(name=name, name_revision=data["name_revision"] + 1)
+                atomic_write(self.directory / "metadata.json", (json.dumps(data) + "\n").encode())
+            return dict(id=self.data["id"], name=name, name_revision=data["name_revision"])
+
     def delete(self):
-        with self.claim(self.directory):
+        with self.claim(self.directory), self._name_lock():
             fresh = self.load(self.directory)
             if fresh.data["updated_at"] != self.data["updated_at"]:
                 raise ValueError("The conversation changed. Refresh before deleting it.")
@@ -1548,6 +1653,8 @@ def list_conversations(state_dir, workspace=None, completed=False):
     target_workspace = str(Path(workspace).resolve()) if workspace is not None else None
     for path in Path(state_dir).expanduser().glob("*/conversation.json"):
         try:
+            if path.parent.is_symlink():
+                continue
             c = Conversation.load(path.parent)
             wanted = c.data["status"] == "completed" if completed else c.incomplete
             if target_workspace is None or (wanted and c.data["workspace"] == target_workspace):

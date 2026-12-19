@@ -1,4 +1,4 @@
-import type { Project, Summary } from "./types";
+import type { ConversationName, Project, Summary } from "./types";
 
 // Cache an in-flight or resolved promise by key, and remove it on rejection so
 // a later request can retry after a transient failure.
@@ -20,6 +20,17 @@ export function cachedPromise<T>(
   );
   write((current) => ({ ...current, [key]: promise }));
   return promise;
+}
+
+// Worker state and conversation names have independent update orders.
+// Save only the name fields so a late worker response still updates the turn.
+export function mergeName<T extends ConversationName>(names: Map<string, ConversationName>, row: T): T {
+  const saved = names.get(row.id);
+  if ((saved?.name_revision ?? 0) > (row.name_revision ?? 0)) return { ...row, ...saved };
+  if (row.name_revision && row.name_revision !== saved?.name_revision) {
+    names.set(row.id, { id: row.id, name: row.name, name_revision: row.name_revision });
+  }
+  return row;
 }
 
 // Group one `conversations.list` result by project path, keeping the backend order.

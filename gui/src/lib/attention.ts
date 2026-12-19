@@ -21,13 +21,16 @@ export interface Snapshot {
 
 export function clip(text: string, max: number): string {
   const line = text.replace(/\s+/g, " ").trim();
-  return line.length > max ? `${line.slice(0, max - 1).trimEnd()}…` : line;
+  if (line.length <= max) return line;
+  // Leave room for the ellipsis without splitting a character in the native notification.
+  const end = new Intl.Segmenter().segment(line).containing(max - 1)?.index ?? 0;
+  return `${line.slice(0, end).trimEnd()}…`;
 }
 
 const roleName = (role: Role | undefined) => (role === "reviewer" ? "Reviewer" : "Implementer");
 
 function taskLine(summary: Summary | undefined) {
-  return summary ? `Task: ${clip(taskLabel(summary.task), 90)}` : "";
+  return summary ? `Task: ${clip(summary.name || taskLabel(summary.task), 90)}` : "";
 }
 
 function join(...lines: string[]) {
@@ -82,7 +85,7 @@ export function stoppedNotice(conversation: string, summary: Summary, stop: numb
       conversation,
       key: `stopped:${conversation}:${stop}`,
       title: replied ? "Reply ready" : "The chat turn stopped",
-      body: join(replied ? "The implementer replied." : "The reply is not complete.", `Chat: ${clip(taskLabel(summary.task), 90)}`),
+      body: join(replied ? "The implementer replied." : "The reply is not complete.", `Chat: ${clip(summary.name || taskLabel(summary.task), 90)}`),
       urgent: !replied,
     };
   }

@@ -132,6 +132,8 @@ pub(super) fn notify(s: &Arc<Service>, msg: &Value) {
                 return;
             }
         }
+        // A name change leaves the approved project scope intact.
+        Some("shared") if p["kind"] == "renamed" => {}
         Some("shared" | "phone.refresh") => {
             s.known.lock().unwrap().clear();
         }
@@ -367,7 +369,7 @@ fn issue(
         .map_err(err)?
         .get_public_key();
     Ok(json!({"ticket":ticket,"version":1,
-          "actions":["home","get","log","chat","tool","files","preview","search","models","efforts","usage","probe","result","start","command","steer","answer","stop","delete","project","preferences"],"generation":s.generation(),"vapid":B64.encode(vapid),
+          "actions":["home","get","log","chat","tool","files","preview","search","models","efforts","usage","probe","result","start","command","steer","answer","stop","delete","rename","project","preferences"],"generation":s.generation(),"vapid":B64.encode(vapid),
         "alerts":!device["push"].is_null(),"alertsOff":alerts_off(device)}))
 }
 
@@ -418,6 +420,7 @@ fn dispatch(
                 | "answer"
                 | "project"
                 | "delete"
+                | "rename"
                 | "preferences"
         ) {
             crate::log::write(

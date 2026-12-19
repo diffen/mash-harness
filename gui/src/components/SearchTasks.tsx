@@ -1,3 +1,4 @@
+import { RenameButton } from "./RenameDialog";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { EyeOff, MessageSquare, Search, Star, X } from "lucide-react";
 import { call } from "../lib/backend";
@@ -92,7 +93,7 @@ function ResultCard({
   const { summary } = hit;
   const status = stateText(summary, worker);
   const label = taskLabel(summary.task);
-  const title = draftTitle(label) || label.trim() || "(Untitled task)";
+  const title = summary.name || draftTitle(label) || label.trim() || "(Untitled task)";
   const updated = formatUpdated(summary.updated_at);
   const shownHits = hit.matches.reduce((acc, m) => acc + m.count, 0);
   const extraMatches = Math.max(0, hit.total_matches - shownHits);
@@ -113,6 +114,7 @@ function ResultCard({
           </span>
         </button>
         <div className="flex shrink-0 items-center gap-1.5">
+          <RenameButton summary={summary} />
           {summary.chat && (
             <span className="inline-flex items-center gap-1 rounded-full bg-sunk px-2 py-0.5 text-[11px] font-medium text-muted">
               <MessageSquare size={11} aria-hidden /> Chat
@@ -199,6 +201,7 @@ export function SearchTasks({ project }: { project: Project }) {
   const hiddenKey = useMemo(() => [...hiddenIds].sort().join("\n"), [hiddenIds]);
   const sourcesKey = prefs.sources.join(",");
   const latestUpdate = conversations[0]?.updated_at ?? "";
+  const nameRevisions = conversations.map((c) => c.name_revision ?? 0).join(",");
 
   useEffect(() => {
     inputRef.current?.focus();
@@ -244,7 +247,7 @@ export function SearchTasks({ project }: { project: Project }) {
     }, delay);
 
     return () => clearTimeout(timer);
-  }, [connected, backendGeneration, project.path, prefs.query, sourcesKey, prefs.includeHidden, hiddenKey, conversations.length, latestUpdate, submitCount]);
+  }, [connected, backendGeneration, project.path, prefs.query, sourcesKey, prefs.includeHidden, hiddenKey, conversations.length, latestUpdate, nameRevisions, submitCount]);
 
   const isDefaultOptions = sameSources(prefs.sources, defaultSources) && prefs.includeHidden === defaultIncludeHidden;
   const isAllSources = sameSources(prefs.sources, ALL_SEARCH_SOURCES);

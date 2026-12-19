@@ -1,3 +1,4 @@
+import { RenameButton } from "./RenameDialog";
 import { useEffect, useRef, useState } from "react";
 import { MessageSquare, Play, TriangleAlert } from "lucide-react";
 import { useStore } from "../store";
@@ -53,8 +54,10 @@ function PossibleMatch({ summary, onOpen }: { summary: Summary; onOpen: () => vo
   return (
     <li className="flex flex-wrap items-center gap-x-3 gap-y-1">
       <span className="min-w-0 flex-1">
+        {summary.name && <strong className="break-all">{summary.name} · </strong>}
         "{clip(draftTitle(taskLabel(summary.task)), 60)}" · {roles} · {summary.max_reviews === null ? "chat" : `review limit ${summary.max_reviews}`} · {time}
       </span>
+      <RenameButton summary={summary} />
       <Button onClick={onOpen}>Open task</Button>
     </li>
   );

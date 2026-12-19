@@ -30,7 +30,7 @@ from .speech import (
     transcribe_audio,
 )
 from .task_search import ALL_SOURCES, DEFAULT_LIMIT, DEFAULT_SOURCES, MAX_LIMIT, search_project_tasks
-from .state import Conversation, atomic_write, list_conversations, valid_steer_id
+from .state import Conversation, atomic_write, read_name, list_conversations, valid_steer_id
 from .gui_worker import JOURNAL, gui_providers, read_gui_settings, summary
 from .output import Output, run_and_exit
 from .ui import safe_text
@@ -452,7 +452,7 @@ class Server:
     def m_hello(self, params):
         return {"protocol": PROTOCOL_VERSION, "version": __version__, "state_dir": str(self.state_dir),
                 "config_path": str(config_path()), "providers": list(gui_providers()), "home": str(Path.home()),
-                "features": {"chat": True, "task_chat": True, "attachments": True, "pinned_projects": True, "speech": True, "speech_stream": True, "chat_steer": True, "task_steer": True, "phone_projects": True}}
+                "features": {"chat": True, "task_chat": True, "attachments": True, "pinned_projects": True, "speech": True, "speech_stream": True, "chat_steer": True, "task_steer": True, "phone_projects": True, "conversation_names": True}}
 
     def read_preferences(self):
         """Return the GUI preferences. A missing or damaged file gives the defaults."""
@@ -1093,6 +1093,39 @@ class Server:
                     mode_transitions=mode_transitions)
         return data
 
+    def rename(self, conversation, name):
+        result = conversation.rename(name)
+        self.notify("shared", dict(kind="renamed", **result))
+        return result
+
+    def m_conversation_rename(self, params):
+        if "name" not in params:
+            raise RpcError("Send name as text or null.")
+        return self.rename(self.load(params.get("id")), params["name"])
+
+    def name_stamps(self):
+        # Only inspect file attributes. Atomic replacement changes the inode.
+        stamps = {}
+        for path in self.state_dir.glob("*/metadata.json"):
+            try:
+                if not path.parent.is_symlink() and (path.parent / "conversation.json").is_file():
+                    st = path.lstat()
+                    stamps[path] = (st.st_ino, st.st_mtime_ns)
+            except OSError:
+                continue
+        return stamps
+
+    def watch_names(self, stop, previous):
+        # An edit in Terminal or another server has no local RPC response.
+        while not stop.wait(2):
+            current = self.name_stamps()
+            for path, stamp in current.items():
+                if previous.get(path) != stamp:
+                    data = read_name(path.parent)
+                    self.notify("shared", dict(kind="renamed", id=path.parent.name,
+                                               name=data["name"], name_revision=data["name_revision"]))
+            previous = current
+
     def m_conversation_delete(self, params):
         c = self.load(params.get("id"))
         if self.worker(c.data["id"], start=False):
@@ -1299,6 +1332,8 @@ class Server:
     def serve(self):
         self.log(f"mash serve {__version__} started (Python {sys.version.split()[0]}, pid {os.getpid()}, "
                  f"state {self.state_dir}).")
+        stop = threading.Event()
+        threading.Thread(target=self.watch_names, args=(stop, self.name_stamps()), daemon=True).start()
         for line in self.stdin:
             try:
                 msg = json.loads(line)
@@ -1313,6 +1348,7 @@ class Server:
                 continue
             # Requests can take time (provider checks, model lists). Run each one separately.
             threading.Thread(target=self.dispatch, args=(msg,), daemon=True).start()
+        stop.set()
         self._cancel_all_speech_streams()
         with self.workers_lock:
             workers = list(self.workers.values())

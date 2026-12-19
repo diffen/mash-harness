@@ -251,6 +251,7 @@ It creates no task logs in the workspace until you add a reviewer.
 | `/clarify TEXT` | Save a note delivered once to both roles on their next turn. |
 | `/clear`, `/new` | Abort the current incomplete task, or leave a chat saved (use `/resume` to continue it). |
 | `/abort` | Abort the current incomplete task (refused in a chat — use `/clear` to leave). |
+| `/rename [NAME]` | Name the displayed conversation. Omit the name to edit or clear it. If none is selected, choose a saved conversation. |
 | `/resume` | Pick an incomplete conversation or chat for this workspace. |
 | `/reopen TEXT` | Continue a completed conversation with follow-up instructions for both roles. |
 | `/yolo` / `/yolo off` | Turn automatic one-action tool approvals on or off. |
@@ -299,19 +300,32 @@ mode = "relay"
 Mash stores conversation records outside the project in `~/.mash`. Only the owner has file permissions. Use `--state-dir DIR` or `MASH_STATE_DIR` to select another location. Personal settings stay in `~/.mash/config.toml`.
 
 Mash saves these records in each conversation directory.
+- `metadata.json` — optional name and name revision. Renaming leaves the original task and activity time unchanged.
 - `conversation.json` — effective settings, provider session IDs, turn state, and acceptance records.
 - `history/turn-NNN-implementation-log.md` and `history/turn-NNN-review-log.md` — canonical accepted pair for each turn (or `chat/` for chats before you add a reviewer).
 - `events.ndjson` and `*-wire.ndjson` — full prompts, agent output, questions, permission decisions, and process results.
 
 Inside the workspace, agents read and write turn logs under `<workspace>/.mash/exchange/<conversation-id>/history/`. Mash retains role-written logs there without auto-pruning in v1. Full prompts appear on screen only with `mash --debug`, though they are always saved externally. Mash filters terminal control sequences before display. It does not redact secrets from provider output or saved records.
 
+### Conversation names
+
+Each conversation starts with its original task or first chat message as its title. To change it, select **Rename** in the desktop sidebar menu or use the pencil beside the heading or search result. On the phone, use the menu beside the conversation or select **Rename** in details or search. Select **Use original task** to clear a name.
+
+Use up to 200 characters on one line. Remove invisible controls such as text direction overrides. Names can be the same. The **Name and task description** search option checks both the custom name and the original request. The agents still receive the original request.
+
+In the terminal, use `/rename` or select **Rename a conversation** in the `/resume`, `/reopen` or `/chat` list. You can also use the ID from `mash conversations list` in a second terminal during a turn. You can rename completed and aborted conversations. The last saved name applies across clients.
+
 Use these commands to manage saved conversations.
 
 ```sh
 mash conversations list
+mash conversations rename CONVERSATION_ID "Safari login"
+mash conversations rename CONVERSATION_ID --clear
 mash conversations delete CONVERSATION_ID
 mash conversations list --state-dir /absolute/path/to/state
 ```
+
+If mash cannot parse `metadata.json`, it shows the original task. Rename or clear the name to repair it. Mash first saves the damaged file as `metadata.damaged-<uuid>.json` in the same directory.
 
 Deletion displays both the canonical directory and the workspace exchange directory, requires confirmation, and leaves `.mash/.gitignore` and other conversations untouched.
 

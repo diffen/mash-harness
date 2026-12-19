@@ -19,6 +19,7 @@ async function workerStopped(id: string, ms = 15_000): Promise<boolean> {
 export function DeleteTaskDialog({ summary, onClose }: { summary: Summary; onClose: () => void }) {
   // An idle worker stops before the deletion. A chat keeps its worker after each reply.
   const busy = useStore((s) => s.workers[summary.id]?.busy);
+  const latest = useStore((s) => s.conversations[summary.workspace]?.find((c) => c.id === summary.id));
   const [deleting, setDeleting] = useState(false);
   const what = summary.chat ? "chat" : "task";
 
@@ -53,6 +54,7 @@ export function DeleteTaskDialog({ summary, onClose }: { summary: Summary; onClo
   return (
     <Modal open onOpenChange={(open) => { if (!open && !deleting) onClose(); }} title={`Delete this ${what}?`}>
       <p className="mb-2 text-[13px] text-muted">Mash deletes the saved conversation, its logs in the project, and its copies of attached files. Project files that the agents changed stay.</p>
+      {(latest ?? summary).name && <p className="mb-2 break-all font-semibold">{(latest ?? summary).name}</p>}
       <p className="mb-2 line-clamp-4 break-words text-[13px]" title={taskLabel(summary.task)}>{taskLabel(summary.task)}</p>
       <p className="mb-4 break-all font-mono text-[11px] text-faint">{summary.directory}</p>
       <div className="flex justify-end gap-2">

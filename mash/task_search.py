@@ -31,6 +31,7 @@ ALL_SOURCES = (
 )
 SOURCE_ORDER = {name: index for index, name in enumerate(ALL_SOURCES)}
 SOURCE_WEIGHTS = {
+    "name": 12.0,  # Internal segment only. The task preference controls both.
     "task": 10.0,
     "follow_ups": 6.0,
     "questions_answers": 5.0,
@@ -225,6 +226,8 @@ def extract_segments(conversation, sources: set[str]) -> list[Segment]:
     segments: list[Segment] = []
 
     task_text = _compact(d.get("task") or "")
+    if "task" in sources and (name := conversation.name_fields()["name"]):
+        segments.append(Segment(source="name", label="Conversation name", text=_compact(name)))
     if "task" in sources and task_text:
         segments.append(Segment(source="task", label="Task description", text=task_text))
 
@@ -590,7 +593,7 @@ def _evaluate_conversation(
             seen_impl_excerpts.add(excerpt)
         picked.append(
             {
-                "source": seg.source,
+                "source": "task" if seg.source == "name" else seg.source,
                 "label": seg.label,
                 "turn_number": seg.turn_number,
                 "anchor": seg.anchor,
@@ -600,6 +603,10 @@ def _evaluate_conversation(
             }
         )
         return True
+
+    # Preserve both excerpts even when other sources also match.
+    if "name" in by_source:
+        scored_segments.sort(key=lambda item: item[1].source not in {"name", "task"})
 
     # First pass: take the top snippet from each distinct source for breadth.
     for item in scored_segments:
@@ -618,7 +625,8 @@ def _evaluate_conversation(
             break
         try_add(item)
 
-    matched_sources = sorted(by_source.keys(), key=lambda name: SOURCE_ORDER.get(name, 99))
+    public = {"task" if key == "name" else key for key in by_source}
+    matched_sources = sorted(public, key=lambda name: SOURCE_ORDER.get(name, 99))
     return {
         "score": round(total_score, 4),
         "total_matches": total_matches,
@@ -681,7 +689,7 @@ def search_project_tasks(
         evaluated = _evaluate_conversation(conv, source_set, patterns, phrase_pattern)
         if evaluated is None:
             continue
-        summary_data = describe(conv) if describe is not None else {"id": conv.data["id"], "task": conv.data["task"]}
+        summary_data = describe(conv) if describe is not None else {"id": conv.data["id"], "task": conv.data["task"], **conv.name_fields()}
         entry = {
             "summary": summary_data,
             "hidden": conv.data["id"] in hidden_set,

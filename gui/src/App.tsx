@@ -4,6 +4,7 @@ import { FolderPlus, X } from "lucide-react";
 import { useStore, searchTasksSelection } from "./store";
 import { listenForMacClicks } from "./notifications";
 import { TOAST_ID } from "./focus";
+import { RenameDialog } from "./components/RenameDialog";
 import { Sidebar } from "./components/Sidebar";
 import { NewTask } from "./components/NewTask";
 import { SearchTasks } from "./components/SearchTasks";
@@ -183,6 +184,7 @@ export default function App() {
 
   return (
     <div className="flex h-full">
+      <RenameDialog />
       <Sidebar onPreferences={() => openPreferences("general")} onProviders={() => setProvidersOpen(true)} onLogs={() => setLogsOpen(true)} />
       <main className="min-w-0 flex-1 bg-base">{main}</main>
       <PreferencesDialog

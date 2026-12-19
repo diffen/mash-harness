@@ -13,8 +13,8 @@ export interface SearchSourceMeta {
 export const SEARCH_SOURCES: readonly SearchSourceMeta[] = [
   {
     id: "task",
-    label: "Task description",
-    description: "Initial task text or first chat message.",
+    label: "Name and task description",
+    description: "Conversation name, initial task text or first chat message.",
     defaultChecked: true,
   },
   {
@@ -161,8 +161,10 @@ export function snippetSegments(text: string, highlights: readonly (readonly [nu
   if (!text) return [];
   if (!highlights.length) return [{ text, match: false }];
 
+  // Python reports code points. A UTF-16 index can split an emoji.
+  const points = Array.from(text);
   const valid = highlights
-    .map(([s, e]) => [Math.max(0, Math.min(text.length, Math.trunc(s))), Math.max(0, Math.min(text.length, Math.trunc(e)))] as const)
+    .map(([s, e]) => [Math.max(0, Math.min(points.length, Math.trunc(s))), Math.max(0, Math.min(points.length, Math.trunc(e)))] as const)
     .filter(([s, e]) => Number.isFinite(s) && Number.isFinite(e) && e > s)
     .sort((a, b) => a[0] - b[0] || a[1] - b[1]);
 
@@ -181,11 +183,11 @@ export function snippetSegments(text: string, highlights: readonly (readonly [nu
   const out: TextPart[] = [];
   let cursor = 0;
   for (const [s, e] of merged) {
-    if (s > cursor) out.push({ text: text.slice(cursor, s), match: false });
-    out.push({ text: text.slice(s, e), match: true });
+    if (s > cursor) out.push({ text: points.slice(cursor, s).join(""), match: false });
+    out.push({ text: points.slice(s, e).join(""), match: true });
     cursor = e;
   }
-  if (cursor < text.length) out.push({ text: text.slice(cursor), match: false });
+  if (cursor < points.length) out.push({ text: points.slice(cursor).join(""), match: false });
   return out;
 }
 

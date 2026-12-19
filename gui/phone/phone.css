@@ -348,6 +348,13 @@ main {
   font-weight: 610;
   line-height: 1.28;
 }
+.row.workRow {
+  flex-wrap: nowrap;
+}
+.workRow .item {
+  flex: 1;
+}
+.workRow + .workRow,
 .item + .item,
 .field + .field,
 .provider + .provider {

@@ -124,7 +124,7 @@ def summary(c):
         r: (gui_text(safe_text(raw_resume_error.get(r))) if raw_resume_error.get(r) else None)
         for r in ROLES
     }
-    out.update(incomplete=c.incomplete, review_count=c.review_count, blockers=blockers,
+    out.update(**c.name_fields(), incomplete=c.incomplete, review_count=c.review_count, blockers=blockers,
                directory=str(c.directory), chat=c.chat, chat_origin=c.chat_origin,
                has_task_to_chat=c.has_task_to_chat,
                suspended_reviewer=d.get("suspended_reviewer"),

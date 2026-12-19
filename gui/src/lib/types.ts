@@ -30,8 +30,13 @@ export interface WorkerStatus {
   version?: number;
 }
 
-export interface Summary {
+export interface ConversationName {
   id: string;
+  name?: string | null;
+  name_revision?: number;
+}
+
+export interface Summary extends ConversationName {
   task: string;
   workspace: string;
   status: Status;

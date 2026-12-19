@@ -25,6 +25,7 @@ HELP = """/roles                   Show current role assignments.
 /reviewer [TEXT]          Start the reviewer.
 /clarify TEXT             Save one note for both roles.
 /clear /new /abort        Abort this conversation and wait for a new task.
+/rename [NAME]           Set the conversation name, or edit or clear it.
 /resume                  Select an incomplete conversation for this workspace.
 /reopen TEXT             Continue a completed conversation with follow-up instructions.
                          The implementer starts. Both roles get TEXT.
@@ -79,10 +80,15 @@ def parser():
     conv = commands.add_parser("conversations")
     sub = conv.add_subparsers(dest="conversation_command", required=True)
     ls = sub.add_parser("list")
+    rename = sub.add_parser("rename")
+    rename.add_argument("id")
+    names = rename.add_mutually_exclusive_group(required=True)
+    names.add_argument("name", nargs="?")
+    names.add_argument("--clear", action="store_true")
     delete = sub.add_parser("delete")
     delete.add_argument("id")
     # State storage options work before or after subcommands.
-    for command in (serve, doctor, conv, ls, delete):
+    for command in (serve, doctor, conv, ls, delete, rename):
         command.add_argument("--state-dir", default=argparse.SUPPRESS)
     return p
 
@@ -136,6 +142,9 @@ class Application:
             self.ui.show(f"Chat: {d['id']}\nChat turns: {len(turns)}; last turn: {last}{extra_task}")
         elif c:
             self.ui.show(f"Conversation: {d['id']}\nStatus: {d['status']}; next role: {d['next_role']}; turn: {d['turn_number']}; phase: {d['turn_phase']}; accepted reviews: {c.review_count}")
+
+        if c and (name := c.name_fields()["name"]):
+            self.ui.show(f"Name: {name}")
 
     def select_roles(self):
         # A reviewer of None is a choice (a chat), not a missing provider.
@@ -464,8 +473,7 @@ class Application:
             if not entries:
                 self.ui.show("No task exists for this workspace.")
                 return
-            labels = [f"[{c.data['status']}] {c.data['id']} | {c.data['updated_at']} | {c.data['task']}" for c in entries]
-            index = self.ui.choose("Select a task to continue in chat mode.", labels, cancel=True)
+            index = self.pick("Select a task to continue in chat mode.", entries, status=True)
             if index is None:
                 return
             chosen = entries[index]
@@ -565,15 +573,54 @@ class Application:
     @staticmethod
     def label(c):
         mark = "[chat] " if c.chat else ""
-        return f"{mark}{c.data['id']} | {c.data['updated_at']} | {c.data['task']}"
+        name = c.name_fields()["name"]
+        title = f"{name} | " if name else ""
+        return f"{mark}{c.data['id']} | {c.data['updated_at']} | {title}{c.data['task']}"
+
+    def pick(self, prompt, entries, *, status=False, rename=True):
+        while True:
+            labels = [(f"[{c.data['status']}] " if status else "") + self.label(c) for c in entries]
+            if rename:
+                labels.append("Rename a conversation")
+            index = self.ui.choose(prompt, labels, cancel=True)
+            if index is None or index < len(entries):
+                return index
+            try:
+                self.rename("", entries)
+            except (ValueError, OSError) as exc:
+                self.ui.show(f"Error: {exc}")
+
+    def rename(self, name, entries=None):
+        if entries is None and self.engine:
+            c = self.engine.c
+        else:
+            if entries is None:
+                entries = [c for c in list_conversations(self.state_dir)
+                           if c.data["workspace"] == str(self.workspace)]
+            if not entries:
+                self.ui.show("No saved conversation exists for this workspace.")
+                return
+            index = self.pick("Select a conversation to rename.", entries, status=True, rename=False)
+            if index is None:
+                return
+            c = entries[index]
+        if not name:
+            self.ui.show(self.label(c))
+            choice = self.ui.choose("Change the name.", ["Enter a name", "Use original task"], cancel=True)
+            if choice is None:
+                return
+            name = self.ui.ask("New name (empty to cancel): ").strip() if choice == 0 else None
+            if name == "":
+                return
+        result = c.rename(name)
+        self.ui.show(f"Name: {result['name']}" if result["name"] else "The original task is the title.")
 
     def resume(self):
         entries = list_conversations(self.state_dir, self.workspace)
         if not entries:
             self.ui.show("No incomplete conversation exists for this workspace.")
             return
-        labels = [self.label(c) for c in entries]
-        index = self.ui.choose("Select a conversation.", labels, cancel=True)
+        index = self.pick("Select a conversation.", entries)
         if index is None:
             return
         self.open_conversation(entries[index].directory)
@@ -661,8 +708,7 @@ class Application:
             if not entries:
                 self.ui.show("No completed conversation exists for this workspace.")
                 return
-            labels = [f"{c.data['id']} | {c.data['updated_at']} | {c.data['task']}" for c in entries]
-            index = self.ui.choose("Select a completed conversation to continue.", labels, cancel=True)
+            index = self.pick("Select a completed conversation to continue.", entries)
             if index is None:
                 return
             self.open_conversation(entries[index].directory, completed=True)
@@ -686,6 +732,8 @@ class Application:
         parts = text.split(maxsplit=1)
         command = parts[0]
         extra = parts[1] if len(parts) == 2 else ""
+        if command == "/rename":
+            return self.rename(extra)
         c = self.current
         if c and c.chat:
             if command in {"/implementer", "/reviewer", "/clarify", "/reopen"} or (command == "/max-reviews" and extra):
@@ -938,17 +986,25 @@ def main(argv=None):
                 for c in list_conversations(args.state_dir):
                     mode = "chat" if c.chat else "task"
                     ui.show(f"{c.data['id']} | {mode} | {c.data['status']} | {c.data['workspace']} | {c.data['task']}")
+                    if name := c.name_fields()["name"]:
+                        ui.show(f"    Name: {name}")
             else:
                 root = Path(args.state_dir).expanduser().resolve()
                 target = root / args.id
-                if target.parent != root or target.is_symlink():
+                if target.parent != root or target.is_symlink() or target.name != args.id or args.id.startswith("."):
                     raise ValueError("Invalid conversation identifier.")
                 c = Conversation.load(target)
+                if args.conversation_command == "rename":
+                    c.rename(args.name)
+                    ui.show("Conversation name saved.")
+                    return 0
+                name = c.name_fields()["name"]
+                title = f"\nName: {name}" if name else ""
                 batches = sorted(c.attachment_batches())
                 files = (f"\nDelete attached file copies: {len(batches)} "
                          f"{'folder' if len(batches) == 1 else 'folders'} in {Path(c.data['workspace']) / '.mash' / 'attachments'}"
                          if batches else "")
-                index = ui.choose(f"Delete canonical records: {target}\nDelete workspace logs: {c.exchange_root}{files}\nTask: {c.data['task']}", ["Keep", "Delete"])
+                index = ui.choose(f"Delete canonical records: {target}\nDelete workspace logs: {c.exchange_root}{files}{title}\nTask: {c.data['task']}", ["Keep", "Delete"])
                 if index == 1:
                     c.delete()
                     ui.show("Conversation deleted.")

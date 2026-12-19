@@ -28,7 +28,7 @@ import {
 import { serialQueue } from "./lib/serial";
 import { ProjectOrder } from "./lib/projectOrder";
 import { EXPANDED_PROJECTS_KEY, parseExpandedProjects, withExpandedProject } from "./lib/expandedProjects";
-import { cachedPromise, groupByWorkspace } from "./lib/cache";
+import { cachedPromise, groupByWorkspace, mergeName } from "./lib/cache";
 import { EMPTY_USAGE, UsageController, type FetchUsageOptions, type UsageSnapshot } from "./lib/usage";
 import { patchSearchState, type ProjectSearchState } from "./lib/taskSearch";
 import { patchOutputModeOverride } from "./lib/timelineView";
@@ -41,6 +41,7 @@ import type {
   Catalog,
   ChatTurn,
   Conversion,
+  ConversationName,
   Defaults,
   DefaultsSavePatch,
   Detail,
@@ -119,6 +120,8 @@ export interface UndoDiscard {
 }
 
 export interface State {
+  canRename: boolean;
+  renameTarget: Summary | null;
   connected: boolean;
   backendGeneration: number;
   backendError: string | null;
@@ -296,12 +299,29 @@ let nextToastId = 1;
 let retryTimer: ReturnType<typeof setInterval> | null = null;
 const RETRY_MS = 10_000;
 
+const names = new Map<string, ConversationName>();
+const withName = (row: Summary) => mergeName(names, row);
+
+export function applyRename(change: ConversationName) {
+  mergeName(names, change);
+  useStore.setState((s) => {
+    const view = s.views[change.id];
+    const project = Object.keys(s.conversations).find((p) => s.conversations[p].some((c) => c.id === change.id));
+    return {
+      conversations: project ? { ...s.conversations, [project]: s.conversations[project].map(withName) } : s.conversations,
+      views: view ? { ...s.views, [change.id]: { ...view, summary: withName(view.summary) } } : s.views,
+    };
+  });
+}
+
 function upsertSummary(list: Summary[] | undefined, summary: Summary): Summary[] {
   const rest = (list || []).filter((s) => s.id !== summary.id);
   return [summary, ...rest].sort((a, b) => (a.updated_at < b.updated_at ? 1 : -1));
 }
 
 export const useStore = create<State>((set, get) => ({
+  canRename: false,
+  renameTarget: null,
   connected: false,
   backendGeneration: 0,
   backendError: null,
@@ -337,7 +357,8 @@ export const useStore = create<State>((set, get) => ({
     try {
       // A new backend has new worker status versions. Forget the old statuses.
       set({ workers: {} });
-      const hello = await call<{ home?: string; protocol?: number; providers?: string[] }>("hello");
+      names.clear();
+      const hello = await call<{ features?: { conversation_names?: boolean }; home?: string; protocol?: number; providers?: string[] }>("hello");
       // PROTOCOL.md: a client stops if it does not support the protocol version.
       if (hello.protocol !== PROTOCOL_VERSION) {
         throw new Error(`The mash backend uses protocol version ${hello.protocol ?? "unknown"}. This app needs version ${PROTOCOL_VERSION}. Use the same mash version for the app and the backend.`);
@@ -345,6 +366,7 @@ export const useStore = create<State>((set, get) => ({
       set({
         connected: true,
         backendError: null,
+        canRename: !!hello.features?.conversation_names,
         home: hello.home ?? null,
         knownProviders: Array.isArray(hello.providers) ? hello.providers : [],
       });
@@ -362,7 +384,7 @@ export const useStore = create<State>((set, get) => ({
         const all = await call<Summary[]>("conversations.list");
         set((s) => {
           const targets = s.projects.length ? s.projects : projects;
-          const byProject = groupByWorkspace(targets, all);
+          const byProject = groupByWorkspace(targets, all.map(withName));
           const workers = { ...s.workers };
           for (const c of all) if (c.worker) workers[c.id] = newerWorker(s.workers[c.id], c.worker);
           let starts = s.starts;
@@ -688,7 +710,7 @@ export const useStore = create<State>((set, get) => ({
   },
 
   async refreshConversations(project) {
-    const list = await call<Summary[]>("conversations.list", { workspace: project });
+    const list = (await call<Summary[]>("conversations.list", { workspace: project })).map(withName);
     set((s) => {
       const workers = { ...s.workers };
       for (const c of list) if (c.worker) workers[c.id] = newerWorker(s.workers[c.id], c.worker);
@@ -751,7 +773,8 @@ export const useStore = create<State>((set, get) => ({
       // the newer saved state and the newer worker status.
       const listed = Object.values(s.conversations).flat().find((c) => c.id === id);
       let current = newerSummary(s.views[id]?.summary, summary as Summary);
-      current = newerSummary(listed, current);
+      withName(summary as Summary);
+      current = withName(newerSummary(listed, current));
       const canonicalLogs = mergeLogs(s.views[id]?.canonicalLogs ?? [], logs);
       return {
         views: {
@@ -922,6 +945,7 @@ onNotification((method, params) => {
   const { getState: get, setState: set } = useStore;
   if (method === "shared") {
     const { kind, id } = params as { kind: string; id: string };
+    if (kind === "renamed") return applyRename(params as ConversationName);
     if (kind === "preferences") {
       call<Defaults>("defaults.get").then(defaults => set({defaults})).catch(() => get().setToast("Check preferences on the Mac."));
     } else {
@@ -939,7 +963,7 @@ onNotification((method, params) => {
       }
     }
   } else if (method === "conversation") {
-    const summary = params as Summary;
+    const summary = withName(params as Summary);
     const workerBusy = Boolean(get().workers[summary.id]?.busy);
     syncComposerMode(summary.id, summary.chat, workerBusy, summary.chat_turn_count);
     // A conversation that switched modes: reload the saved transition and conversion records.

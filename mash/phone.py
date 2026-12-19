@@ -21,7 +21,7 @@ SOURCES = [s for s in ALL_SOURCES if s != "reasoning"]
 READS = dict(home="", get="id cursor", log="id number role offset", chat="id number role offset",
              tool="id ref offset", files="query", preview="ref", search="query sources include_hidden",
              models="provider", efforts="provider model", usage="provider", probe="", result="operation")
-CHANGES = dict(start="text settings attachments", command="id revision name args attachments",
+CHANGES = dict(rename="id name", start="text settings attachments", command="id revision name args attachments",
                steer="id target text attachments", answer="id token request value", stop="id token",
                delete="id revision", project="name id enabled order", preferences="settings revision")
 COMMANDS = dict(run="role text", message="text", clarify="text", reopen="text reviews",
@@ -311,7 +311,7 @@ class Phone:
         request = worker.pop("pending_request")
         worker["waiting"] = bool(request)
         worker["request_kind"] = request.get("kind") if request else None
-        row = pick(data, "id task chat next_role turn_number current_role status yolo max_reviews review_count "
+        row = pick(data, "id name name_revision task chat next_role turn_number current_role status yolo max_reviews review_count "
                    "updated_at completion_reason blockers worker")
         row.update(project=project["id"], task=data["task"][:180], incomplete=data["incomplete"])
         if detail:
@@ -348,7 +348,7 @@ class Phone:
             prefs = pick(s.m_defaults_get({}), PREFS)
             revision = digest(prefs)
             prefs["search_sources"] = [v for v in prefs["search_sources"] if v in SOURCES]
-            return dict(projects=projects, work=work, defaults=prefs, revision=revision,
+            return dict(conversation_names=True, projects=projects, work=work, defaults=prefs, revision=revision,
                         providers=list(gui_providers()), sources=SOURCES)
         if op == "probe":
             return [pick(item, "provider available relay update_required") for item in s.m_providers_probe({})]
@@ -492,6 +492,10 @@ class Phone:
             return {}
         c = self.conversation(q, path)
         cid = q["id"]
+        if op == "rename":
+            require("name" in q, "Send name as text or null.")
+            check_root(project)
+            return s.rename(c, q["name"])
         if op in ("answer", "stop"):
             require(isinstance(q["token"], str) and q["token"])
             if op == "stop":

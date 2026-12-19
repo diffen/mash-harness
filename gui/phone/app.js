@@ -514,7 +514,7 @@ function confirmAction({ request: req, prompt }) {
     "dialog.confirmation",
     el("h2", name + "?"),
     p(effect),
-    small([where, target?.task, req.id].filter(Boolean).join(" · ")),
+    small([where, target?.name, target?.task, req.id].filter(Boolean).join(" · ")),
     prompt && p(prompt.prompt || prompt.message || ""),
     ...(prompt?.lines || []).map(p),
     choice && p(choice),
@@ -782,7 +782,17 @@ function projectInfo(id = project) {
   return home.projects.find((p) => p.id === id);
 }
 function applyHome(result) {
+  const previous = home;
   home = result;
+  if (dialog.open && previous) {
+    const revisions = new Map(previous.work.map((c) => [c.id, c.name_revision]));
+    if (home.work.some((c) => c.name_revision !== revisions.get(c.id))) {
+      sheet.querySelector("[data-name-search]")?.onclick();
+      const heading = sheet.querySelector("[data-name-id]");
+      const updated = heading && home.work.find((c) => c.id === heading.dataset.nameId);
+      if (updated) heading.textContent = workTitle(updated);
+    }
+  }
   if (!projectInfo()) {
     if (project) {
       closePopup();
@@ -914,7 +924,50 @@ function messageText(text) {
   parts.push(text.slice(from));
   return parts;
 }
+function renameWork(c) {
+  const field = input(c.name || "");
+  field.placeholder = c.task.slice(0, 120);
+  field.onpaste = (event) => {
+    if (/[\r\n]/.test(event.clipboardData?.getData("text") || "")) {
+      event.preventDefault();
+      notice("Use one line for the conversation name.");
+    }
+  };
+  let saving = false;
+  async function save(name) {
+    if (saving) return;
+    if (name && /[\p{Bidi_Control}\u200b\u2060\ufeff]/u.test(name))
+      throw Error("Remove invisible controls from the conversation name.");
+    name = name?.trim() || null;
+    if (name && (Array.from(name).length > 200 || /[\p{Cc}\p{Cs}\p{Zl}\p{Zp}]/u.test(name)))
+      throw Error("Use one line of up to 200 characters without control characters.");
+    saving = true;
+    const editor = popup;
+    try {
+      const result = await call("rename", { project: c.project, id: c.id, name }, true);
+      if (result.unknown || result.pending) throw Error("Check the saved name before trying again.");
+      if (popup === editor) closePopup();
+      schedule();
+    } finally {
+      saving = false;
+    }
+  }
+  field.onkeydown = (event) => {
+    if (event.key !== "Enter" || event.isComposing) return;
+    event.preventDefault();
+    save(field.value).catch(notice);
+  };
+  popupSheet(
+    "Rename conversation",
+    label("Name", field),
+    small("Use up to 200 characters. Leave blank to show the original task."),
+    c.name && button("Use original task", () => save(null)),
+    row(button("Cancel", closePopup), button("Save", () => save(field.value), "primary")),
+  );
+  field.focus();
+}
 function workTitle(c) {
+  if (c.name) return c.name;
   return c.task.trim().split("\n")[0].replace(stagedFile, fileName) || "Untitled conversation";
 }
 function card(c) {
@@ -940,7 +993,8 @@ function card(c) {
       ),
     ),
   );
-  return b;
+  if (!home.conversation_names) return b;
+  return el("div.row workRow", b, control("more", "Rename conversation", () => renameWork(c)));
 }
 function projects() {
   function choose(id) {
@@ -1184,70 +1238,80 @@ function sources() {
     node: el(
       "details",
       el("summary", "Search settings"),
-      fields.map(([s, f]) => label(s.replaceAll("_", " "), f)),
+      fields.map(([s, f]) => label(s === "task" ? "Name and task description" : s.replaceAll("_", " "), f)),
       label("Include hidden work", include),
     ),
     values: () => ({ sources: fields.filter(([, f]) => f.checked).map(([s]) => s), include_hidden: include.checked }),
   };
+}
+function searchExcerpt({ label, text, highlights }) {
+  const points = Array.from(text);
+  const excerpt = el("span", label + "\n");
+  let cursor = 0;
+  for (const [start, end] of highlights || []) {
+    excerpt.append(points.slice(cursor, start).join(""), el("mark", points.slice(start, end).join("")));
+    cursor = end;
+  }
+  excerpt.append(points.slice(cursor).join(""));
+  return excerpt;
 }
 function search() {
   const proj = projectField(),
     query = input(),
     options = sources(),
     results = el("div");
-  modal(
-    "Search saved work",
-    label("Project", proj),
-    label("Words", query),
-    options.node,
-    button(
-      "Search",
-      async () => {
-        const id = proj.value;
-        const items = await call("search", { project: id, query: query.value, ...options.values() });
-        if (!results.isConnected) return;
-        results.replaceChildren(
-          ...items
-            .filter((item) => home.work.some((c) => c.id === item.id))
-            .map((item) => {
-              const c = home.work.find((c) => c.id === item.id);
-              return el(
-                "section.card",
-                el("strong", c.task.slice(0, 70)),
-                item.matches.map((m) =>
-                  button(
-                    m.label + "\n" + m.text,
-                    async () => {
-                      await openWork(c);
-                      if (m.source.endsWith("_logs"))
-                        return full(m.label, "log", { number: m.turn_number, role: m.source.split("_")[0] });
-                      const chat = /^chat-turn-(\d+)$/.exec(m.anchor || "");
-                      if (chat && ["agent_responses", "follow_ups"].includes(m.source))
-                        return full(m.label, "chat", {
-                          number: Number(chat[1]),
-                          role: m.source === "agent_responses" ? "reply" : "message",
-                        });
-                      const target = [...main.querySelectorAll("article")].find((a) =>
-                        a.textContent.toLowerCase().includes(query.value.toLowerCase()),
-                      );
-                      if (target) {
-                        const group = target.closest("details");
-                        if (group) group.open = true;
-                        target.scrollIntoView();
-                      } else modal(m.label, p(m.text), button("Read saved history", historyView));
-                    },
-                    "card",
-                  ),
+  let sequence = 0;
+  const submit = button(
+    "Search",
+    async () => {
+      const request = ++sequence;
+      const id = proj.value;
+      const items = await call("search", { project: id, query: query.value, ...options.values() });
+      if (!results.isConnected || request !== sequence) return;
+      results.replaceChildren(
+        ...items
+          .filter((item) => home.work.some((c) => c.id === item.id))
+          .map((item) => {
+            const c = home.work.find((c) => c.id === item.id);
+            return el(
+              "section.card",
+              el("strong", c.name || c.task.slice(0, 70)),
+              home.conversation_names && button("Rename", () => renameWork(c)),
+              item.matches.map((m) =>
+                button(
+                  searchExcerpt(m),
+                  async () => {
+                    await openWork(c);
+                    if (m.source === "task" && m.label === "Conversation name") return;
+                    if (m.source.endsWith("_logs"))
+                      return full(m.label, "log", { number: m.turn_number, role: m.source.split("_")[0] });
+                    const chat = /^chat-turn-(\d+)$/.exec(m.anchor || "");
+                    if (chat && ["agent_responses", "follow_ups"].includes(m.source))
+                      return full(m.label, "chat", {
+                        number: Number(chat[1]),
+                        role: m.source === "agent_responses" ? "reply" : "message",
+                      });
+                    const target = [...main.querySelectorAll("article")].find((a) =>
+                      a.textContent.toLowerCase().includes(query.value.toLowerCase()),
+                    );
+                    if (target) {
+                      const group = target.closest("details");
+                      if (group) group.open = true;
+                      target.scrollIntoView();
+                    } else modal(m.label, p(m.text), button("Read saved history", historyView));
+                  },
+                  "card",
                 ),
-              );
-            }),
-        );
-        if (!items.length) results.append(p("No matches."));
-      },
-      "primary",
-    ),
-    results,
+              ),
+            );
+          }),
+      );
+      if (!items.length) results.append(p("No matches."));
+    },
+    "primary",
   );
+  submit.dataset.nameSearch = "";
+  modal("Search saved work", label("Project", proj), label("Words", query), options.node, submit, results);
 }
 // FileReader is unavailable in some browsers. A file from the native picker
 // or clipboard can still provide its bytes without a global File constructor.
@@ -2068,9 +2132,12 @@ function actions(c) {
     if (!c.chat) controls.push(button("Abort task", () => cmd(c, "abort"), "danger"));
   }
   const roles = c.chat ? ["implementer"] : ["implementer", "reviewer"];
+  const heading = el("h2", workTitle(c));
+  heading.dataset.nameId = c.id;
   modal(
     "Conversation details",
-    el("h2", workTitle(c)),
+    heading,
+    home.conversation_names && button("Rename", () => renameWork(current?.id === c.id ? current : c)),
     small(describe(c).join(" · ") + " · Focused"),
     small(
       c.chat

@@ -1,3 +1,4 @@
+import { RenameButton } from "./RenameDialog";
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type RefObject } from "react";
 import {
   Check,
@@ -130,7 +131,7 @@ function TaskRow({
         <span className="flex w-3 justify-center" aria-label={status}>
           <StateMark summary={summary} worker={worker} />
         </span>
-        <span className="min-w-0 flex-1 truncate">{taskLabel(summary.task)}</span>
+        <span className="min-w-0 flex-1 truncate">{summary.name || taskLabel(summary.task)}</span>
         {favorite && (
           <span className={"shrink-0 " + (hidden ? "text-wait opacity-60" : "text-wait")} aria-label="Favorite">
             <Star size={12} className="fill-current" aria-hidden />
@@ -149,7 +150,7 @@ function TaskRow({
             const button = e.currentTarget;
             button.focus();
             const bottom = button.closest("nav")?.getBoundingClientRect().bottom ?? window.innerHeight;
-            const position = bottom - button.getBoundingClientRect().bottom < 112 ? "above" : "below";
+            const position = bottom - button.getBoundingClientRect().bottom < 150 ? "above" : "below";
             setMenu(menu ? null : position);
           }}
         >
@@ -158,6 +159,7 @@ function TaskRow({
       </div>
       {menu && (
         <div id={menuId} className={"absolute right-1 z-20 w-44 rounded-lg border border-line bg-panel p-1 shadow-lg " + (menu === "above" ? "bottom-full" : "top-full")}>
+          <RenameButton summary={summary} menuClass={menuItem} onOpen={() => setMenu(null)} />
           <button
             className={menuItem}
             title={favorite ? `Remove this ${kind} from favorites.` : `Mark this ${kind} as a favorite.`}
