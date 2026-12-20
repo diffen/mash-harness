@@ -31,6 +31,9 @@ GUI_SETTINGS = "gui-settings.json"
 ROLES = ("implementer", "reviewer")
 
 
+STEER_PROVIDERS = {"antigravity", "claude", "codex", "test"}
+
+
 def gui_providers():
     """Return the providers that the GUI offers.
 
@@ -629,7 +632,7 @@ class Worker:
 
     def open_steering(self, c, number):
         provider = c.data["roles"][c.data["current_role"]]["provider"]
-        if provider not in ("claude", "codex", "test") or provider not in gui_providers():
+        if provider not in STEER_PROVIDERS or provider not in gui_providers():
             return None
         command = self.current
 
@@ -640,7 +643,8 @@ class Worker:
             self.write(dict(type="steer_refused", steer_id=steer_id, reason=reason))
 
         self.steering = Steering(c, number, self.ui, publish, lambda: command <= self.cancelled, refuse)
-        if provider != "test":
+        # Antigravity reports its version only when the host starts.
+        if provider not in ("test", "antigravity"):
             self.write(dict(type="steering", command=command, target=None, supported=True))
         return self.steering
 

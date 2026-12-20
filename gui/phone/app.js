@@ -981,7 +981,7 @@ function card(c) {
       "span.stack grow",
       el(
         "span.line",
-        el("span.clip grow", (favorite(c) ? "★ " : "") + workTitle(c)),
+        el(c.name ? "span.grow" : "span.grow taskPreview", (favorite(c) ? "★ " : "") + workTitle(c)),
         el("time", age(new Date(c.updated_at))),
       ),
       el(
@@ -2400,7 +2400,6 @@ function timelineGroups(events) {
       progress.has(e) ||
       ["turn", "activity", "request_closed"].includes(e.type) ||
       (e.type === "stream" && e.kind === "Tool output") ||
-      (e.type === "steer_status" && ["applied", "promoted"].includes(e.status)) ||
       (e.type === "note" &&
         !userText &&
         // Match the desktop's isPlumbingNote rule for the routine YOLO reminder.
@@ -2411,6 +2410,35 @@ function timelineGroups(events) {
     else groups.push({ activity: [e] });
   }
   return groups;
+}
+const steerLabels = {
+  queued: "Queued",
+  applied: "Delivered mid-turn",
+  not_sent: "Not delivered",
+  unknown: "Delivery unknown",
+};
+
+// Earlier pages can still contain a queued message when the live page
+// receives its confirmation or the message moves to the next chat turn.
+function withDelivery(events) {
+  const messages = new Map();
+  const bySeq = new Map(events.map((e) => [e.seq, e]));
+  for (const e of bySeq.values()) {
+    const message = messages.get(e.steer_id);
+    if (e.type === "steer_status") {
+      if (message && message.number === e.number) {
+        if (e.status === "promoted") bySeq.delete(message.seq);
+        else bySeq.set(message.seq, { ...message, status: e.status });
+      } else if (e.status === "unknown" || e.status === "not_sent") {
+        continue; // Keep an error visible if the message is on an unopened page.
+      }
+      bySeq.delete(e.seq);
+    } else if (e.steer_id && (e.type === "steer" || e.type === "message")) {
+      if (message) bySeq.delete(message.seq);
+      messages.set(e.steer_id, e);
+    }
+  }
+  return Array.from(bySeq.values());
 }
 function timeline(events) {
   // Reuse the current page's formatted replies on frequent worker updates.
@@ -2456,7 +2484,9 @@ function entry(e, rendered, turn) {
       ? (e.chat ? "Chat " : "Turn ") + e.number + " · " + e.role
       : e.type === "stream"
         ? e.role
-        : e.type.replaceAll("_", " ");
+        : e.type === "steer_status"
+          ? "Message"
+          : e.type.replaceAll("_", " ");
   const body = agent && (rendered.get(e.text) || markdown(e.text));
   if (body) {
     rendered.delete(e.text);
@@ -2482,9 +2512,11 @@ function entry(e, rendered, turn) {
       ? messageText(e.text)
       : body ||
           e.text ||
+          (e.type === "steer_status" && steerLabels[e.status]) ||
           e.status ||
           (e.type === "mode_change" ? (e.kind === "task_to_chat" ? "Reviews paused" : "Reviews resumed") : ""),
   );
+  if (e.type === "steer" && steerLabels[e.status]) node.append(small(steerLabels[e.status]));
   if (e.ref) node.append(button("Read full text", () => full(name, "tool", { ref: e.ref }, { agent })));
   if (projectInfo().files)
     for (const match of (e.text || "").matchAll(/(?:^|\s)@?([\w./-]+\.\w+):(\d+)/g)) {
@@ -2524,7 +2556,7 @@ function composeReply(c, tail) {
         requestKey = null;
         bottom.replaceChildren();
         tail.hidden = false;
-        tail.replaceChildren(el("div.line", small("Sent. Waiting for the Mac…"), stopButton(c)));
+        tail.replaceChildren(el("div.line", small(w.busy ? "Queued" : "Waiting for the Mac…"), stopButton(c)));
       }
     },
     "Send",
@@ -2582,7 +2614,7 @@ function conversation(c) {
   const info = button("", () => actions(c), "threadInfo");
   const [context, state] = describe(c);
   info.append(
-    el("strong.clip", workTitle(c)),
+    el(c.name ? "strong" : "strong.taskPreview", workTitle(c)),
     el(
       "small.line",
       state ? [el("span.clip context", context), el("span.clip status", state)] : el("span.clip", context),
@@ -2599,8 +2631,13 @@ function conversation(c) {
   );
   if (!w.busy) resetPartial();
   if (!earlier.length) cursor = c.cursor;
-  const bySeq = new Map([...earlier, ...c.events].map((e) => [e.seq, e]));
-  const list = Array.from(bySeq.values());
+  const list = withDelivery([...earlier, ...c.events]);
+  if (earlier.length) {
+    // Keep updated statuses in the pages the user opened, without
+    // retaining every new event as it leaves the live page.
+    const cached = new Set(earlier.map((e) => e.seq));
+    earlier = list.filter((e) => cached.has(e.seq));
+  }
   const older =
     cursor &&
     button(

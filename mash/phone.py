@@ -114,6 +114,8 @@ def event_view(event, ref):
                     "instructions", "reopen", "mode_change", "request", "steer_status", "request_closed"):
         return None
     out = pick(event, "type kind role seq number text provider chat status request_id")
+    if kind in ("steer", "steer_status", "message") and "steer_id" in event:
+        out["steer_id"] = event["steer_id"]
     if kind == "mode_change":
         out["after_turn_number"] = event.get("after_turn_number")
     if kind == "reopen":
@@ -137,6 +139,13 @@ def history(c, cursor):
     events, budget = [], PAGE
     # Keep the position of each accepted log, without sending its path or body.
     logs = {c.log_path(t["turn_number"], t["role"]).name: t for t in c.data.get("accepted_turns", [])}
+    # A confirmation can be on a different page or missing after a restart.
+    steers = {s["steer_id"]: (s["number"], s["status"]) for s in c.data.get("task_steers", [])}
+    for turn in c.data.get("chat_turns", []):
+        if "steer_id" in turn:
+            steers[turn["steer_id"]] = (turn["number"], "promoted")
+        for s in turn.get("steers", []):
+            steers[s["steer_id"]] = (turn["number"], s["status"])
     with path.open("rb") as f:
         st = os.fstat(f.fileno())
         key = [c.data["id"], st.st_ino, st.st_dev]
@@ -175,6 +184,12 @@ def history(c, cursor):
                     entry = dict(type="log", seq=event["seq"], number=turn["turn_number"], role=turn["role"])
                 else:
                     entry = event_view(event, seal(key, [pos+start, len(raw)]))
+                    if entry and entry["type"] == "steer" and entry.get("steer_id") in steers:
+                        number, status = steers[entry["steer_id"]]
+                        if number != entry["number"]:
+                            entry = None  # This message moved to a later chat turn.
+                        else:
+                            entry["status"] = status
             except (ValueError, KeyError, TypeError):
                 entry = None
             if entry:

@@ -29,7 +29,7 @@ The default limit is seven reviews. If a blocker remains at the limit, you can a
 | --- | --- |
 | Talk through an idea first | Select **×** on the Reviewer card and **Start chat**. When you want a second opinion, select **Add reviewer** in that chat. |
 | Show the agent what you see | Paste a screenshot, select **Attach files** or type `@` to find a project file. Use **Dictate** for voice input. |
-| Add a detail while an agent works | With Claude Code or Codex, type the instruction and select **Send**. Mash delivers it after active tools finish. |
+| Add a detail while an agent works | With Antigravity 1.6.1 or later, Claude Code or Codex, type the instruction and select **Send**. |
 | Switch providers at a usage limit | Check usage in **Providers** where available. Stop the turn, then edit the role. The new agent gets the task, accepted logs and your answers. |
 | Return to a finished feature | Open the conversation, add instructions and select **Continue task**. Both agents get the follow-up. |
 
@@ -78,9 +78,16 @@ Use **Chat with implementer** to discuss the result with one agent. Use **Bring 
 
 ### Send instructions while an agent works
 
-In the desktop app, you can send messages to **either task role** and in chat when the active agent uses Claude Code or Codex. Type in the message box and press Enter or select **Send**. You can attach files. Answer any permission request or question first.
+In the desktop app, you can send messages to **either task role** and in chat when the active agent uses Antigravity (agy 1.6.1 or later), Claude Code or Codex. Type in the message box and press Enter or select **Send**. You can attach files. Answer any permission request or question first.
 
-Mash saves each message and waits for all active tools to finish. It then sends all waiting messages together in the order you sent them. Each message keeps its own entry and delivery status in the timeline. **Sent mid-turn** means the provider accepted it. Sending a message does not stop a running command.
+Mash saves each message. Antigravity and Codex can receive instructions while a command runs, even if that command starts a server. Mash waits for other active tools to finish. With Claude Code, it waits for all active tool results. Mash sends all waiting messages together in the order you sent them. Sending a message does not stop a running command.
+
+The desktop and phone show the status of each message.
+
+- **Queued** means that mash saved the message and is waiting for confirmation. You can send more instructions.
+- **Delivered mid-turn** means that the provider confirmed receipt during this turn. The agent can still be working on the instruction.
+
+Antigravity can close one prompt when you send another message during a command. Mash keeps those messages **Queued** until new agent activity or a final successful response confirms delivery. Several messages can change to **Delivered mid-turn** together. If you select **Stop** before confirmation, check the work before you send the message again.
 
 - In a task, the box names the current role. Both roles get confirmed instructions in later task prompts. If the role changes before delivery, check the draft before sending it again.
 - In chat, a saved message that arrives too late can start the next turn after a normal reply. If the turn already closed, the draft stays in the box.

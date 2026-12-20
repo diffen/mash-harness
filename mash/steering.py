@@ -20,6 +20,7 @@ class Steering:
         self.submitted = set()
         self.pending = deque()
         self.in_flight = ()
+        self.batches = {}
         self.late = False
         self.attach_uuid = None
 
@@ -89,6 +90,25 @@ class Steering:
         self._finish_messages(self.in_flight, status, reason)
         self.in_flight = ()
 
+    def track_batch(self, request_id):
+        # Antigravity can keep a prompt open until another prompt arrives.
+        # Remove this batch from the send queue while we wait for its result.
+        self.batches[request_id] = self.in_flight
+        for _ in self.in_flight:
+            self.pending.popleft()
+        self.in_flight = ()
+
+    def resolve_batch(self, request_id, status, reason=None):
+        # New agent activity can confirm a batch before its final result.
+        # A later result, including cancellation, cannot change that receipt.
+        ids = self.batches.get(request_id)
+        if ids is None:
+            return
+        self.c.finish_steers(self.number, ids, status, reason)
+        del self.batches[request_id]
+        for sid in ids:
+            self.ui.chat_steer_status(self.number, sid, status, reason)
+
     def _finish_messages(self, ids, status, reason):
         self.c.finish_steers(self.number, ids, status, reason)
         for sid in ids:
@@ -112,6 +132,8 @@ class Steering:
                 self.refuse(steer_id, "turn_ended")
             self.inbox.clear()
         promote = promote and not self.cancelled()
+        for request_id in list(self.batches):
+            self.resolve_batch(request_id, "unknown", "The provider did not confirm delivery.")
         if self.in_flight and not (promote and self.attach_uuid):
             self.resolve("unknown", "The provider did not confirm delivery.")
         if not promote and self.pending:

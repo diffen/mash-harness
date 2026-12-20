@@ -245,6 +245,12 @@ header {
   display: block;
   min-width: 0;
 }
+.taskPreview {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
 .icon {
   width: 44px;
   padding: 0;
@@ -363,6 +369,9 @@ main {
 .item .stack {
   gap: 5px;
 }
+.item .stack > .line:first-child {
+  align-items: baseline;
+}
 .item small {
   gap: 6px;
   white-space: nowrap;
@@ -459,6 +468,11 @@ main {
   min-height: 58px;
   padding: 4px 10px;
   gap: 3px;
+}
+.threadHead .icon {
+  position: sticky;
+  top: 0;
+  bottom: 0;
 }
 .threadInfo {
   padding: 0;

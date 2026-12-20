@@ -5,6 +5,7 @@ same ACP flow with different class attributes.
 """
 
 import contextlib
+import re
 import time
 
 from . import __version__
@@ -177,6 +178,7 @@ class AntigravityHost(Host):
     start_timeout = 20
     # The method and the JSON-RPC error of the last failed setup call.
     last_error = None
+    supports_steer = False
 
     def _rpc_error(self, rid, code, message):
         self.proc.send_line({"jsonrpc": "2.0", "id": rid,
@@ -228,7 +230,11 @@ class AntigravityHost(Host):
         return contextlib.nullcontext()
 
     def _check_agent(self, init):
-        """Raise HostStartError when the agent version cannot relay native questions."""
+        # The first release tested for steering was 1.6.1.
+        info = init.get("agentInfo")
+        version = info.get("version") if isinstance(info, dict) else None
+        match = re.fullmatch(r"([0-9]{1,9})\.([0-9]{1,9})\.([0-9]{1,9})", str(version))
+        self.supports_steer = bool(match and tuple(map(int, match.groups())) >= (1, 6, 1))
 
     def _session_missing(self, resume):
         """Return True only when the provider confirms that the saved session does not exist.
@@ -365,6 +371,8 @@ class AntigravityHost(Host):
 
     def cancel_turn(self):
         self.note_cancel()
+        if self.steering:
+            self.steering.close()
         self._pending.clear()
         self._waiting_req = None
         params = {"sessionId": self.session_id}
@@ -374,7 +382,7 @@ class AntigravityHost(Host):
         return {"method": "session/cancel", **params}
 
     def confirm_cancel(self, timeout):
-        if not self._turn_in_flight or not self.alive:
+        if not self._turn_in_flight or not self.alive or self._sending_prompt:
             return False
         deadline = time.monotonic() + max(0.0, timeout)
         while time.monotonic() < deadline:
@@ -390,12 +398,68 @@ class AntigravityHost(Host):
                 self._request(msg, allow_all)
             elif msg.get("method") == "session/update":
                 self.turn_accepted = True
-            elif msg.get("id") == getattr(self, "_prompt_id", None):
+            elif self._prompt_result(msg):
                 if "error" not in msg:
                     self.turn_accepted = True
-                self._turn_in_flight = False
-                return self.alive
+                if not self._prompt_ids:
+                    self._turn_in_flight = False
+                    return self.alive
         return False
+
+    def _send_prompt(self, text, *, steer=False):
+        # An interrupt during the write leaves the request ID uncertain.
+        # In that case confirm_cancel must force process cleanup.
+        self._sending_prompt = True
+        rid = self.rpc.request("session/prompt", {
+            "sessionId": self.session_id, "prompt": [{"type": "text", "text": text}]})
+        self._prompt_ids.add(rid)
+        if steer:
+            self.steering.track_batch(rid)
+        self._sending_prompt = False
+        return rid
+
+    def _confirm_batches(self):
+        # agy can close the preceding prompt as soon as it queues the next
+        # one, even during a synchronous command. Keep those successful
+        # batches pending until new activity or the final successful reply.
+        if self.steering and self.steering.batches:
+            for rid in list(self.steering.batches):
+                self.steering.resolve_batch(rid, "applied")
+
+    def _prompt_result(self, msg, turn=None):
+        """Account for a matching response. Keep the last turn result across rejected steers."""
+        rid = msg.get("id")
+        if "method" in msg or type(rid) is not int or rid not in self._prompt_ids:
+            return False
+        self._prompt_ids.remove(rid)
+        success = "error" not in msg and (msg.get("result") or {}).get("stopReason") == "end_turn"
+        if rid != self._prompt_id:
+            error = msg.get("error") or {}
+            code = error.get("code")
+            # agy can ask for permission just as mash writes a new prompt.
+            # This specific internal error confirms rejection before delivery.
+            waiting = (code == -32603 and "the running prompt is waiting for a permission or question answer"
+                       in str(error.get("message")))
+            if waiting or code in (-32600, -32601, -32602, -32002):
+                self.steering.resolve_batch(rid, "not_sent", "Antigravity rejected the message.")
+                # Invalid input affects only this batch. If this is the last
+                # response, keep the successful result of the previous prompt.
+                # A missing session (-32002) still fails the whole turn.
+                if code != -32002:
+                    if not self._prompt_ids:
+                        self._confirm_batches()
+                    return not self._prompt_ids
+            elif not success:
+                self.steering.resolve_batch(rid, "unknown", "Antigravity did not confirm delivery.")
+                # An unfamiliar error on this batch does not tell us that
+                # the opening prompt failed. Wait for its own result.
+                if "error" in msg and self._prompt_id in self._prompt_ids:
+                    return False
+        if success and not self._prompt_ids:
+            self._confirm_batches()
+        if turn is not None:
+            turn.terminal = msg
+        return True
 
     def stop(self):
         if self.proc is None:
@@ -415,15 +479,27 @@ class AntigravityHost(Host):
         self._waiting_req = None
         self.cancel_requested = False
         self.turn_accepted = False
+        self._active_tools.clear()
+        self._command_tools = set()
+        self._prompt_ids = set()
+        if self.steering and not self.supports_steer:
+            self.steering.close()
+        check_permission = False
         last_tick = 0.0
         try:
-            rid = self.rpc.request("session/prompt", {
-                "sessionId": self.session_id, "prompt": [{"type": "text", "text": prompt}]})
-            self._prompt_id = rid
+            self._prompt_id = self._send_prompt(prompt)
             self._turn_in_flight = True
-            self.turn_id = turn.turn_id = str(rid)
+            self.turn_id = turn.turn_id = str(self._prompt_id)
             while True:
                 self._drain_pending()
+                if check_permission:
+                    # agy can report in_progress immediately before pending
+                    # and a permission request. Read one more event or poll.
+                    check_permission = False
+                elif self.supports_steer and self.steering and not self.requests_waiting:
+                    text = self._next_steer()
+                    if text is not None:
+                        self._send_prompt(text, steer=True)
                 now = time.time()
                 if on_tick and now - last_tick >= 1:
                     on_tick(now - turn.started, turn)
@@ -442,12 +518,29 @@ class AntigravityHost(Host):
                     params = msg.get("params") or {}
                     if params.get("sessionId") == self.session_id:
                         self.turn_accepted = True
-                        self._update(params.get("update") or {}, turn)
-                elif msg.get("id") == rid:
-                    turn.terminal = msg
+                        update = params.get("update") or {}
+                        self._update(update, turn)
+                        check_permission = (update.get("sessionUpdate") == "tool_call"
+                                            and update.get("name") == "run_command")
+                elif self._prompt_result(msg, turn):
+                    msg = turn.terminal
                     reason = (msg.get("result") or {}).get("stopReason")
                     if "error" not in msg and (reason in {"end_turn", "cancelled"} or self.cancel_requested):
                         self.turn_accepted = True
+                    # agy can end an earlier prompt as soon as it receives
+                    # another one. The mash turn owns all of these prompts.
+                    if self._prompt_ids:
+                        if self.cancel_requested or (reason == "end_turn" and "error" not in msg):
+                            continue
+                        self.cancel_turn()
+                        if not self.confirm_cancel(getattr(self, "cleanup_seconds", 10)):
+                            self.stop()
+                        turn.status = CANCELLED if reason == "cancelled" else FAILED
+                        if turn.status == FAILED:
+                            turn.errors.append(str(msg.get("error") or reason or "Missing stop reason."))
+                        return turn
+                    if self.steering:
+                        self.steering.close()
                     if self.cancel_requested or reason == "cancelled":
                         turn.status = CANCELLED
                     elif reason == "end_turn" and "error" not in msg and not self.requests_waiting:
@@ -474,6 +567,28 @@ class AntigravityHost(Host):
             turn.reasoning_chars += len(text)
         elif kind == "tool_call":
             turn.tool_events += 1
+        # agy orders new activity before the corresponding prompt reply.
+        # With only one prompt open we can confirm its batch now. A tool
+        # update can still belong to an earlier background command.
+        if (self.steering and len(self._prompt_ids) == 1 and self._prompt_id not in self._prompt_ids
+                and kind in ("agent_message_chunk", "agent_thought_chunk", "tool_call")):
+            self._confirm_batches()
+        if self.supports_steer and self.steering and kind in ("tool_call", "tool_call_update"):
+            tid = update.get("toolCallId")
+            if isinstance(tid, str) and tid:
+                status = update.get("status")
+                # agy can keep run_command open for the lifetime of a server.
+                # Later updates can omit the tool name. Pending approvals
+                # and all other active tools still block dispatch.
+                if update.get("name") == "run_command":
+                    self._command_tools.add(tid)
+                if status in ("completed", "failed", "cancelled"):
+                    self._command_tools.discard(tid)
+                    self._active_tools.discard(tid)
+                elif status == "in_progress" and tid in self._command_tools:
+                    self._active_tools.discard(tid)
+                elif kind == "tool_call" or status in ("pending", "in_progress"):
+                    self._active_tools.add(tid)
 
 
 def discover(workspace, timeout, model, host_class=AntigravityHost):

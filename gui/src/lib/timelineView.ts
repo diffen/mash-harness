@@ -3,7 +3,14 @@
 // runs all tests directly in Node.
 
 import type { Entry, Group } from "./merge";
-import type { AskUserQuestion, AskUserRecord, ChatTurn, Defaults, ModeTransition, Role, Summary, TaskOutputMode } from "./types";
+import type { AskUserQuestion, AskUserRecord, ChatSteer, ChatTurn, Defaults, ModeTransition, Role, Summary, TaskOutputMode } from "./types";
+
+export const STEER_LABELS: Record<ChatSteer["status"], string> = {
+  queued: "Queued",
+  applied: "Delivered mid-turn",
+  not_sent: "Not delivered",
+  unknown: "Delivery unknown",
+};
 
 export const TASK_OUTPUT_MODES: readonly TaskOutputMode[] = ["focused", "compact", "verbose"];
 

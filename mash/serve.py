@@ -31,7 +31,7 @@ from .speech import (
 )
 from .task_search import ALL_SOURCES, DEFAULT_LIMIT, DEFAULT_SOURCES, MAX_LIMIT, search_project_tasks
 from .state import Conversation, atomic_write, read_name, list_conversations, valid_steer_id
-from .gui_worker import JOURNAL, gui_providers, read_gui_settings, summary
+from .gui_worker import JOURNAL, STEER_PROVIDERS, gui_providers, read_gui_settings, summary
 from .output import Output, run_and_exit
 from .ui import safe_text
 from .usage import provider_usage
@@ -1242,7 +1242,7 @@ class Server:
         # The role may have changed while the client prepared files. Only
         # the worker can match the target to the turn that opened intake.
         choices = [*c.data["roles"].values(), c.data.get("suspended_reviewer")]
-        supported = {"claude", "codex", "test"}.intersection(gui_providers())
+        supported = STEER_PROVIDERS.intersection(gui_providers())
         if not any(choice and choice.get("provider") in supported for choice in choices):
             raise RpcError("This provider does not support mid-turn messages.")
         worker = self.worker(cid, start=False)

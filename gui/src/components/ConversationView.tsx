@@ -526,6 +526,9 @@ function MessageComposer({ summary, findingsControl, pin }: { summary: Summary; 
   const busy = worker.busy;
   // No send while mash writes pasted files: they belong to this message.
   const target = steerTarget(worker);
+  const steerHint = ["antigravity", "codex"].includes(summary.roles[role]?.provider ?? "")
+    ? `Enter sends to the ${role} during this turn.`
+    : `Enter sends to the ${role} after active tools finish.`;
   const locked = sending || hasPendingChatSend(id) || staging || pending;
   const canSend = (!!text.trim() || files.length > 0) && ((summary.chat && !busy) || !!target) && !locked && !adding;
 
@@ -624,7 +627,7 @@ function MessageComposer({ summary, findingsControl, pin }: { summary: Summary; 
             <>
               <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-(--role) border-t-transparent" aria-hidden />
               <span className="text-[13px] text-muted">
-                {sending || staging ? "Sending…" : target ? `Enter sends to the ${role} after active tools finish.`
+                {sending || staging ? "Sending…" : target ? steerHint
                   : worker.supports_steer ? "Starting turn…" : summary.chat ? "The implementer is working."
                     : `${roleName(role)} is working on turn ${summary.turn_number}.`}
               </span>

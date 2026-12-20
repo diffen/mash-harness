@@ -1589,12 +1589,15 @@ class CodexHost(Host):
         itype = str(item.get("type") or "")
         item_id = str(item.get("id") or params.get("itemId") or "")
         if itype == "commandExecution":
+            # A background process can outlive this turn. Track it for Stop
+            # without holding turn/steer until the process exits.
             if method == "item/started":
                 self._active_commands.add(item_id)
+                turn.tool_events += 1
             elif method == "item/completed":
                 self._active_commands.discard(item_id)
-        if itype in {"commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall",
-                     "toolCall", "webSearch", "collabAgentToolCall", "imageGeneration", "imageView"}:
+        elif itype in {"fileChange", "mcpToolCall", "dynamicToolCall", "toolCall",
+                       "webSearch", "collabAgentToolCall", "imageGeneration", "imageView"}:
             if method == "item/started":
                 if item_id:
                     self._active_tools.add(item_id)

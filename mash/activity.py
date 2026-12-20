@@ -27,6 +27,7 @@ class Activity:
         self.claude_blocks = {}
         self.claude_streamed = []
         self.claude_message = 0
+        self._codex_message_id = None
         # Tool call IDs of an ACP native question tool. Engine.policy shows the question.
         self.question_tools = set()
         self._anon_seq = 0
@@ -351,6 +352,12 @@ class Activity:
         tid = self._first_valid_id(params.get("itemId"))
         prose_key = ("provider", tid) if tid is not None else ("anon", "message")
         if method == "item/agentMessage/delta":
+            # Codex can start a new message after a steer without sending
+            # item/completed for the previous message.
+            if tid is not None:
+                if self._codex_message_id is not None and tid != self._codex_message_id:
+                    self.ui.end_stream()
+                self._codex_message_id = tid
             self.prose(params.get("delta"), key=prose_key, delta=True)
         elif "reasoning" in method.lower() and method.endswith(("Delta", "/delta")):
             self.prose(params.get("delta"), kind="Reasoning", key=prose_key, delta=True)

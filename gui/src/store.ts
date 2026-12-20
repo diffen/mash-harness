@@ -996,8 +996,8 @@ onNotification((method, params) => {
     if (event.type === "steer_status") {
       const restored = settleSteer(event.task_role ? taskDraftKey(conversation) : conversation, event.steer_id, event.status === "not_sent");
       if (event.status === "not_sent") {
-        get().setToast(restored ? "Mash did not send the message. It is back in the box."
-          : "Mash did not send the message. Select Restore to use it.");
+        get().setToast(restored ? "Message not delivered. It is back in the box."
+          : "Message not delivered. Select Restore to use it.");
       } else if (event.status === "unknown") {
         get().setToast("Delivery is unknown. Check the conversation before you send the message again.");
       }

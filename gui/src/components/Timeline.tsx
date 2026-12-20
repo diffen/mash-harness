@@ -9,6 +9,7 @@ import {
   formatCompactActionLine,
   nextOpenedLeafDetailKey,
   sectionParts,
+  STEER_LABELS,
   supportsOutputViewToggle,
   type ActionPart,
   type DetailItem,
@@ -497,14 +498,13 @@ function SteerMessage({ entry, workspace }: { entry: Extract<Entry, { type: "ste
   const active = useContext(ActiveTaskTurn);
   const status = entry.task_role && entry.status === "queued" && active !== entry.number ? "unknown" : entry.status;
   const { body, paths } = splitAttachments(entry.text);
-  const label = { queued: "Waiting for next step", applied: "Sent mid-turn", not_sent: "Not sent", unknown: "Delivery unknown" };
   return (
     <div className="my-2 flex justify-end">
       <div className="flex max-w-[80%] flex-col gap-1.5 rounded-2xl rounded-br-md border border-user/25 bg-user-soft px-4 py-2.5 text-[14px]">
         <div className="flex flex-wrap items-center gap-1.5 text-[12px] font-medium text-user">
           <CornerDownRight size={12} aria-hidden />
           <span role="status" className={status === "applied" ? "" : "rounded bg-wait-soft px-1.5 text-wait"}>
-            {label[status]}
+            {STEER_LABELS[status]}
           </span>
           {entry.reason && <span>{entry.reason}</span>}
           {id && workspace && status === "not_sent" && (
