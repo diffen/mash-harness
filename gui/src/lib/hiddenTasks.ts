@@ -1,7 +1,7 @@
-// Hidden and favorite tasks are sidebar settings of the GUI. The CLI does not use them.
+// Hidden and favorite conversations are sidebar settings of the GUI. The CLI does not use them.
 
-// The number of recent task rows that an expanded project shows before
-// "Show all N tasks".
+// The number of recent conversation rows that an expanded project shows before
+// "Show all N conversations".
 export const TASK_ROW_LIMIT = 5;
 
 export interface SidebarTasks<T> {
@@ -12,8 +12,8 @@ export interface SidebarTasks<T> {
   showingFavorites: boolean;
 }
 
-// The tasks that a project shows in the sidebar. `hidden` and `favorites` can
-// contain the identifiers of deleted tasks; these do not count.
+// The conversations that a project shows in the sidebar. `hidden` and `favorites` can
+// contain the identifiers of deleted conversations. These do not count.
 export function sidebarTasks<T extends { id: string }>(
   conversations: T[],
   hidden: readonly string[],

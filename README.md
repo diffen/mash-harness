@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/diffen/homebrew-mash/releases/download/v0.1.31/mash-0.1.31-macos-arm64.dmg"><strong>Download</strong></a> &nbsp; · &nbsp;
+  <a href="https://github.com/diffen/homebrew-mash/releases/download/v0.1.32/mash-0.1.32-macos-arm64.dmg"><strong>Download</strong></a> &nbsp; · &nbsp;
   <a href="#get-started">Get started</a> &nbsp; · &nbsp;
   <a href="#use-mash-on-your-phone">Set up on your phone</a> &nbsp; · &nbsp;
   <a href="LICENSE">MIT license</a>
@@ -26,7 +26,7 @@ https://github.com/user-attachments/assets/d1066514-1a6e-411f-9adb-806636d59c87
 * **Skip the copy and paste.** Mash passes the logs between agents and shares your answers with both. You can see what changed, what failed and how the team fixed it.
 * **Start with one agent.** Talk through an idea in chat. Select **Add reviewer** when you want a second opinion on the work so far.
 * **Find past work across providers.** Search a project’s chats, tasks and reviews, even if you forget which agent you used.
-* **Keep working from your phone.** Start a task, answer a question or approve a tool request from your phone. Tailscale connects you privately to your Mac, where the agents keep running.
+* **Keep working from your phone.** Start a conversation, answer a question or approve a tool request from your phone. Tailscale connects you privately to your Mac, where the agents keep running.
 
 ## Get started
 
@@ -61,7 +61,7 @@ To remove the app and terminal command, run `brew uninstall --cask diffen/mash/m
 
 ### Or download the app
 
-[Download the DMG for Apple Silicon](https://github.com/diffen/homebrew-mash/releases/download/v0.1.31/mash-0.1.31-macos-arm64.dmg). Open it and drag `mash.app` to **Applications**. The app also needs [Python 3.11 or later](https://www.python.org/downloads/macos/).
+[Download the DMG for Apple Silicon](https://github.com/diffen/homebrew-mash/releases/download/v0.1.32/mash-0.1.32-macos-arm64.dmg). Open it and drag `mash.app` to **Applications**. The app also needs [Python 3.11 or later](https://www.python.org/downloads/macos/).
 
 If macOS cannot verify the developer, go to **System Settings → Privacy & Security → Open Anyway**.
 
@@ -72,7 +72,7 @@ See [Build from source](REFERENCE.md#build-from-source).
 ## Use Mash on your phone
 
 Your phone can connect to the running Mac app over a private [Tailscale](https://tailscale.com/download) network.
-**Keep your Mac awake, online and running Mash.** Both screens show the same work. Closing the phone page leaves the task running.
+**Keep your Mac awake, online and running Mash.** Both screens show the same work. Closing the phone page leaves the conversation running.
 
 1. Install Tailscale on both devices. Use version 1.106.4 or later on the Mac. Sign in with the same account.
 2. On the Mac, open **Preferences → Phone access** and select **Enable phone access**.

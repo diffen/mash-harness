@@ -176,7 +176,7 @@ export default function App() {
         <FolderPlus size={28} className="text-faint" />
         <h1 className="text-[18px] font-bold">Add a project folder to start</h1>
         <p className="max-w-[52ch] text-muted">
-          Each task runs in one project folder. One agent implements the task, and one agent reviews the result, until the reviewer reports no blocking issue.
+          Each conversation uses one project folder. Select Chat to work with one agent. Select Task to have a second agent review the work.
         </p>
       </div>
     );

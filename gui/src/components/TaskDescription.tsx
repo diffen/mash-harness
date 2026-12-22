@@ -32,7 +32,7 @@ const TEXT_CLASS: Record<TaskDescriptionVariant, string> = {
 // The limit of the files in one paste or one browser file choice.
 const MAX_PASTED_FILES = 20;
 
-// A text box with @ project file search: the new task form, conversation
+// A text box with @ project file search: the new conversation form, conversation
 // instruction and chat boxes at the bottom of the window, and modal instruction
 // fields. With `enterSends`, Enter sends and Shift-Enter adds a new line, as in
 // chat apps. Enter still selects a file when the file list is open.

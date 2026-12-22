@@ -257,9 +257,9 @@ export interface Project {
   exists: boolean;
   // A pinned project is at the top of the sidebar. Only the GUI uses this.
   pinned: boolean;
-  // Identifiers of tasks that the sidebar hides. Only the GUI uses this.
+  // Identifiers of conversations that the sidebar hides. Only the GUI uses this.
   hidden: string[];
-  // Identifiers of favorite tasks in the sidebar. Only the GUI uses this.
+  // Identifiers of favorite conversations in the sidebar. Only the GUI uses this.
   favorites: string[];
 }
 
@@ -341,7 +341,12 @@ export interface SpeechSavePatch {
   profiles?: Partial<Record<AzureMaiModel, SpeechProfileSavePatch>>;
 }
 
+export type ConversationMode = "chat" | "task";
+
 export interface Defaults {
+  default_mode: ConversationMode;
+  chat_agent: RoleChoice;
+  chat_yolo: boolean;
   roles: Roles;
   max_reviews: number;
   yolo: boolean;

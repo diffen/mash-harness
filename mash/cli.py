@@ -24,7 +24,7 @@ HELP = """/roles                   Show current role assignments.
 /implementer [TEXT]       Start the implementer.
 /reviewer [TEXT]          Start the reviewer.
 /clarify TEXT             Save one note for both roles.
-/clear /new /abort        Abort this conversation and wait for a new task.
+/clear /new /abort        Abort the current task and wait for a new conversation.
 /rename [NAME]           Set the conversation name, or edit or clear it.
 /resume                  Select an incomplete conversation for this workspace.
 /reopen TEXT             Continue a completed conversation with follow-up instructions.
@@ -125,7 +125,7 @@ class Application:
                 self.ui.show(f"{role}: none (chat with the implementer only)")
                 continue
             self.ui.show(f"{role}: {choice['provider'] or 'not selected'} / {choice['model'] or 'provider default'} / effort: {choice.get('effort') or 'provider default'}")
-        mode = "Automatic approval: on (yolo on)" if d['yolo'] else "Permission prompts: on (yolo off)"
+        mode = "Automatic approval: on (YOLO on)" if d['yolo'] else "Permission prompts: on (YOLO off)"
         self.ui.show(f"{mode}; review limit: {d['max_reviews'] if d['max_reviews'] is not None else 'none (chat)'}")
         if c and c.chat:
             suspended = d.get("suspended_reviewer")
@@ -316,7 +316,7 @@ class Application:
         return {"provider": provider, "model": model, "effort": effort}
 
     def apply_roles(self, selected, role_name=None):
-        """Apply role choices to the current conversation or to new tasks."""
+        """Apply role choices to the current conversation or to new conversations."""
         c = self.current
         current_roles = c.data["roles"] if c else self.defaults["roles"]
         if c:
@@ -340,7 +340,7 @@ class Application:
         else:
             self.defaults["roles"].update(selected)
             self.engine = None
-            self.ui.show("Role settings apply to new tasks in this mash process. Personal configuration did not change.")
+            self.ui.show("Role settings apply to new conversations in this mash process. Personal configuration did not change.")
         self.summary()
         self.ui.show("Use /save-defaults to keep these choices for future runs.")
 
@@ -606,14 +606,14 @@ class Application:
             c = entries[index]
         if not name:
             self.ui.show(self.label(c))
-            choice = self.ui.choose("Change the name.", ["Enter a name", "Use original task"], cancel=True)
+            choice = self.ui.choose("Change the name.", ["Enter a name", "Use original title"], cancel=True)
             if choice is None:
                 return
             name = self.ui.ask("New name (empty to cancel): ").strip() if choice == 0 else None
             if name == "":
                 return
         result = c.rename(name)
-        self.ui.show(f"Name: {result['name']}" if result["name"] else "The original task is the title.")
+        self.ui.show(f"Name: {result['name']}" if result["name"] else "Mash now shows the original title.")
 
     def resume(self):
         entries = list_conversations(self.state_dir, self.workspace)
@@ -750,7 +750,7 @@ class Application:
                 self.engine.stop()
                 self.engine = None
                 self.ui.show(f"Left the chat {c.data['id']}. Use /resume to continue it.")
-                self.ui.show("Enter a new task.")
+                self.ui.show("Enter text to start a new conversation.")
                 return
             if command == "/review":
                 self.review_chat(extra)
@@ -826,7 +826,7 @@ class Application:
                     c.save()
                 self.engine.stop()
             self.engine = None
-            self.ui.show("Enter a new task.")
+            self.ui.show("Enter text to start a new conversation.")
         elif command == "/yolo" and extra in {"", "off"}:
             enabled = extra != "off"
             if c:
@@ -835,7 +835,7 @@ class Application:
                 # A completed conversation must not hide the new process mode.
                 self.engine = None
                 if enabled:
-                    self.ui.show("Warning: Yolo approves tool actions for both roles without permission questions. User questions still require an answer.")
+                    self.ui.show(YOLO_WARNING)
                 else:
                     self.ui.show("Permission prompts: on. Automatic approval: off.")
             self.defaults.update(yolo=enabled, permission_mode="bypass" if enabled else "relay")
@@ -858,13 +858,13 @@ class Application:
         initialize_workspace(self.workspace)
         self.ui.enable_history(config_path().parent / "repl-history.jsonl")
         if self.defaults["yolo"]:
-            self.ui.show("Warning: Yolo approves tool actions for both roles without permission questions. User questions still require an answer.")
+            self.ui.show(YOLO_WARNING)
         try:
             self.select_roles()
         except KeyboardInterrupt:
             self.ui.show("Provider selection cancelled.")
         self.summary()
-        self.ui.show("Enter a task, /roles to show assignments, or /help.")
+        self.ui.show("Enter text to start a conversation, /roles to show assignments, or /help.")
         try:
             while True:
                 # The prompt tells the user that text is a chat message.
@@ -1004,13 +1004,13 @@ def main(argv=None):
                 files = (f"\nDelete attached file copies: {len(batches)} "
                          f"{'folder' if len(batches) == 1 else 'folders'} in {Path(c.data['workspace']) / '.mash' / 'attachments'}"
                          if batches else "")
-                index = ui.choose(f"Delete canonical records: {target}\nDelete workspace logs: {c.exchange_root}{files}{title}\nTask: {c.data['task']}", ["Keep", "Delete"])
+                index = ui.choose(f"Delete canonical records: {target}\nDelete workspace logs: {c.exchange_root}{files}{title}\nOriginal request: {c.data['task']}", ["Keep", "Delete"])
                 if index == 1:
                     c.delete()
                     ui.show("Conversation deleted.")
             return 0
         if not sys.stdin.isatty():
-            raise ValueError("Mash requires an interactive terminal. There is no one-time task mode.")
+            raise ValueError("Mash requires an interactive terminal. You cannot start a conversation with a single command.")
         return Application(args, config, ui).run()
     except (OSError, ValueError, RuntimeError) as exc:
         ui.show(f"Error: {exc}")

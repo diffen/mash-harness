@@ -9,7 +9,7 @@
 
    > Add dark mode to my notes app.
 
-3. If you see **New chat**, select **Add reviewer**. Choose an **Implementer** to make the change and a **Reviewer** to check it. You can use one provider for both. Leave automatic approval off to see tool permission requests.
+3. Select **Task** at the top of **New conversation**. Choose an **Implementer** to make the change and a **Reviewer** to check it. You can use one provider for both. Leave automatic approval off to see tool permission requests.
 4. Select **Start task**. Answer questions in the conversation. Mash shares your answers with both agents.
 5. Open **Review findings** after the first review. Select a finding to see the report, the fix and the result of the next check. Try the change yourself.
 
@@ -27,7 +27,7 @@ The default limit is seven reviews. If a blocker remains at the limit, you can a
 
 | What you want to do | How to do it in Mash |
 | --- | --- |
-| Talk through an idea first | Select **×** on the Reviewer card and **Start chat**. When you want a second opinion, select **Add reviewer** in that chat. |
+| Talk through an idea first | Select **Chat** and then **Start chat**. When you want a second opinion, select **Add reviewer** in that chat. |
 | Show the agent what you see | Paste a screenshot, select **Attach files** or type `@` to find a project file. Use **Dictate** for voice input. |
 | Add a detail while an agent works | With Antigravity 1.6.1 or later, Claude Code or Codex, type the instruction and select **Send**. |
 | Switch providers at a usage limit | Check usage in **Providers** where available. Stop the turn, then edit the role. The new agent gets the task, accepted logs and your answers. |
@@ -35,22 +35,22 @@ The default limit is seven reviews. If a blocker remains at the limit, you can a
 
 ## Desktop app
 
-Use **Preferences** (Command-Comma) to save the default agents and review limit for new tasks.
-You can select a different provider, model or reasoning effort for one task.
+Open **Preferences** (Command-Comma) and select the default conversation mode. Set the agent and automatic approval for each mode. For **Task**, also set the reviewer and review limit.
+You can select a different provider, model or reasoning effort for one conversation.
 Use **Providers** to check the tools on your Mac and see usage where the provider reports it.
 
 ### Projects and search
 
-* Use the **+** beside a project to start another task. You can run tasks in different projects at the same time.
+* Use the **+** beside a project to start another conversation. You can run conversations in different projects at the same time.
 * Open the project menu to pin the project. Drag projects to change their order within the pinned or unpinned group.
 * Mash keeps multiple drafts. Start a draft or discard it when you finish.
-* Use the conversation menu to mark a favorite or hide a conversation. Hiding a conversation keeps its files and history.
+* Use the conversation menu to mark a favorite or hide a conversation. Hiding a conversation keeps its files and history. Select **Show hidden conversations** in the project menu to see it again. In Search, select **Include hidden conversations**.
 * In a task or chat, select **Edit > Find…** or press **Command-F** on macOS or **Ctrl-F** on Windows and Linux. Type in the floating bar to find text in the title and the open pane. Expand a collapsed section to include its text. Click the down arrow or press **Enter** for the next match. Click the up arrow or press **Shift-Enter** for the previous match. Press **Escape** to close Find.
 * Select **Search conversations** (Command-Shift-F on macOS or Ctrl-Shift-F on Windows and Linux) to search the current project. Select the sources to include. You can search agent replies, follow-ups, questions, answers and logs.
 
 ### Chats and reviews
 
-Remove the reviewer from the new task form to start a chat.
+Select **New conversation** and then **Chat**. Enter a message and select **Start chat**.
 Press **Enter** to send a message or **Shift-Enter** to insert a line break.
 To check the result, select **Add reviewer**. Choose the reviewer and review limit.
 Enter any special instructions and select **Add reviewer and start**.
@@ -74,7 +74,7 @@ Use **Chat with implementer** to discuss the result with one agent. Use **Bring 
 * Type `@` to find a file. Use **Attach files**, paste an image or drop files into the message box.
 * For dictation, select Apple Speech or configure Azure in **Preferences**. Check the transcript before sending it. Azure processes audio remotely. Apple Speech can send audio to Apple when local recognition is unavailable.
 * Local links use **Show in Finder** by default. In **Preferences**, select **Copy path** or an editor. Visual Studio Code, Cursor, Zed, Windsurf and Sublime Text can open a file at the specified line. Mash uses Finder for folders, app bundles or an unavailable editor.
-* The Dock badge shows the number of tasks that need you. Select a notification to open the task. You can enable sounds for requests and completed tasks in **Preferences**.
+* The Dock badge shows the number of conversations that need you. Select a notification to open the conversation. You can enable sounds for requests and completed tasks in **Preferences**.
 
 ### Send instructions while an agent works
 
@@ -97,7 +97,7 @@ Antigravity can close one prompt when you send another message during a command.
 ### Permissions and questions
 
 Mash shows the tool requests that each provider sends. Check the details before you approve an action.
-Automatic approval (yolo) lets agents use tools without your approval for each action.
+Automatic approval (YOLO) lets agents use tools without your approval for each action.
 It does not answer questions for you. Mash gives your answers to both agents.
 It keeps tool permission decisions out of the Markdown logs.
 
@@ -252,7 +252,7 @@ It creates no task logs in the workspace until you add a reviewer.
 | `/roles all` | Configure both roles before starting a new conversation. |
 | `/save-defaults` | Save current role choices to `~/.mash/config.toml` (preserves comments and other keys). |
 | `/max-reviews [N]` | Show or set the total accepted-review limit. During an incomplete conversation, `N` must exceed the current limit. Chats refuse `/max-reviews N`. |
-| `/status` | Show workspace, roles, models, efforts, yolo state, turn, and review counts. |
+| `/status` | Show workspace, roles, models, efforts, YOLO state, turn, and review counts. |
 | `/implementer [TEXT]` | Start the implementer turn (with optional instructions for this turn). |
 | `/reviewer [TEXT]` | Start the reviewer turn (with optional instructions for this turn). |
 | `/clarify TEXT` | Save a note delivered once to both roles on their next turn. |
@@ -294,10 +294,10 @@ ctrl_c_cleanup_seconds = 10
 mode = "relay"
 ```
 
-- Set `reviewer = "none"` in `[roles]` to default to chat mode.
+- Set `reviewer = "none"` in `[roles]` to start chats by default in the terminal.
 - Optional `[agents.claude]`, `[agents.codex]`, `[agents.grok]`, `[agents.muse]`, `[agents.antigravity]`, `[agents.opencode]`, and `[agents.test]` sections accept `model`, `effort`, and the matching `preset`.
 - **Effort precedence** `/roles` → CLI flag → `[roles]` key → `[agents.<provider>]` key → provider default. An empty effort string (`""`) in `[roles]` selects the provider default and does not fall through to `[agents.<provider>]`. Explicit effort values are validated against the model's supported levels before any task prompt is sent.
-- You cannot enable yolo in `config.toml`. Use `--yolo` / `--permission-mode bypass` or use `/yolo`.
+- You cannot enable YOLO in `config.toml`. Use `--yolo` / `--permission-mode bypass` or use `/yolo`.
 
 </details>
 
@@ -307,7 +307,7 @@ mode = "relay"
 Mash stores conversation records outside the project in `~/.mash`. Only the owner has file permissions. Use `--state-dir DIR` or `MASH_STATE_DIR` to select another location. Personal settings stay in `~/.mash/config.toml`.
 
 Mash saves these records in each conversation directory.
-- `metadata.json` — optional name and name revision. Renaming leaves the original task and activity time unchanged.
+- `metadata.json` — optional name and name revision. Renaming leaves the original request and activity time unchanged.
 - `conversation.json` — effective settings, provider session IDs, turn state, and acceptance records.
 - `history/turn-NNN-implementation-log.md` and `history/turn-NNN-review-log.md` — canonical accepted pair for each turn (or `chat/` for chats before you add a reviewer).
 - `events.ndjson` and `*-wire.ndjson` — full prompts, agent output, questions, permission decisions, and process results.
@@ -316,9 +316,9 @@ Inside the workspace, agents read and write turn logs under `<workspace>/.mash/e
 
 ### Conversation names
 
-Each conversation starts with its original task or first chat message as its title. To change it, select **Rename** in the desktop sidebar menu or use the pencil beside the heading or search result. On the phone, use the menu beside the conversation or select **Rename** in details or search. Select **Use original task** to clear a name.
+Each conversation starts with its original task or first chat message as its title. To change it, select **Rename** in the desktop sidebar menu or use the pencil beside the heading or search result. On the phone, use the menu beside the conversation or select **Rename** in details or search. Select **Use original title** to clear a name.
 
-Use up to 200 characters on one line. Remove invisible controls such as text direction overrides. Names can be the same. The **Name and task description** search option checks both the custom name and the original request. The agents still receive the original request.
+Use up to 200 characters on one line. Remove invisible controls such as text direction overrides. Names can be the same. The **Name and original request** search option checks both the custom name and the original request. The agents still receive the original request.
 
 In the terminal, use `/rename` or select **Rename a conversation** in the `/resume`, `/reopen` or `/chat` list. You can also use the ID from `mash conversations list` in a second terminal during a turn. You can rename completed and aborted conversations. The last saved name applies across clients.
 
@@ -332,7 +332,7 @@ mash conversations delete CONVERSATION_ID
 mash conversations list --state-dir /absolute/path/to/state
 ```
 
-If mash cannot parse `metadata.json`, it shows the original task. Rename or clear the name to repair it. Mash first saves the damaged file as `metadata.damaged-<uuid>.json` in the same directory.
+If mash cannot parse `metadata.json`, it shows the original title. Rename or clear the name to repair it. Mash first saves the damaged file as `metadata.damaged-<uuid>.json` in the same directory.
 
 Deletion displays both the canonical directory and the workspace exchange directory, requires confirmation, and leaves `.mash/.gitignore` and other conversations untouched.
 
@@ -354,14 +354,14 @@ Mash requests permissions for each session without changing your Grok configurat
 * With Grok 1.x, the Mash file service limits writes to the workspace, including `.mash/exchange/`.
   Reads also include Grok user and bundled skills, Claude user skills and the plugin cache, and shared skills in `~/.agents/skills`.
   Mash uses `GROK_HOME` and `CLAUDE_CONFIG_DIR` when set. Shell writes use normal permissions outside these file service rules.
-* Grok 2.x reads and writes files directly. The Mash file service rules do not apply. Mash still shows the permission requests unless yolo is on.
+* Grok 2.x reads and writes files directly. The Mash file service rules do not apply. Mash still shows the permission requests unless YOLO is on.
   If needed, run `grok login` with the command that Mash shows. Mash reads plan usage and reset times with `grok usage --json`.
 * Mash automatically approves writes only to the active role’s assigned log. A single Write or exact Edit approval applies once to the matching file operation.
   If you gave a session grant, `/yolo off` resets the Grok session to clear it. Mash keeps accepted logs and your instructions.
 
 ### Antigravity
 
-Mash runs `agy acp` with your account. It relays forms and questions. In yolo mode, it approves one action at a time.
+Mash runs `agy acp` with your account. It relays forms and questions. In YOLO mode, it approves one action at a time.
 If Antigravity cannot read a saved session, Mash keeps its ID. You can try again or change the role.
 
 ### OpenCode

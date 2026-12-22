@@ -1,4 +1,4 @@
-// Decide when a task needs the user. Pure functions: notifications.ts shows
+// Decide when a conversation needs the user. Pure functions: notifications.ts shows
 // the notices, and `npm test` tests these rules.
 
 import { taskLabel } from "./attachments.ts";
@@ -29,8 +29,8 @@ export function clip(text: string, max: number): string {
 
 const roleName = (role: Role | undefined) => (role === "reviewer" ? "Reviewer" : "Implementer");
 
-function taskLine(summary: Summary | undefined) {
-  return summary ? `Task: ${clip(summary.name || taskLabel(summary.task), 90)}` : "";
+function conversationLine(summary: Summary | undefined) {
+  return summary ? `${summary.chat ? "Chat" : "Task"}: ${clip(summary.name || taskLabel(summary.task), 90)}` : "";
 }
 
 function join(...lines: string[]) {
@@ -53,16 +53,16 @@ export function requestNotice(conversation: string, summary: Summary | undefined
       const tool = field(request.lines, "Tool");
       const action = field(request.lines, "Action");
       const what = clip([tool, action].filter(Boolean).join(": "), 120);
-      return { ...base, title: `${roleName(request.role)} asks for permission`, body: join(what, taskLine(summary)) };
+      return { ...base, title: `${roleName(request.role)} asks for permission`, body: join(what, conversationLine(summary)) };
     }
     case "questions": {
       const count = request.items.length;
       const title = count > 1 ? `${roleName(request.role)} asks ${count} questions` : `${roleName(request.role)} asks a question`;
       const first = request.items[0]?.text || request.message;
-      return { ...base, title, body: join(clip(first ?? "", 120), taskLine(summary)) };
+      return { ...base, title, body: join(clip(first ?? "", 120), conversationLine(summary)) };
     }
     default:
-      return { ...base, title: "Mash needs a decision", body: join(clip(request.prompt, 120), taskLine(summary)) };
+      return { ...base, title: "Mash needs a decision", body: join(clip(request.prompt, 120), conversationLine(summary)) };
   }
 }
 
@@ -72,7 +72,7 @@ export function completedNotice(conversation: string, summary: Summary): Notice 
     conversation,
     key: `complete:${conversation}`,
     title: withBlockers ? "Task ended with blockers" : "Task complete",
-    body: join(withBlockers ? "You accepted the result with blockers." : "The reviewer reported no blockers.", taskLine(summary)),
+    body: join(withBlockers ? "You accepted the result with blockers." : "The reviewer reported no blockers.", conversationLine(summary)),
     urgent: false,
   };
 }
@@ -85,14 +85,14 @@ export function stoppedNotice(conversation: string, summary: Summary, stop: numb
       conversation,
       key: `stopped:${conversation}:${stop}`,
       title: replied ? "Reply ready" : "The chat turn stopped",
-      body: join(replied ? "The implementer replied." : "The reply is not complete.", `Chat: ${clip(summary.name || taskLabel(summary.task), 90)}`),
+      body: join(replied ? "The implementer replied." : "The reply is not complete.", conversationLine(summary)),
       urgent: !replied,
     };
   }
   const reason = summary.pending_review_limit_decision
     ? "The review limit is reached. Select how to continue."
     : "The turns stopped. Open the task to continue.";
-  return { conversation, key: `stopped:${conversation}:${stop}`, title: "A task waits for you", body: join(reason, taskLine(summary)), urgent: true };
+  return { conversation, key: `stopped:${conversation}:${stop}`, title: "A task waits for you", body: join(reason, conversationLine(summary)), urgent: true };
 }
 
 export interface InputRequest {
@@ -146,7 +146,7 @@ function pendingStopCancelled(before: Summary | undefined, after: Summary | unde
   );
 }
 
-// Compare two states. Return the notices to show now, the tasks whose turns
+// Compare two states. Return the notices to show now, the conversations whose turns
 // stopped, the tasks that just became complete, the new user-input requests,
 // and stop events that still wait for a busy worker to finish cleanup. A stop
 // is only a candidate: the completion or a new prompt can arrive a moment
@@ -217,7 +217,7 @@ export function detect(
   return { notices, stopped, completed, inputRequests, pendingStops };
 }
 
-// True if the task still waits for the user after its turns stopped.
+// True if the conversation still waits for the user after its turns stopped.
 export function stillStopped(snapshot: Snapshot, id: string): boolean {
   const worker = snapshot.workers[id];
   const summary = snapshot.summaries[id];

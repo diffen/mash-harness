@@ -62,7 +62,7 @@ export { conversationState };
 export type { Entry };
 
 // The `mash serve` protocol version that this app supports (PROTOCOL.md).
-export const PROTOCOL_VERSION = 10;
+export const PROTOCOL_VERSION = 11;
 
 export interface ConversationView {
   summary: Summary;
@@ -101,12 +101,12 @@ export interface Toast {
   onClose?(): void;
 }
 
-// The start of a new task from a draft, by draft ID. Not saved.
+// The start of a new conversation from a draft, by draft ID. Not saved.
 export type StartState = { project: string } & (
   | { state: "starting"; task: string; requestedAt: string }
-  // The backend replied with an error. No task started.
+  // The backend replied with an error. No conversation started.
   | { state: "failed"; error: string }
-  // No reply came. The task can exist, or not. `matches` are the identifiers of
+  // No reply came. A conversation can exist. `matches` are the identifiers of
   // possible matches. A match does not prove that this draft started.
   | { state: "unknown"; task: string; requestedAt: string; matches: string[] }
 );
@@ -140,10 +140,10 @@ export interface State {
   catalogs: Record<string, Promise<Catalog>>;
   efforts: Record<string, Promise<EffortOptions>>;
   sidebarOpen: boolean;
-  // The paths of the projects that show their tasks in the sidebar. Saved in
+  // The paths of the projects that show their conversations in the sidebar. Saved in
   // localStorage. Other projects are collapsed, also after a restart.
   expandedProjects: readonly string[];
-  // Projects that show their hidden tasks. This lasts until the app restarts.
+  // Projects that show their hidden conversations. This lasts until the app restarts.
   showHidden: Record<string, boolean>; // by project path
   // Projects that filter their list to favorites. This lasts until the app restarts.
   showFavorites: Record<string, boolean>; // by project path
@@ -151,11 +151,11 @@ export interface State {
   searchPrefs: Record<string, ProjectSearchState>; // by project path
   // Session-only output detail overrides, by conversation id.
   outputModeOverrides: Record<string, TaskOutputMode>;
-  // Optional timeline anchor to scroll into view after opening a task from search.
+  // Optional timeline anchor to scroll into view after opening a conversation from search.
   // `settled` becomes true only when the `conversation.get` started by the click completes.
   pendingScroll: { conversation: string; targetId: string; settled: boolean } | null;
   toast: Toast | null;
-  // New task drafts, by draft ID. A project can have many. Saved in localStorage.
+  // New conversation drafts, by draft ID. A project can have many. Saved in localStorage.
   drafts: Drafts;
   // Drafts with changes that the last storage write did not save.
   unsavedDrafts: Unsaved;
@@ -248,7 +248,7 @@ export function discardAttachmentCopies(workspace: string, paths: readonly strin
   );
 }
 
-// Save the selection, so that a reload opens the same task or draft form. All
+// Save the selection, so that a reload opens the same conversation or draft form. All
 // code that changes the selection uses this function.
 function storeSelection(selection: Selection) {
   try {
@@ -466,7 +466,7 @@ export const useStore = create<State>((set, get) => ({
     const s = get();
     // Mash already sent the values of a draft that starts. They must not change.
     if (s.starts[id]?.state === "starting") return;
-    const draft = editDraft(s.drafts[id], patch, new Date().toISOString(), project);
+    const draft = editDraft(s.drafts[id], patch, new Date().toISOString(), project, s.defaults);
     const { [id]: _old, ...rest } = s.drafts;
     const { [id]: start, ...starts } = s.starts;
     set({
@@ -543,7 +543,7 @@ export const useStore = create<State>((set, get) => ({
       } catch (e) {
         const message = `Mash cannot attach the files. ${(e as Error).message}`;
         setStart(id, { project, state: "failed", error: message });
-        if (!onForm()) get().setToast(`Cannot start the task in ${projectName(project)}: ${message}`);
+        if (!onForm()) get().setToast(`Cannot start the conversation in ${projectName(project)}: ${message}`);
         return;
       }
     }
@@ -560,15 +560,15 @@ export const useStore = create<State>((set, get) => ({
       const { [id]: _old, ...drafts } = get().drafts;
       set({ drafts });
       persistDrafts({ id, project });
-      // Do not move a user who went to a different task or draft during the start.
+      // Do not move a user who went to a different conversation or draft during the start.
       if (onForm()) get().select({ project, conversation });
     } catch (e) {
       const message = (e as Error).message;
       if (e instanceof BackendReplyError) {
         setStart(id, { project, state: "failed", error: message });
-        if (!onForm()) get().setToast(`Cannot start the task in ${projectName(project)}: ${message}`);
+        if (!onForm()) get().setToast(`Cannot start the conversation in ${projectName(project)}: ${message}`);
       } else {
-        logMessage("warning", `No reply to the start of a task in ${project}. The task can exist, or not. ${message}`);
+        logMessage("warning", `No reply from ${project}. The conversation might have started. ${message}`);
         const matches = findPossibleStarts(get().conversations[project] ?? [], project, task, requestedAt).map((c) => c.id);
         setStart(id, { project, state: "unknown", task, requestedAt, matches });
       }
@@ -648,7 +648,7 @@ export const useStore = create<State>((set, get) => ({
       }));
       return added;
     });
-    // A project that the user adds shows its tasks.
+    // A project that the user adds shows its conversations.
     get().setProjectExpanded(project.path, true);
     await get().refreshConversations(project.path);
   },
@@ -816,7 +816,7 @@ export const useStore = create<State>((set, get) => ({
     return usageController.fetchOne(provider, options);
   },
 
-  // Save the defaults for new tasks. Then read them again, also after an
+  // Save the defaults for new conversations. Then read them again, also after an
   // error: the roles can be saved when the other values are not (two files).
   // If the read fails after a successful save, use the saved values.
   async savePreferences(values) {
@@ -922,11 +922,11 @@ function persistDrafts(change: DraftChange | null): boolean {
   const result = saveDrafts(draftStorage, get().drafts);
   const next = nextUnsaved(get().unsavedDrafts, change, result);
   if (next.started && !result.ok) {
-    logMessage("warning", `Mash cannot save the new task drafts. They stay only until the app quits or reloads. ${result.error}`);
+    logMessage("warning", `Mash cannot save the new conversation drafts. They stay only until the app quits or reloads. ${result.error}`);
     set({ draftSaveError: result.error });
   }
   if (next.ended) {
-    logMessage("info", "Mash saved the new task drafts again.");
+    logMessage("info", "Mash saved the new conversation drafts again.");
     set({ draftSaveError: null });
   }
   if (next.unsaved !== get().unsavedDrafts) set({ unsavedDrafts: next.unsaved });

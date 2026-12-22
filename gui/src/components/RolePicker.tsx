@@ -1,9 +1,8 @@
 import { useEffect, useState, type ReactNode, type Ref } from "react";
-import { UserPlus, X } from "lucide-react";
 import { useStore } from "../store";
 import { providerHint, providerOption } from "../lib/providers";
 import type { Catalog, EffortOptions, Role, RoleChoice } from "../lib/types";
-import { Button, Field, IconButton, Select, roleName } from "./ui";
+import { Field, Select, roleName } from "./ui";
 
 const ASK_EFFORTS = new Set(["grok", "antigravity", "opencode"]);
 const CUSTOM = "__custom__";
@@ -18,26 +17,21 @@ function catalogEfforts(catalog: Catalog, model: string | null): EffortOptions |
   return null;
 }
 
-// With `onRemove`, the box has an X button in its top-right corner that
-// removes the role. Then the caller shows `AddRole` in place of the box.
 export function RolePicker({
   role,
   label,
+  providerRef,
   value,
   onChange,
-  onRemove,
-  providerRef,
   workspace,
   disabled,
   children,
 }: {
   role: Role;
   label?: string;
+  providerRef?: Ref<HTMLSelectElement>;
   value: RoleChoice;
   onChange: (v: RoleChoice) => void;
-  onRemove?: () => void;
-  // The provider list, for a caller that moves the focus to the box.
-  providerRef?: Ref<HTMLSelectElement>;
   workspace: string;
   disabled?: boolean;
   children?: ReactNode;
@@ -92,11 +86,6 @@ export function RolePicker({
       <div className="mb-2 flex items-center gap-2">
         <span className="h-3 w-1 rounded-full bg-(--role)" aria-hidden />
         <span className="font-bold text-(--role)">{heading}</span>
-        {onRemove && (
-          <IconButton type="button" label={`Remove ${heading.toLowerCase()}`} className="-my-1 -mr-1 ml-auto disabled:cursor-not-allowed disabled:opacity-45" onClick={onRemove}>
-            <X size={15} aria-hidden />
-          </IconButton>
-        )}
       </div>
       <div className="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_1.4fr_1fr]">
         <Field label="Provider" hint={providerHint(providerList, value.provider)}>
@@ -189,31 +178,5 @@ export function RolePicker({
       </div>
       {children && <div className="mt-2">{children}</div>}
     </fieldset>
-  );
-}
-
-// The place of a removed role box: a note and a button that adds the role again.
-export function AddRole({
-  role,
-  label,
-  note,
-  onAdd,
-  disabled,
-  buttonRef,
-}: {
-  role: Role;
-  label: string;
-  note: string;
-  onAdd: () => void;
-  disabled?: boolean;
-  buttonRef?: Ref<HTMLButtonElement>;
-}) {
-  return (
-    <div className={`role-${role} flex flex-wrap items-center gap-x-3 gap-y-2 rounded-lg border border-dashed border-line px-3 py-2.5`}>
-      <span className="min-w-0 flex-1 text-[13px] text-muted">{note}</span>
-      <Button ref={buttonRef} type="button" disabled={disabled} onClick={onAdd}>
-        <UserPlus size={14} aria-hidden /> {label}
-      </Button>
-    </div>
   );
 }

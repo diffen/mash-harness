@@ -14,8 +14,8 @@ from .test_agent import TestHost
 
 
 # Terminal-only text. The GUI worker removes it (see gui_worker.TERMINAL_ONLY).
-REOPEN_HINT = "Enter a new task, use /reopen TEXT to continue this conversation, or use /chat to chat with the implementer."
-YOLO_WARNING = ("Warning: Yolo approves tool actions for both roles without permission questions. "
+REOPEN_HINT = "Enter a new request, use /reopen TEXT to continue this conversation, or use /chat to chat with the implementer."
+YOLO_WARNING = ("Warning: YOLO approves tool actions for both roles without permission questions. "
                 "User questions still require an answer.")
 
 

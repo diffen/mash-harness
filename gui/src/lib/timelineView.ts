@@ -145,12 +145,14 @@ const SETUP_NOTE_PREFIXES = [
   "Accepted reviews:",
   "Saved conversation:",
   "Saved chat:",
-  "Warning: Yolo",
+  "Warning: YOLO",
+  "Warning: Yolo", // Earlier saved timelines.
   "Permission prompts:",
   "Role settings",
 ];
 
 const PLUMBING_NOTE_PREFIXES = [
+  "Warning: YOLO approves",
   "Warning: Yolo approves",
   "Permission prompts: on",
 ];
@@ -455,10 +457,13 @@ const LEGACY_GUI_TERMINAL_ONLY = [
   " Also applies to new conversations in this workspace during this mash session.",
   "These role settings also apply to new conversations in this workspace during this mash session.",
   "Role settings apply to new tasks in this mash process. Personal configuration did not change.",
+  "Role settings apply to new conversations in this mash process. Personal configuration did not change.",
   " If you restart mash, use /resume first.",
   "Enter a new task.",
+  "Enter text to start a new conversation.",
   "Enter a new task, or use /reopen TEXT to continue this conversation.",
   "Enter a new task, use /reopen TEXT to continue this conversation, or use /chat to chat with the implementer.",
+  "Enter a new request, use /reopen TEXT to continue this conversation, or use /chat to chat with the implementer.",
   ", or use /chat to chat with the implementer",
   "Enter the next message.",
 ];

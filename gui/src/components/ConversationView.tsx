@@ -95,9 +95,9 @@ function useCommand(id: string) {
   return [command, pending] as const;
 }
 
-// The task text in the header. A long task shows only 3 lines. Then a
+// The header shows up to 3 lines of the original request. Then a
 // button shows the full text, and a second button shows only 3 lines again.
-// Both forms keep the line breaks that the user typed. Thus a task with many
+// Both forms keep the line breaks that the user typed. Thus a request with many
 // short lines also gets the button.
 function TaskTitle({ task: fullTask, workspace, ref, name }: {
   name?: string | null;
@@ -1206,7 +1206,7 @@ export function ConversationView({ id }: { id: string }) {
   ]);
 
   if (!view) {
-    return <div className="flex h-full items-center justify-center text-muted">{summaryFromList ? "Loading the task..." : "The task does not exist."}</div>;
+    return <div className="flex h-full items-center justify-center text-muted">{summaryFromList ? "Loading the conversation..." : "The conversation does not exist."}</div>;
   }
 
   const { summary } = view;
@@ -1252,7 +1252,7 @@ export function ConversationView({ id }: { id: string }) {
               return choice && <RoleChip key={role} role={role} choice={choice} editable={editable} onEdit={() => setEditRole(role)} />;
             })}
             <span className="mx-1 h-4 w-px bg-line" aria-hidden />
-            <Toggle checked={summary.yolo} label={summary.yolo ? "Yolo · automatic approval" : "Yolo"} disabled={!summary.incomplete || worker.busy || pending} onChange={(v) => command("yolo", { enabled: v })} />
+            <Toggle checked={summary.yolo} label={summary.yolo ? "YOLO · automatic approval" : "YOLO"} disabled={!summary.incomplete || worker.busy || pending} onChange={(v) => command("yolo", { enabled: v })} />
             <span className="mx-1 h-4 w-px bg-line" aria-hidden />
             {chat ? (
               <span className="role-reviewer">

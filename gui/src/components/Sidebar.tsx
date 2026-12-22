@@ -142,7 +142,7 @@ function TaskRow({
       <div className={"shrink-0 pr-1 group-focus-within:opacity-100 group-hover:opacity-100 " + (menu ? "opacity-100" : "opacity-0")}>
         <IconButton
           ref={trigger}
-          label="Task actions"
+          label="Conversation actions"
           className="h-6 w-6"
           aria-expanded={!!menu}
           aria-controls={menu ? menuId : undefined}
@@ -173,7 +173,7 @@ function TaskRow({
           </button>
           <button
             className={menuItem}
-            title={hidden ? "Show this task in the list again." : "Remove this task from the list. The saved task does not change."}
+            title={hidden ? `Show this ${kind} in the list again.` : `Remove this ${kind} from the list. The saved ${kind} does not change.`}
             onMouseDown={(e) => e.preventDefault()}
             onClick={() => {
               setMenu(null);
@@ -223,7 +223,7 @@ function DraftRow({ id, project, current, focusProjectRow }: { id: string; proje
   const files = draft?.attachments?.length ? `${draft.attachments.length} attached ${draft.attachments.length === 1 ? "file" : "files"}` : null;
   const body = hasText
     ? [(draft?.task ?? "").slice(0, 500), files].filter(Boolean).join("\n")
-    : ["No task text.", files, ...draftSettings(draft)].filter(Boolean).join("\n");
+    : ["No text.", files, ...draftSettings(draft)].filter(Boolean).join("\n");
   const tooltip = `${body}\nDraft. Not started.${status ? `\n${status}` : ""}`;
   return (
     <li
@@ -281,7 +281,7 @@ function DraftRow({ id, project, current, focusProjectRow }: { id: string; proje
         <div id={menuId} className={"absolute right-1 z-20 w-36 rounded-lg border border-line bg-panel p-1 shadow-lg " + (menu === "above" ? "bottom-full" : "top-full")}>
           <button
             className={menuItem + " text-block"}
-            title={starting ? "Mash is starting this task." : "Remove this draft. You can undo this."}
+            title={starting ? "Mash is starting this conversation." : "Remove this draft. You can undo this."}
             disabled={starting}
             onMouseDown={(e) => e.preventDefault()}
             onClick={(e) => {
@@ -340,10 +340,10 @@ function ProjectGroup({ project, onDelete, drag }: { project: Project; onDelete:
   const [menu, setMenu] = useState(false);
   const newTaskHere = selection?.project === project.path && !selection.conversation && selection.view !== "search";
   const searchHere = selection?.project === project.path && selection.view === "search";
-  // The open form has a draft row when its draft has task text.
+  // The open form has a draft row when its draft has text.
   const formHasRow = newTaskHere && draftRows.some(([id]) => id === selection?.draft);
   // A warning that no draft row shows: the project is collapsed, the draft of
-  // the open form has no task text, or the draft is discarded and the discard
+  // the open form has no text, or the draft is discarded and the discard
   // is not saved.
   const rowIds = new Set(draftRows.map(([id]) => id));
   const state = { drafts, unsavedDrafts, starts };
@@ -358,6 +358,7 @@ function ProjectGroup({ project, onDelete, drag }: { project: Project; onDelete:
     if (warning === "Discard not saved") projectWarning = warning;
   }
   const draftCount = draftRows.length;
+  const draftLabelText = draftCount === 1 ? "This project has a draft." : `This project has ${draftCount} drafts.`;
   const hiddenIds = project.hidden ?? [];
   const favoriteIds = project.favorites ?? [];
   const { tasks, hiddenCount, showingHidden, favoriteCount, showingFavorites } = sidebarTasks(
@@ -367,18 +368,19 @@ function ProjectGroup({ project, onDelete, drag }: { project: Project; onDelete:
     favoriteIds,
     showFavorites,
   );
-  // When the user shows the hidden tasks, all tasks are in the list. Then no
-  // hidden task is after the first rows and out of view.
+  // Show every row when the user asks to see hidden conversations.
   const shown = showAll || showingHidden ? tasks : tasks.slice(0, TASK_ROW_LIMIT);
-  // A collapsed project tells the user that one of its tasks waits for an answer.
-  // Hidden tasks count too: a hidden task can wait for the user.
+  // Count hidden conversations too when a collapsed project needs an answer.
   const waitingCount = useStore((s) =>
     open ? 0 : (s.conversations[project.path] ?? []).filter((c) => conversationState(c, s.workers[c.id]) === "waiting").length,
   );
-  // A collapsed project has the highlight when the open task, draft, or search is in it.
+  const waitingLabel = waitingCount === 1
+    ? "One conversation in this project needs your input."
+    : `${waitingCount} conversations in this project need your input.`;
+  // Highlight the collapsed project that contains the current selection.
   const highlight = open ? (newTaskHere && !formHasRow) || searchHere : selection?.project === project.path;
 
-  // When no hidden task remains, a task that the user hides later is not shown.
+  // Reset the filter so that the next conversation the user hides stays hidden.
   useEffect(() => {
     if (hiddenCount === 0 && showHidden) setShowHidden(project.path, false);
   }, [hiddenCount, showHidden, project.path, setShowHidden]);
@@ -389,7 +391,7 @@ function ProjectGroup({ project, onDelete, drag }: { project: Project; onDelete:
     if (favoriteCount === 0 && showFavorites) setShowFavorites(project.path, false);
   }, [favoriteCount, showFavorites, project.path, setShowFavorites]);
 
-  // An open task stays open when the user hides it, so that its view and an
+  // An open conversation stays open when the user hides it, so that its view and an
   // unsent draft do not change. Only its sidebar row goes.
   const hideTask = async (task: Summary, hide: boolean) => {
     try {
@@ -463,9 +465,9 @@ function ProjectGroup({ project, onDelete, drag }: { project: Project; onDelete:
             !open && draftCount > 0 && (
               <span
                 className="shrink-0 text-muted"
-                title={draftCount === 1 ? "This project has a draft task." : `This project has ${draftCount} draft tasks.`}
+                title={draftLabelText}
                 role="img"
-                aria-label={draftCount === 1 ? "This project has a draft task." : `This project has ${draftCount} draft tasks.`}
+                aria-label={draftLabelText}
               >
                 <SquarePen size={13} />
               </span>
@@ -479,9 +481,9 @@ function ProjectGroup({ project, onDelete, drag }: { project: Project; onDelete:
           {waitingCount > 0 && (
             <span
               className="flex w-3 shrink-0 justify-center"
-              title={waitingCount === 1 ? "A task in this project waits for you." : `${waitingCount} tasks in this project wait for you.`}
+              title={waitingLabel}
               role="img"
-              aria-label={waitingCount === 1 ? "A task in this project waits for you." : `${waitingCount} tasks in this project wait for you.`}
+              aria-label={waitingLabel}
             >
               <span className="pulse-wait h-2 w-2 rounded-full bg-wait" />
             </span>
@@ -494,7 +496,7 @@ function ProjectGroup({ project, onDelete, drag }: { project: Project; onDelete:
           <IconButton label={`Search conversations in ${project.name}`} className="h-6 w-6" onClick={() => select(searchTasksSelection(project.path))}>
             <Search size={14} />
           </IconButton>
-          <IconButton label={`New task in ${project.name}`} className="h-6 w-6" onClick={() => select(newTaskSelection(project.path))}>
+          <IconButton label={`New conversation in ${project.name}`} className="h-6 w-6" onClick={() => select(newTaskSelection(project.path))}>
             <Plus size={15} />
           </IconButton>
         </div>
@@ -539,7 +541,7 @@ function ProjectGroup({ project, onDelete, drag }: { project: Project; onDelete:
             <button
               className={menuItem}
               disabled={hiddenCount === 0}
-              title={hiddenCount === 0 ? "This project has no hidden tasks." : undefined}
+              title={hiddenCount === 0 ? "This project has no hidden conversations." : undefined}
               onClick={() => {
                 setMenu(false);
                 setShowHidden(project.path, !showingHidden);
@@ -547,7 +549,7 @@ function ProjectGroup({ project, onDelete, drag }: { project: Project; onDelete:
               }}
             >
               {showingHidden ? <EyeOff size={14} /> : <Eye size={14} />}
-              {showingHidden ? "Stop showing hidden tasks" : hiddenCount ? `Show hidden tasks (${hiddenCount})` : "Show hidden tasks"}
+              {showingHidden ? "Stop showing hidden conversations" : hiddenCount ? `Show hidden conversations (${hiddenCount})` : "Show hidden conversations"}
             </button>
             <button
               className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[13px] text-block hover:bg-sunk"
@@ -558,7 +560,7 @@ function ProjectGroup({ project, onDelete, drag }: { project: Project; onDelete:
             >
               <Trash2 size={14} /> Remove from list
             </button>
-            <p className="px-2 pb-1 text-[11px] text-faint">Files and saved tasks do not change.</p>
+            <p className="px-2 pb-1 text-[11px] text-faint">Files and saved conversations do not change.</p>
           </div>
         )}
       </div>
@@ -575,13 +577,13 @@ function ProjectGroup({ project, onDelete, drag }: { project: Project; onDelete:
               </button>
             </li>
           )}
-          {/* Draft rows do not count for the row limit, and hidden tasks do not hide them. */}
+          {/* Draft rows do not count for the row limit, and hidden conversations do not hide them. */}
           {draftRows.map(([id]) => (
             <DraftRow key={id} id={id} project={project} current={newTaskHere && selection?.draft === id} focusProjectRow={() => projectRow.current?.focus()} />
           ))}
-          {conversations.length === 0 && draftCount === 0 && <li className="py-1 pl-8 text-[12px] text-faint">No tasks yet</li>}
+          {conversations.length === 0 && draftCount === 0 && <li className="py-1 pl-8 text-[12px] text-faint">No conversations yet</li>}
           {conversations.length > 0 && tasks.length === 0 && (
-            <li className="py-1 pl-8 text-[12px] text-faint">{showingFavorites ? "All favorite tasks are hidden" : "All tasks are hidden"}</li>
+            <li className="py-1 pl-8 text-[12px] text-faint">{showingFavorites ? "All favorites are hidden" : "All conversations are hidden"}</li>
           )}
           {shown.map((c) => (
             <TaskRow
@@ -598,7 +600,7 @@ function ProjectGroup({ project, onDelete, drag }: { project: Project; onDelete:
           {tasks.length > TASK_ROW_LIMIT && !showingHidden && (
             <li>
               <button className="py-1 pl-8 text-[12px] text-muted hover:text-ink" onClick={() => setShowAll(!showAll)}>
-                {showAll ? "Show fewer" : showingFavorites ? `Show all ${tasks.length} favorites` : `Show all ${tasks.length} tasks`}
+                {showAll ? "Show fewer" : showingFavorites ? `Show all ${tasks.length} favorites` : `Show all ${tasks.length} conversations`}
               </button>
             </li>
           )}
@@ -750,7 +752,7 @@ export function Sidebar({ onPreferences, onProviders, onLogs }: { onPreferences:
 
   const currentProject = selection?.project ?? ordered[0]?.path;
 
-  // New task always opens a blank form. The sidebar shows the drafts.
+  // New conversation always opens a blank form. The sidebar shows the drafts.
   const newTask = () => {
     if (currentProject) select(newTaskSelection(currentProject));
     else add();
@@ -779,7 +781,7 @@ export function Sidebar({ onPreferences, onProviders, onLogs }: { onPreferences:
         <IconButton label="Open sidebar (Command-B)" onClick={() => setOpen(true)}>
           <PanelLeftOpen size={17} />
         </IconButton>
-        <IconButton label="New task" onClick={newTask}>
+        <IconButton label="New conversation" onClick={newTask}>
           <SquarePen size={17} />
         </IconButton>
         <IconButton label={`Search conversations (${SEARCH_SHORTCUT})`} onClick={searchTasks} disabled={!currentProject}>
@@ -813,7 +815,7 @@ export function Sidebar({ onPreferences, onProviders, onLogs }: { onPreferences:
           onClick={newTask}
           className="flex w-full items-center gap-2.5 rounded-lg px-2 py-2 text-left text-[13px] font-medium hover:bg-side-hover"
         >
-          <SquarePen size={16} className="text-muted" /> New task
+          <SquarePen size={16} className="text-muted" /> New conversation
         </button>
         <button
           onClick={searchTasks}
@@ -837,7 +839,7 @@ export function Sidebar({ onPreferences, onProviders, onLogs }: { onPreferences:
       </div>
 
       {/* The top padding keeps the drop line above the first project in view. */}
-      <nav ref={nav} className="min-h-0 flex-1 overflow-y-auto px-2 pb-4 pt-0.5" aria-label="Projects and tasks">
+      <nav ref={nav} className="min-h-0 flex-1 overflow-y-auto px-2 pb-4 pt-0.5" aria-label="Projects and conversations">
         {typing && (
           <form
             className="mb-2 flex flex-col gap-2 rounded-lg bg-panel p-2"
@@ -871,7 +873,7 @@ export function Sidebar({ onPreferences, onProviders, onLogs }: { onPreferences:
         )}
         {projects.length === 0 && !typing && (
           <button onClick={add} className="w-full rounded-lg px-2 py-2 text-left text-[13px] text-muted hover:bg-side-hover">
-            Add a project folder. Each task runs in one folder.
+            Add a project folder. Each conversation uses one folder.
           </button>
         )}
         {ordered.map((p, index) => {

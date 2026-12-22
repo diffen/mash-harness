@@ -16,7 +16,7 @@ from .gui_worker import JOURNAL, gui_providers
 from .task_search import ALL_SOURCES
 from .state import Conversation, list_conversations
 
-PREFS = "roles max_reviews yolo task_output_mode search_sources search_include_hidden"
+PREFS = "default_mode chat_agent chat_yolo roles max_reviews yolo task_output_mode search_sources search_include_hidden"
 SOURCES = [s for s in ALL_SOURCES if s != "reasoning"]
 READS = dict(home="", get="id cursor", log="id number role offset", chat="id number role offset",
              tool="id ref offset", files="query", preview="ref", search="query sources include_hidden",
@@ -492,9 +492,12 @@ class Phone:
             return self.project(q, path, roots)
         if op in ("start", "preferences"):
             settings = fields(q["settings"], PREFS if op == "preferences" else "roles yolo max_reviews")
-            if op == "preferences" and settings["yolo"] and not verified:
+            if op == "preferences" and (settings.get("yolo") or settings.get("chat_yolo")) and not verified:
                 return {"verify": True}
-            self.roles(settings, path)
+            if op == "start" or "roles" in settings:
+                self.roles(settings, path)
+            if "chat_agent" in settings:
+                self.choice(settings["chat_agent"], path)
             check_root(project)
             if op == "start":
                 require(isinstance(q["text"], str))

@@ -113,15 +113,15 @@ export function attachmentCopies(paths: readonly string[]): string[] {
   return paths.filter((path) => COPY_PATH.test(path));
 }
 
-// The names of the attached files, for a draft or a task without text.
+// The names of the attached files, for a draft or a conversation without text.
 export function attachmentsLabel(paths: readonly string[] | undefined): string {
   if (!paths?.length) return "";
   const first = attachmentName(paths[0]);
   return paths.length === 1 ? `Attached: ${first}` : `Attached: ${first} and ${paths.length - 1} more`;
 }
 
-// The task text for lists and dialogs: the user text without the list of
-// attached files, or the names of the files for a task without text.
+// The original request for lists and dialogs includes the user text without the list of
+// attached files, or the names of the files for a conversation without text.
 export function taskLabel(task: string): string {
   const { body, paths } = splitAttachments(task);
   return body || attachmentsLabel(paths) || task;

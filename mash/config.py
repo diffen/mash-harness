@@ -66,7 +66,7 @@ def read_config(path=None):
             raise ValueError("Conversation limits must be integers.")
         positive(value)
     if data.get("permissions", {}).get("mode", "relay") != "relay":
-        raise ValueError("Configuration cannot enable yolo. Use --yolo or /yolo.")
+        raise ValueError("Configuration cannot enable YOLO. Use --yolo or /yolo.")
     return data
 
 

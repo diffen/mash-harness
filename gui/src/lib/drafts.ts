@@ -1,21 +1,24 @@
-// New task drafts. A project can have many drafts. Drafts are only a GUI
+// New conversation drafts. A project can have many drafts. Drafts are only a GUI
 // setting. The CLI does not use them. No runtime imports except other lib
 // files, so `npm test` can run it in Node.
 
 import { attachmentsLabel, readAttachments } from "./attachments.ts";
-import type { Defaults, Role, RoleChoice, Roles } from "./types";
+import type { ConversationMode, Defaults, Role, RoleChoice, Roles } from "./types";
 
 const ROLE_NAMES: readonly Role[] = ["implementer", "reviewer"];
 export const DRAFTS_KEY = "mash.drafts";
 const VERSION = 2;
 
-// A draft keeps only the values that the user changed. The other values follow
-// the saved defaults.
+// A draft keeps its mode and the values that the user changed.
+// The other values follow the saved defaults.
 export interface Draft {
   project: string; // The project path.
   task?: string; // Absent when empty.
   attachments?: string[]; // Absolute paths of the attached files. Absent when empty.
-  roles?: Partial<Roles>; // Only the roles that the user changed. A reviewer of null: no reviewer (a chat).
+  mode?: ConversationMode;
+  chat_agent?: RoleChoice;
+  chat_yolo?: boolean;
+  roles?: Partial<Roles>; // Task choices. Older drafts used reviewer: null for chat.
   max_reviews?: number;
   yolo?: boolean;
   debug?: boolean;
@@ -37,7 +40,7 @@ export function newDraftId(now: () => number = Date.now, random: () => number = 
 
 // The open view. With `conversation: null` and `view: "search"`, the search
 // screen is open for `project`. Otherwise, with `conversation: null`, the new
-// task form is open for the draft `draft`. The draft exists only after the
+// conversation form is open for the draft `draft`. The draft exists only after the
 // first change in the form.
 export type Selection =
   | { project: string; conversation: string; draft?: undefined; view?: undefined }
@@ -45,7 +48,7 @@ export type Selection =
   | { project: string; conversation: null; view: "search"; draft?: undefined }
   | null;
 
-// A blank new task form in a project.
+// A blank new conversation form in a project.
 export function newTaskSelection(project: string, id: string = newDraftId()): Selection {
   return { project, conversation: null, draft: id };
 }
@@ -92,19 +95,37 @@ export interface FormValues {
 
 const EMPTY_ROLE: RoleChoice = { provider: null, model: null, effort: null };
 
-// The values that the form shows: the saved defaults, then the overrides.
-export function formValues(defaults: Defaults | null | undefined, draft: Draft | undefined): FormValues {
-  const roles: Roles = {
-    implementer: draft?.roles?.implementer ?? defaults?.roles?.implementer ?? EMPTY_ROLE,
-    // null is a choice (no reviewer). Only undefined follows the defaults.
-    reviewer: draft?.roles?.reviewer !== undefined ? draft.roles.reviewer : defaults?.roles && defaults.roles.reviewer !== undefined ? defaults.roles.reviewer : EMPTY_ROLE,
+// Before mode tabs, a draft used the reviewer to select the mode. Move the
+// old single-agent choices to Chat before a mode switch can hide them.
+function draftWithMode(defaults: Defaults | null | undefined, draft: Draft): Draft {
+  if (draft.mode) return draft;
+  const reviewer = draft.roles?.reviewer === undefined ? defaults?.roles.reviewer : draft.roles.reviewer;
+  const mode = reviewer === null ? "chat" : "task";
+  if (mode === "task") return { ...draft, mode };
+  const { roles, yolo, ...rest } = draft;
+  return {
+    ...rest, mode,
+    ...(roles?.implementer && { chat_agent: roles.implementer }),
+    ...(yolo !== undefined && { chat_yolo: yolo }),
   };
+}
+
+// Only the active mode supplies settings to conversation.start.
+export function formValues(defaults: Defaults | null | undefined, saved: Draft | undefined): FormValues {
+  const draft = saved && draftWithMode(defaults, saved);
+  const chat = (draft?.mode ?? defaults?.default_mode) === "chat";
+  const roles: Roles = chat
+    ? { implementer: draft?.chat_agent ?? defaults?.chat_agent ?? EMPTY_ROLE, reviewer: null }
+    : {
+        implementer: draft?.roles?.implementer ?? defaults?.roles.implementer ?? EMPTY_ROLE,
+        reviewer: draft?.roles?.reviewer ?? defaults?.roles.reviewer ?? EMPTY_ROLE,
+      };
   return {
     task: draft?.task ?? "",
     attachments: draft?.attachments ?? [],
     roles,
     max_reviews: draft?.max_reviews ?? defaults?.max_reviews ?? 7,
-    yolo: draft?.yolo ?? defaults?.yolo ?? false,
+    yolo: chat ? draft?.chat_yolo ?? defaults?.chat_yolo ?? false : draft?.yolo ?? defaults?.yolo ?? false,
     debug: draft?.debug ?? false,
   };
 }
@@ -127,34 +148,8 @@ export function isChat(values: Pick<FormValues, "roles">): boolean {
   return values.roles.reviewer === null;
 }
 
-// The reviewer that the user removed with the X button of the form.
-// `fromDraft` is true when the draft had changed the reviewer, and false when
-// the reviewer came from the defaults.
-export interface RemovedReviewer {
-  choice: RoleChoice;
-  fromDraft: boolean;
-}
-
-// The record of the reviewer that the user removes now from the form.
-export function recordRemovedReviewer(draft: Draft | undefined, shown: RoleChoice): RemovedReviewer {
-  return { choice: shown, fromDraft: !!draft?.roles?.reviewer };
-}
-
-// The draft reviewer value for "Add reviewer" in the form. undefined means
-// "follow the defaults". A reviewer that the draft changed comes back as a
-// changed value. A reviewer from the defaults follows the defaults again. The
-// record of the removed reviewer applies only while the draft still has no
-// reviewer: after a discard or a different change, the form uses the default
-// reviewer, or else an empty choice.
-export function addedReviewer(defaults: Defaults | null | undefined, draft: Draft | undefined, removed: RemovedReviewer | null): RoleChoice | undefined {
-  const current = draft?.roles?.reviewer === null ? removed : null;
-  if (current?.fromDraft) return current.choice;
-  if (defaults?.roles?.reviewer) return undefined;
-  return current?.choice ?? EMPTY_ROLE;
-}
-
 // True when the form values can start a task or a chat. A chat has no review
-// limit. Attached files without text are also a task.
+// limit. Attached files are sufficient without text.
 export function canStart(values: FormValues): boolean {
   const reviewer = values.roles.reviewer;
   return (!!values.task.trim() || values.attachments.length > 0)
@@ -165,8 +160,18 @@ export function canStart(values: FormValues): boolean {
 // Apply a change. A new draft gets `project` and `now` as its creation time.
 // Remove the empty fields and an invalid review limit. Return undefined when no
 // form value stays.
-export function editDraft(draft: Draft | undefined, patch: DraftPatch, now: string, project: string): Draft | undefined {
-  const next: Draft = { ...draft, project: draft?.project ?? project, created_at: draft?.created_at ?? now, updated_at: now };
+export function editDraft(saved: Draft | undefined, patch: DraftPatch, now: string, project: string, defaults: Defaults | null): Draft | undefined {
+  const draft = saved && draftWithMode(defaults, saved);
+  const defaultMode = defaults?.default_mode ?? "task";
+  const next: Draft = {
+    ...draft,
+    mode: patch.mode ?? draft?.mode ?? defaultMode,
+    project: draft?.project ?? project,
+    created_at: draft?.created_at ?? now,
+    updated_at: now,
+  };
+  if (patch.chat_agent) next.chat_agent = patch.chat_agent;
+  if ("chat_yolo" in patch) next.chat_yolo = patch.chat_yolo;
   if ("task" in patch) next.task = patch.task;
   if ("attachments" in patch) next.attachments = patch.attachments;
   if (patch.roles) next.roles = { ...draft?.roles, ...patch.roles };
@@ -181,19 +186,20 @@ export function editDraft(draft: Draft | undefined, patch: DraftPatch, now: stri
   }
   // The same rule as parseDrafts, so that a reload shows the same value.
   if (!isReviewLimit(next.max_reviews)) delete next.max_reviews;
-  for (const key of ["yolo", "debug"] as const) if (next[key] === undefined) delete next[key];
-  return isBlank(next) ? undefined : next;
+  for (const key of ["yolo", "chat_yolo", "debug"] as const) if (next[key] === undefined) delete next[key];
+  return isBlank(next, defaultMode) ? undefined : next;
 }
 
-// True when the draft has task text that can start a task.
+// True when the draft has text other than spaces.
 export function hasTaskText(draft: Draft | undefined): boolean {
   return !!draft?.task?.trim();
 }
 
-// True when the draft has no value. Then the form does not show "Discard draft".
-export function isBlank(draft: Draft | undefined): boolean {
+// On edit, the default mode alone is not a change. On reload, keep saved
+// mode choices even if the user has since changed the default.
+export function isBlank(draft: Draft | undefined, defaultMode?: ConversationMode): boolean {
   if (!draft) return true;
-  return Object.keys(draft).every((key) => META_KEYS.has(key));
+  return Object.keys(draft).every((key) => META_KEYS.has(key) || (key === "mode" && draft.mode === defaultMode));
 }
 
 // The drafts of a project that the sidebar shows, newest first. Each draft
@@ -207,7 +213,8 @@ export function projectDrafts(drafts: Drafts, project: string): [string, Draft][
 
 // The name of a draft in the sidebar and in messages.
 export function draftLabel(draft: Draft | undefined): string {
-  return draftTitle(draft?.task) || attachmentsLabel(draft?.attachments) || "No task text";
+  const empty = draft?.mode === "chat" ? "Chat" : draft?.mode === "task" ? "Task" : "No text";
+  return draftTitle(draft?.task) || attachmentsLabel(draft?.attachments) || empty;
 }
 
 function choiceText(choice: RoleChoice): string {
@@ -217,13 +224,16 @@ function choiceText(choice: RoleChoice): string {
 // The settings that the draft changed, for the tooltip of its row.
 export function draftSettings(draft: Draft | undefined): string[] {
   const out: string[] = [];
+  if (draft?.mode) out.push(draft.mode === "chat" ? "Chat" : "Task");
+  if (draft?.chat_agent) out.push(`Chat agent: ${choiceText(draft.chat_agent)}`);
+  if (draft?.chat_yolo !== undefined) out.push(`Chat YOLO: ${draft.chat_yolo ? "on" : "off"}`);
   for (const role of ROLE_NAMES) {
     const choice = draft?.roles?.[role];
     if (choice) out.push(`${role === "implementer" ? "Implementer" : "Reviewer"}: ${choiceText(choice)}`);
     else if (choice === null) out.push("No reviewer (chat)");
   }
   if (draft?.max_reviews !== undefined) out.push(`Review limit: ${draft.max_reviews}`);
-  if (draft?.yolo !== undefined) out.push(`Yolo: ${draft.yolo ? "on" : "off"}`);
+  if (draft?.yolo !== undefined) out.push(`${draft.mode ? "Task YOLO" : "YOLO"}: ${draft.yolo ? "on" : "off"}`);
   if (draft?.debug !== undefined) out.push(`Debug display: ${draft.debug ? "on" : "off"}`);
   return out;
 }
@@ -254,6 +264,9 @@ function readDraft(value: unknown, project: unknown): Draft | undefined {
   const v = value as Record<string, unknown>;
   const updated = typeof v.updated_at === "string" ? v.updated_at : "";
   const draft: Draft = { project, created_at: typeof v.created_at === "string" ? v.created_at : updated, updated_at: updated };
+  if (v.mode === "chat" || v.mode === "task") draft.mode = v.mode;
+  if (isRoleChoice(v.chat_agent)) draft.chat_agent = v.chat_agent;
+  if (typeof v.chat_yolo === "boolean") draft.chat_yolo = v.chat_yolo;
   if (typeof v.task === "string" && v.task) draft.task = v.task;
   const attachments = readAttachments(v.attachments);
   if (attachments.length) draft.attachments = attachments;
@@ -359,9 +372,9 @@ export interface StartCandidate {
   created_at: string;
 }
 
-// After an unknown start result: the tasks in that project with the same
-// trimmed task text, created at or after the start request, newest first. A
-// match is only a help to find the task. It does not prove that the draft
+// After an unknown start result: the conversations in that project with the same
+// trimmed request, created at or after the start request, newest first. A
+// match is only a help to find the conversation. It does not prove that the draft
 // started, so no caller removes a draft because of a match.
 export function findPossibleStarts<T extends StartCandidate>(conversations: readonly T[], project: string, task: string, requestedAt: string): T[] {
   const text = task.trim();

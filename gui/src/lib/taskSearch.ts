@@ -13,7 +13,7 @@ export interface SearchSourceMeta {
 export const SEARCH_SOURCES: readonly SearchSourceMeta[] = [
   {
     id: "task",
-    label: "Name and task description",
+    label: "Name and original request",
     description: "Conversation name, initial task text or first chat message.",
     defaultChecked: true,
   },

@@ -229,7 +229,8 @@ def extract_segments(conversation, sources: set[str]) -> list[Segment]:
     if "task" in sources and (name := conversation.name_fields()["name"]):
         segments.append(Segment(source="name", label="Conversation name", text=_compact(name)))
     if "task" in sources and task_text:
-        segments.append(Segment(source="task", label="Task description", text=task_text))
+        label = "First chat message" if conversation.chat_origin else "Task description"
+        segments.append(Segment(source="task", label=label, text=task_text))
 
     chat_records = None
     if ("follow_ups" in sources or "agent_responses" in sources) and d.get("chat_turns"):

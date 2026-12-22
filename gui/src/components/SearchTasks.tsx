@@ -93,7 +93,7 @@ function ResultCard({
   const { summary } = hit;
   const status = stateText(summary, worker);
   const label = taskLabel(summary.task);
-  const title = summary.name || draftTitle(label) || label.trim() || "(Untitled task)";
+  const title = summary.name || draftTitle(label) || label.trim() || "(Untitled conversation)";
   const updated = formatUpdated(summary.updated_at);
   const shownHits = hit.matches.reduce((acc, m) => acc + m.count, 0);
   const extraMatches = Math.max(0, hit.total_matches - shownHits);
@@ -370,7 +370,7 @@ export function SearchTasks({ project }: { project: Project }) {
                 checked={prefs.includeHidden}
                 onChange={(e) => setSearchPrefs(project.path, { includeHidden: e.target.checked })}
               />
-              <span>{hiddenCount > 0 ? `Include hidden tasks (${hiddenCount})` : "Include hidden tasks"}</span>
+              <span>{hiddenCount > 0 ? `Include hidden conversations (${hiddenCount})` : "Include hidden conversations"}</span>
             </label>
             <span className="text-[12px] text-faint">All words must match. Use quotes for an exact phrase.</span>
           </div>
@@ -383,10 +383,10 @@ export function SearchTasks({ project }: { project: Project }) {
         ) : !trimmedQuery ? (
           <div className="flex flex-col gap-1 text-[13px] text-muted">
             {conversations.length === 0 ? (
-              <p>This project has no saved tasks yet.</p>
+              <p>This project has no saved conversations yet.</p>
             ) : (
               <p>
-                Enter one or more words to search {conversations.length} {conversations.length === 1 ? "task" : "tasks"} in {project.name}.
+                Enter one or more words to search {conversations.length} {conversations.length === 1 ? "conversation" : "conversations"} in {project.name}.
               </p>
             )}
             <p className="text-[12px] text-faint">
@@ -401,11 +401,11 @@ export function SearchTasks({ project }: { project: Project }) {
                   ? "Searching..."
                   : response
                     ? response.truncated
-                      ? `Showing top ${response.results.length} of ${response.total_results} matching tasks (searched ${response.total_conversations})`
-                      : `${response.total_results} matching ${response.total_results === 1 ? "task" : "tasks"} (searched ${response.total_conversations})`
+                      ? `Showing top ${response.results.length} of ${response.total_results} matching conversations (searched ${response.total_conversations})`
+                      : `${response.total_results} matching ${response.total_results === 1 ? "conversation" : "conversations"} (searched ${response.total_conversations})`
                     : ""}
                 {response && response.hidden_excluded > 0
-                  ? ` · ${response.hidden_excluded} hidden ${response.hidden_excluded === 1 ? "task" : "tasks"} excluded`
+                  ? ` · ${response.hidden_excluded} hidden ${response.hidden_excluded === 1 ? "conversation" : "conversations"} excluded`
                   : ""}
                 {loading && response ? " · Searching..." : ""}
               </span>
@@ -413,7 +413,7 @@ export function SearchTasks({ project }: { project: Project }) {
 
             {response && response.results.length === 0 && !loading && (
               <div className="flex flex-col gap-2 rounded-lg border border-line bg-panel p-5 text-[13px] text-muted">
-                <p>No tasks matched &ldquo;{trimmedQuery}&rdquo;.</p>
+                <p>No conversations matched &ldquo;{trimmedQuery}&rdquo;.</p>
                 <div className="flex flex-wrap items-center gap-3 text-[12px] text-faint">
                   {response.hidden_excluded > 0 && (
                     <button
@@ -421,7 +421,7 @@ export function SearchTasks({ project }: { project: Project }) {
                       className="text-impl hover:underline"
                       onClick={() => setSearchPrefs(project.path, { includeHidden: true })}
                     >
-                      Include {response.hidden_excluded} hidden {response.hidden_excluded === 1 ? "task" : "tasks"}
+                      Include {response.hidden_excluded} hidden {response.hidden_excluded === 1 ? "conversation" : "conversations"}
                     </button>
                   )}
                   {!isAllSources && (

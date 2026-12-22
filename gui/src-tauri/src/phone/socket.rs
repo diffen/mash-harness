@@ -475,7 +475,7 @@ pub(super) async fn serve(
     )?;
     let hello = rpc(&s.app, generation, "hello", Value::Null).await?;
     ensure(
-        hello["protocol"] == 10
+        hello["protocol"] == 11
             && hello["features"]["phone_projects"] == true
             && hello["state_dir"] == s.binding["state"],
         "Backend changed.",

@@ -1,12 +1,12 @@
 import { RenameButton } from "./RenameDialog";
 import { useEffect, useRef, useState } from "react";
-import { MessageSquare, Play, TriangleAlert } from "lucide-react";
+import { CircleCheck, MessageSquare, Play, TriangleAlert, Users } from "lucide-react";
 import { useStore } from "../store";
-import { addedReviewer, canStart, recordRemovedReviewer, clip, draftTitle, formValues, isBlank, isChat, reviewLimitFromInput, timeOf, type DraftPatch, type RemovedReviewer } from "../lib/drafts";
+import { canStart, clip, draftTitle, formValues, isBlank, isChat, reviewLimitFromInput, timeOf, type DraftPatch } from "../lib/drafts";
 import { ROLES, type Project, type RoleChoice, type Summary } from "../lib/types";
 import { taskLabel } from "../lib/attachments";
 import { focusIfLost, focusSoon } from "../focus";
-import { AddRole, RolePicker } from "./RolePicker";
+import { RolePicker } from "./RolePicker";
 import { TaskDescription, type TaskDescriptionHandle } from "./TaskDescription";
 import { UsageSummary } from "./UsageSummary";
 import { Button, Field, Toggle, roleName } from "./ui";
@@ -58,10 +58,15 @@ function PossibleMatch({ summary, onOpen }: { summary: Summary; onOpen: () => vo
         "{clip(draftTitle(taskLabel(summary.task)), 60)}" · {roles} · {summary.max_reviews === null ? "chat" : `review limit ${summary.max_reviews}`} · {time}
       </span>
       <RenameButton summary={summary} />
-      <Button onClick={onOpen}>Open task</Button>
+      <Button onClick={onOpen}>Open conversation</Button>
     </li>
   );
 }
+
+const MODES = [
+  { mode: "chat", title: "Chat", description: "with 1 agent", Icon: MessageSquare },
+  { mode: "task", title: "Task", description: "1 implementer/1 reviewer", Icon: Users },
+] as const;
 
 // The form of one draft. `draftId` can name a draft that does not exist yet:
 // the first change creates it.
@@ -77,12 +82,7 @@ export function NewTask({ project, draftId }: { project: Project; draftId: strin
   const discardDraft = useStore((s) => s.discardDraft);
   const startTask = useStore((s) => s.startTask);
   const text = useRef<TaskDescriptionHandle>(null);
-  const addReviewerButton = useRef<HTMLButtonElement>(null);
-  const reviewerProvider = useRef<HTMLSelectElement>(null);
-  // The reviewer that the user removed in this form. "Add reviewer" puts it
-  // back while the draft still has no reviewer (see addedReviewer).
-  const [removedReviewer, setRemovedReviewer] = useState<RemovedReviewer | null>(null);
-  // True while mash writes pasted files. The task must not start without them.
+  // True while mash writes pasted files. Wait for these files before starting the conversation.
   const [adding, setAdding] = useState(false);
 
   const values = formValues(defaults, draft);
@@ -93,16 +93,6 @@ export function NewTask({ project, draftId }: { project: Project; draftId: strin
   const ready = canStart(values) && !adding;
   // No reviewer: the conversation is a chat with the implementer only.
   const chat = isChat(values);
-
-  const removeReviewer = () => {
-    if (roles.reviewer) setRemovedReviewer(recordRemovedReviewer(draft, roles.reviewer));
-    update({ roles: { reviewer: null } });
-    focusSoon(() => addReviewerButton.current?.focus());
-  };
-  const addReviewer = () => {
-    update({ roles: { reviewer: addedReviewer(defaults, draft, removedReviewer) } });
-    focusSoon(() => reviewerProvider.current?.focus());
-  };
 
   const discard = (byKeyboard: boolean) => {
     discardDraft(draftId, () => focusIfLost(() => text.current?.focusEnd()), byKeyboard);
@@ -127,11 +117,42 @@ export function NewTask({ project, draftId }: { project: Project; draftId: strin
     <div className="h-full overflow-y-auto">
       <div className="mx-auto flex max-w-[860px] flex-col gap-5 px-8 py-10">
         <header>
-          <h1 className="text-[22px] font-bold leading-tight">{chat ? "New chat" : "New task"} in {project.name}</h1>
+          <h1 className="text-[22px] font-bold leading-tight">New conversation in {project.name}</h1>
           <p className="mt-1 font-mono text-[12px] text-faint">{project.path}</p>
         </header>
 
+        <fieldset disabled={starting} className="grid min-w-0 auto-cols-fr grid-flow-col gap-3">
+          <legend className="sr-only">Conversation mode</legend>
+          {MODES.map(({ mode, title, description, Icon }) => {
+            const selected = mode === (chat ? "chat" : "task");
+            return (
+              <label key={mode} className={starting ? "cursor-wait" : "cursor-pointer"}>
+                <input
+                  className="peer sr-only"
+                  type="radio"
+                  name="conversation-mode"
+                  value={mode}
+                  checked={selected}
+                  onChange={() => update({ mode })}
+                />
+                <span className={`flex h-full items-center gap-3 rounded-lg border px-4 py-3 peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-impl peer-disabled:opacity-50 ${
+                  selected ? "border-impl bg-impl-soft text-impl ring-1 ring-impl" : "border-line bg-panel hover:bg-sunk"
+                }`}>
+                  <Icon size={19} aria-hidden className="shrink-0" />
+                  <span className="flex min-w-0 flex-col wrap-anywhere">
+                    <span className="text-[15px] font-bold">{title}</span>
+                    <span className="text-[13px] text-muted">{description}</span>
+                  </span>
+                  {selected && <CircleCheck size={17} aria-hidden className="ml-auto shrink-0" />}
+                </span>
+              </label>
+            );
+          })}
+        </fieldset>
+
         <TaskDescription
+          label={chat ? "Message" : "Task"}
+          placeholder={chat ? "Write a message. Type @ to find a project file." : undefined}
           ref={text}
           workspace={project.path}
           value={task}
@@ -150,30 +171,17 @@ export function NewTask({ project, draftId }: { project: Project; draftId: strin
         <div className="flex flex-col gap-3">
           {ROLES.map((role) => {
             const choice = roles[role];
-            if (choice === null) {
-              return (
-                <AddRole
-                  key={role}
-                  role={role}
-                  label="Add reviewer"
-                  note="No reviewer. The implementer answers you in a chat. You can also add a reviewer after the start."
-                  disabled={starting}
-                  onAdd={addReviewer}
-                  buttonRef={addReviewerButton}
-                />
-              );
-            }
+            if (choice === null) return null;
             const roleProvider = choice.provider;
             return (
               <RolePicker
-                key={role}
+                key={chat ? "chat" : role}
+                label={chat ? "Agent" : undefined}
                 role={role}
                 value={choice}
                 workspace={project.path}
                 disabled={starting}
-                onChange={(v) => update({ roles: { [role]: v } })}
-                onRemove={role === "reviewer" ? removeReviewer : undefined}
-                providerRef={role === "reviewer" ? reviewerProvider : undefined}
+                onChange={(v) => update(chat ? { chat_agent: v } : { roles: { [role]: v } })}
               >
                 {roleProvider && <RoleUsage provider={roleProvider} />}
               </RolePicker>
@@ -196,7 +204,7 @@ export function NewTask({ project, draftId }: { project: Project; draftId: strin
             </Field>
           )}
           <div className="flex flex-col gap-1 pb-1.5">
-            <Toggle checked={yolo} disabled={starting} onChange={(v) => update({ yolo: v })} label="Approve tool actions automatically (yolo)" />
+            <Toggle checked={yolo} disabled={starting} onChange={(v) => update(chat ? { chat_yolo: v } : { yolo: v })} label="Approve tool actions automatically (YOLO)" />
             {yolo && (
               <span className="text-[12px] text-wait">
                 {chat ? "The agent can run tools without your approval." : "Both agents can run tools without your approval."} Questions still need your answer.
@@ -212,9 +220,9 @@ export function NewTask({ project, draftId }: { project: Project; draftId: strin
             <p className="flex items-start gap-2">
               <TriangleAlert size={15} className="mt-0.5 shrink-0" aria-hidden />
               <span>
-                Mash does not know if this task started. The backend stopped before it replied.
+                Mash does not know if this conversation started. The backend stopped before it replied.
                 <br />
-                Look at the task list of {project.name} before you start the task again.
+                Check the conversations in {project.name} before you try again.
               </span>
             </p>
             {matches.length > 0 && (

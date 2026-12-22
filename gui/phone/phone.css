@@ -926,6 +926,25 @@ dialog:has(.create) {
   left: -10px;
   color: inherit;
 }
+.defaultMode {
+  display: flex;
+  gap: 12px;
+  border: 0;
+  padding: 0;
+  margin: 12px 0 0;
+  min-width: 0;
+}
+.defaultMode legend {
+  padding: 0;
+  font-weight: 700;
+}
+.defaultMode label {
+  display: flex;
+  align-items: center;
+  min-height: 44px;
+  margin: 0;
+  padding-right: 12px;
+}
 .segment {
   display: flex;
   padding: 4px;
@@ -937,6 +956,11 @@ dialog:has(.create) {
   color: var(--muted);
   flex: 1;
   font-weight: 620;
+  padding-inline: 4px;
+}
+.segment small {
+  font-size: 0.75rem;
+  overflow-wrap: anywhere;
 }
 .segment [aria-pressed="true"] {
   color: var(--accent);

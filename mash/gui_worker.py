@@ -86,10 +86,13 @@ TERMINAL_ONLY = (
     " Also applies to new conversations in this workspace during this mash session.",
     "These role settings also apply to new conversations in this workspace during this mash session.",
     "Role settings apply to new tasks in this mash process. Personal configuration did not change.",
+    "Role settings apply to new conversations in this mash process. Personal configuration did not change.",
     " If you restart mash, use /resume first.",
     "Enter a new task.",
+    "Enter text to start a new conversation.",
     "Enter a new task, or use /reopen TEXT to continue this conversation.",
     "Enter a new task, use /reopen TEXT to continue this conversation, or use /chat to chat with the implementer.",
+    "Enter a new request, use /reopen TEXT to continue this conversation, or use /chat to chat with the implementer.",
     ", or use /chat to chat with the implementer",
     "Enter the next message.",
 )
@@ -465,7 +468,7 @@ class RemoteUI(UI):
             value = self.request("permission", role=role, provider=provider, lines=lines,
                                  choices=labels, scopes=scopes)
             if value.get("yolo") is True:
-                self.answered("Approve all actions (yolo)", request_id=self._last_request_id)
+                self.answered("Approve all actions (YOLO)", request_id=self._last_request_id)
                 return "/yolo"
             index = value.get("index")
             if type(index) is int and 0 <= index < len(choices):
@@ -702,7 +705,7 @@ class Worker:
                 app.defaults.update(yolo=yolo, permission_mode="bypass" if yolo else "relay")
             task = str(params.get("task") or "").strip()
             if not task:
-                raise ValueError("Enter a task.")
+                raise ValueError("Enter a chat message." if app.defaults["roles"]["reviewer"] is None else "Enter a task.")
             for role, choice in app.defaults["roles"].items():
                 if choice is None:
                     continue

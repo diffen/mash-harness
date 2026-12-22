@@ -75,10 +75,10 @@ function Editor({ target }: { target: Summary }) {
             }}
           />
         </label>
-        <p className="mt-2 text-[12px] text-muted">Use up to 200 characters. Leave blank to show the original task.</p>
+        <p className="mt-2 text-[12px] text-muted">Use up to 200 characters. Leave blank to show the original title.</p>
         {error && <p role="alert" className="mt-2 text-[13px] text-block">{error}</p>}
         <div className="mt-5 flex flex-wrap justify-end gap-2">
-          {target.name && <Button type="button" className="mr-auto" disabled={saving} onClick={() => save(null)}>Use original task</Button>}
+          {target.name && <Button type="button" className="mr-auto" disabled={saving} onClick={() => save(null)}>Use original title</Button>}
           <Button type="button" disabled={saving} onClick={close}>Cancel</Button>
           <Button variant="primary" type="submit" disabled={saving}>Save</Button>
         </div>

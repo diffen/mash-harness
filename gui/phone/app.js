@@ -497,11 +497,11 @@ function confirmAction({ request: req, prompt }) {
       reset_session: ["Reset " + req.args?.role + " session", "The next turn will start a new provider session."],
       set_role: ["Change " + req.args?.role, "This replaces the current selection and can start a new session."],
       preferences: ["Save defaults", "New conversations can run tools without asking for permission."],
-      yolo: ["Enable yolo", "Tools can run without permission prompts in this conversation."],
+      yolo: ["Enable YOLO", "Tools can run without permission prompts in this conversation."],
       abort: ["Abort task", "This permanently stops the task."],
       accept_blockers: ["Accept with blockers", "This completes the task with unresolved blockers."],
       answer: req.value?.yolo
-        ? ["Approve and enable yolo", "Approve this tool action and allow future tools without prompts."]
+        ? ["Approve and enable YOLO", "Approve this tool action and allow future tools without prompts."]
         : scope === "session"
           ? ["Allow for this session", "This permission lasts until the provider session ends."]
           : scope === "persistent"
@@ -960,8 +960,8 @@ function renameWork(c) {
   popupSheet(
     "Rename conversation",
     label("Name", field),
-    small("Use up to 200 characters. Leave blank to show the original task."),
-    c.name && button("Use original task", () => save(null)),
+    small("Use up to 200 characters. Leave blank to show the original title."),
+    c.name && button("Use original title", () => save(null)),
     row(button("Cancel", closePopup), button("Save", () => save(field.value), "primary")),
   );
   field.focus();
@@ -1238,8 +1238,8 @@ function sources() {
     node: el(
       "details",
       el("summary", "Search settings"),
-      fields.map(([s, f]) => label(s === "task" ? "Name and task description" : s.replaceAll("_", " "), f)),
-      label("Include hidden work", include),
+      fields.map(([s, f]) => label(s === "task" ? "Name and original request" : s.replaceAll("_", " "), f)),
+      label("Include hidden conversations", include),
     ),
     values: () => ({ sources: fields.filter(([, f]) => f.checked).map(([s]) => s), include_hidden: include.checked }),
   };
@@ -1649,11 +1649,24 @@ function counter(title, initial, minimum = 1) {
 function newWork(prefs = false) {
   const d = home.defaults,
     revision = home.revision;
-  let task = !!d.roles.reviewer,
+  const initialMode = d.default_mode ?? (d.roles.reviewer ? "task" : "chat");
+  let task = initialMode === "task",
     selected = project;
-  const roles = { ...d.roles };
+  const roles = { ...d.roles, chat: d.chat_agent ?? d.roles.implementer };
+  const defaultModes = prefs && ["chat", "task"].map((value) => {
+    const radio = input(value, "radio");
+    radio.name = "default-mode";
+    radio.checked = value === initialMode;
+    return radio;
+  });
+  const defaultModeGroup = prefs && el(
+    "fieldset.defaultMode",
+    el("legend", "Default conversation mode"),
+    defaultModes.map((radio) => el("label", radio, radio.value === "chat" ? "Chat" : "Task")),
+  );
   const limit = counter("Review limit", d.max_reviews),
-    yolo = input(d.yolo, "checkbox");
+    taskYolo = input(d.yolo, "checkbox"),
+    chatYolo = input(d.chat_yolo ?? d.yolo, "checkbox");
   const mode = select(["focused", "compact", "verbose"], d.task_output_mode),
     options = sources();
   const proj = projectField(() => {
@@ -1662,16 +1675,35 @@ function newWork(prefs = false) {
   });
   proj.setAttribute("aria-label", "Project");
   function settings() {
-    if (!roles.implementer.provider) throw Error("Select a provider for the agent.");
+    const implementer = task ? roles.implementer : roles.chat;
+    if (!implementer.provider) throw Error("Select a provider for the agent.");
     if (task && !roles.reviewer?.provider) throw Error("Select a provider for the reviewer.");
     return {
-      roles: { implementer: roles.implementer, reviewer: task ? roles.reviewer : null },
+      roles: { implementer, reviewer: task ? roles.reviewer : null },
       max_reviews: task ? limit.value() : d.max_reviews,
-      yolo: yolo.checked,
+      yolo: task ? taskYolo.checked : chatYolo.checked,
     };
   }
+  function preferences() {
+    const values = options.values();
+    const settings = {
+      default_mode: defaultModes.find((radio) => radio.checked).value,
+      chat_yolo: chatYolo.checked,
+      yolo: taskYolo.checked,
+      max_reviews: limit.value(),
+      task_output_mode: mode.value,
+      search_sources: values.sources,
+      search_include_hidden: values.include_hidden,
+    };
+    if (roles.implementer !== d.roles.implementer || roles.reviewer !== d.roles.reviewer) {
+      if (!roles.implementer.provider || !roles.reviewer?.provider) throw Error("Select both task providers.");
+      settings.roles = { implementer: roles.implementer, reviewer: roles.reviewer };
+    }
+    if (roles.chat !== d.chat_agent || (settings.roles && roles.chat.provider)) settings.chat_agent = roles.chat;
+    return settings;
+  }
   function agentRow(role) {
-    const agent = roles[role],
+    const agent = roles[role] ?? { provider: null, model: null, effort: null },
       name = role === "reviewer" ? "Reviewer" : task ? "Implementer" : "Agent";
     const choose = button(
       "",
@@ -1689,16 +1721,6 @@ function newWork(prefs = false) {
             },
             "primary full",
           ),
-          role === "reviewer" &&
-            button(
-              "Remove reviewer",
-              () => {
-                task = false;
-                closePopup();
-                show();
-              },
-              "text",
-            ),
         );
       },
       "field agentRow",
@@ -1713,16 +1735,12 @@ function newWork(prefs = false) {
   }
   function switchMode(next) {
     task = next;
-    if (task && !roles.reviewer)
-      roles.reviewer = {
-        provider: home.providers.find((p) => p !== roles.implementer.provider) || roles.implementer.provider,
-        model: null,
-        effort: null,
-      };
     show();
   }
   function tab(value) {
-    const b = control(value ? "task" : "chat", value ? "Task" : "Chat", () => switchMode(value), "", true);
+    const title = value ? "Task" : "Chat";
+    const description = value ? "1 implementer/1 reviewer" : "with 1 agent";
+    const b = button(el("span.stack", title, small(description)), () => switchMode(value));
     b.setAttribute("aria-pressed", String(value === task));
     return b;
   }
@@ -1745,18 +1763,18 @@ function newWork(prefs = false) {
     }
     modal(
       prefs ? "Shared preferences" : "New conversation",
+      defaultModeGroup,
+      prefs && el("h2.group", "Edit defaults"),
       el("div.segment", tab(false), tab(true)),
       !prefs && el("div.field projectField", icon("folder"), proj),
       form,
       el("h2.group", task ? "Agents" : "Agent"),
-      agentRow("implementer"),
-      ...(task
-        ? [agentRow("reviewer"), limit.node]
-        : [control("add", "Add reviewer", () => switchMode(true), "text", true)]),
+      agentRow(task ? "implementer" : "chat"),
+      ...(task ? [agentRow("reviewer"), limit.node] : []),
       el(
         "details",
         el("summary", "Options"),
-        label("YOLO · skip tool permission prompts", yolo),
+        label("YOLO · skip tool permission prompts", task ? taskYolo : chatYolo),
         prefs && label("Desktop task output", mode),
       ),
       prefs
@@ -1764,18 +1782,7 @@ function newWork(prefs = false) {
             options.node,
             button(
               "Save defaults",
-              () => {
-                const values = options.values();
-                return change("preferences", {
-                  revision,
-                  settings: {
-                    ...settings(),
-                    task_output_mode: mode.value,
-                    search_sources: values.sources,
-                    search_include_hidden: values.include_hidden,
-                  },
-                });
-              },
+              () => change("preferences", { revision, settings: preferences() }),
               "primary full",
             ),
           ]
@@ -2128,7 +2135,7 @@ function actions(c) {
           form.editor.focus();
         }),
       );
-    controls.push(button(c.yolo ? "Turn off yolo" : "Enable yolo", () => cmd(c, "yolo", { enabled: !c.yolo })));
+    controls.push(button(c.yolo ? "Turn off YOLO" : "Enable YOLO", () => cmd(c, "yolo", { enabled: !c.yolo })));
     if (!c.chat) controls.push(button("Abort task", () => cmd(c, "abort"), "danger"));
   }
   const roles = c.chat ? ["implementer"] : ["implementer", "reviewer"];
@@ -2403,7 +2410,7 @@ function timelineGroups(events) {
       (e.type === "note" &&
         !userText &&
         // Match the desktop's isPlumbingNote rule for the routine YOLO reminder.
-        (e.text?.trimStart().startsWith("Warning: Yolo approves") ||
+        (/^\s*Warning: (?:YOLO|Yolo) approves/.test(e.text) ||
           !/^\s*(warning|error|failed|cannot|large entry)\b/i.test(e.text)));
     if (!fold) groups.push({ event: e });
     else if (groups.at(-1)?.activity) groups.at(-1).activity.push(e);

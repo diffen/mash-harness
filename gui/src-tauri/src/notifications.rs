@@ -53,7 +53,7 @@ extern "C" fn clicked(value: *const c_char) {
     if listener.send(id).is_err() {
         crate::log::write(
             "notifications",
-            "Cannot open the task from the notification.",
+            "Cannot open the conversation from the notification.",
         );
     }
 }

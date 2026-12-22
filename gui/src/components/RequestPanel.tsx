@@ -159,7 +159,7 @@ export function RequestPanel({ conversation, request, findingsControl, onStop }:
             </Button>
           ))}
           <button className="ml-auto text-[13px] text-wait hover:underline disabled:opacity-50" disabled={sending} onClick={() => send({ yolo: true })}>
-            Approve this and all later actions (yolo)
+            Approve this and all later actions (YOLO)
           </button>
         </div>
       </Frame>

@@ -36,7 +36,7 @@ from .output import Output, run_and_exit
 from .ui import safe_text
 from .usage import provider_usage
 
-PROTOCOL_VERSION = 10
+PROTOCOL_VERSION = 11
 # Commands of a chat (a conversation without a reviewer). See PROTOCOL.md 4.2.2.
 CHAT_COMMANDS = {"message", "add_reviewer", "reinstate_review", "set_role", "reset_session", "yolo"}
 
@@ -411,7 +411,7 @@ class Server:
                 raise RpcError("Only a completed conversation can continue." if not c.incomplete
                                else "This conversation is not complete. Run a role to continue it.")
             if not completed and not c.incomplete:
-                raise RpcError("This conversation is complete. Continue it, or start a new task.")
+                raise RpcError("This conversation is complete. Continue it, or start a new conversation.")
             debug = bool(read_gui_settings(c.directory).get("debug"))
             worker = WorkerProxy(self, c.data["workspace"], conversation_id, debug=debug, completed=completed)
             self.workers[conversation_id] = worker
@@ -467,6 +467,15 @@ class Server:
     FILE_LINK_HANDLERS = ("finder", "copy", "vscode", "cursor", "zed", "windsurf", "sublime")
     TASK_OUTPUT_MODES = ("focused", "compact", "verbose")
 
+    @staticmethod
+    def default_choice(choice, role):
+        if not isinstance(choice, dict) or choice.get("provider") not in gui_providers():
+            raise RpcError(f"Select a provider for the {role}.")
+        for key in ("model", "effort"):
+            if choice.get(key) is not None and not isinstance(choice.get(key), str):
+                raise RpcError(f"Invalid {role} {key}.")
+        return {key: choice.get(key) or None for key in ("provider", "model", "effort")}
+
     def m_defaults_get(self, params):
         from .cli import parser
         d = settings(parser().parse_args(["--state-dir", str(self.state_dir)]), read_config())
@@ -477,8 +486,17 @@ class Server:
         if type(limit) is not int or limit <= 0:
             limit = d["max_reviews"]
         # Configuration cannot turn yolo on (FR-6.15). The GUI preference only
-        # sets the first value of the yolo choice in the new task form.
+        # sets the first value in the new conversation form.
         yolo = preferences.get("yolo") is True
+        # Earlier versions used one agent and permission setting for both modes.
+        default_mode = preferences.get("default_mode")
+        if default_mode not in ("chat", "task"):
+            default_mode = "chat" if d["roles"]["reviewer"] is None else "task"
+        try:
+            chat_agent = self.default_choice(preferences.get("chat_agent"), "chat agent")
+        except RpcError:
+            chat_agent = d["roles"]["implementer"]
+        chat_yolo = preferences.get("chat_yolo", yolo) is True
         chime = preferences.get("completion_chime")
         if not isinstance(chime, bool):
             chime = True
@@ -501,6 +519,7 @@ class Server:
             search_include_hidden = True
         speech = public_speech_preferences(preferences.get("speech"))
         return {"roles": d["roles"], "max_reviews": limit, "yolo": yolo, "completion_chime": chime,
+                "default_mode": default_mode, "chat_agent": chat_agent, "chat_yolo": chat_yolo,
                 "input_chime": input_chime, "file_link_handler": file_link_handler,
                 "task_output_mode": task_output_mode,
                 "search_sources": search_sources, "search_include_hidden": search_include_hidden,
@@ -515,17 +534,21 @@ class Server:
             for role in ("implementer", "reviewer"):
                 choice = given.get(role)
                 if role == "reviewer" and role in given and choice is None:
-                    # No reviewer: new conversations are chats.
+                    # The terminal can still have no default reviewer.
                     roles[role] = None
                     continue
-                choice = choice if isinstance(choice, dict) else {}
-                if choice.get("provider") not in gui_providers():
-                    raise RpcError(f"Select a provider for the {role}.")
-                for key in ("model", "effort"):
-                    if choice.get(key) is not None and not isinstance(choice.get(key), str):
-                        raise RpcError(f"Invalid {role} {key}.")
-                roles[role] = {key: choice.get(key) or None for key in ("provider", "model", "effort")}
+                roles[role] = self.default_choice(choice, role)
         preferences = {}
+        if "default_mode" in params:
+            if params["default_mode"] not in ("chat", "task"):
+                raise RpcError("Select chat or task as the default mode.")
+            preferences["default_mode"] = params["default_mode"]
+        if "chat_agent" in params:
+            preferences["chat_agent"] = self.default_choice(params["chat_agent"], "chat agent")
+        if "chat_yolo" in params:
+            if not isinstance(params["chat_yolo"], bool):
+                raise RpcError("The chat YOLO value must be true or false.")
+            preferences["chat_yolo"] = params["chat_yolo"]
         if "max_reviews" in params:
             limit = params["max_reviews"]
             if type(limit) is not int or limit <= 0:
@@ -533,7 +556,7 @@ class Server:
             preferences["max_reviews"] = limit
         if "yolo" in params:
             if not isinstance(params["yolo"], bool):
-                raise RpcError("The yolo value must be true or false.")
+                raise RpcError("The YOLO value must be true or false.")
             preferences["yolo"] = params["yolo"]
         if "completion_chime" in params:
             if not isinstance(params["completion_chime"], bool):
@@ -579,7 +602,7 @@ class Server:
                 raise RpcError(str(exc)) from None
         if roles is None and not preferences and speech_patch is None:
             raise RpcError(
-                "Give roles, max_reviews, yolo, completion_chime, input_chime, file_link_handler, "
+                "Give roles, default_mode, chat_agent, chat_yolo, max_reviews, yolo, completion_chime, input_chime, file_link_handler, "
                 "task_output_mode, search_sources, search_include_hidden, or speech."
             )
         # All values are valid before the first write. The two files cannot
@@ -589,6 +612,10 @@ class Server:
         if preferences or speech_patch is not None:
             with self.projects_locked():
                 saved = self.read_preferences()
+                # Before the split, Chat inherited the Task value. Keep the
+                # previous Chat default when a client saves only Task YOLO.
+                if "yolo" in preferences and "chat_yolo" not in preferences:
+                    saved.setdefault("chat_yolo", saved.get("yolo") is True)
                 saved.update(preferences)
                 if speech_patch is not None:
                     try:
@@ -781,7 +808,7 @@ class Server:
 
     def _project_ids(self, project, field):
         """Return the project conversation identifiers in `field` for this state directory."""
-        # Hidden and favorite tasks are only GUI list settings. The CLI does not
+        # Hidden and favorite conversations are only GUI list settings. The CLI does not
         # use them. All state directories share gui.json, so each state
         # directory has its own list.
         mapping = project.get(field)
@@ -909,7 +936,7 @@ class Server:
         if enabled:
             c = self.load(conversation_id)
             if c.data["workspace"] != params.get("path"):
-                raise RpcError("The task is not in this project.")
+                raise RpcError("The conversation is not in this project.")
         elif not isinstance(conversation_id, str):
             raise RpcError("Invalid conversation identifier.")
         with self.projects_locked():

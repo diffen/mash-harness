@@ -29,12 +29,10 @@ import {
   type Defaults,
   type FileLinkHandler,
   type Role,
-  type RoleChoice,
   type SpeechProvider,
   type TaskOutputMode,
 } from "../lib/types";
-import { focusSoon } from "../focus";
-import { AddRole, RolePicker } from "./RolePicker";
+import { RolePicker } from "./RolePicker";
 import { Button, Field, Modal, Select, Toggle } from "./ui";
 
 export const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.userAgent);
@@ -45,7 +43,7 @@ const DEFAULT_ROLE_LABELS: Record<Role, string> = {
   reviewer: "Default Reviewer",
 };
 
-// Edit > Preferences: the defaults for new tasks, editor links, and search
+// Edit > Preferences: the defaults for new conversations, editor links, and search
 // screens. A draft keeps the values that the user changed in it, and follows
 // the defaults for the other values.
 export function PreferencesDialog({
@@ -71,9 +69,6 @@ export function PreferencesDialog({
   const [showSpeechApiKey, setShowSpeechApiKey] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  // The default reviewer that the user removed in this dialog. "Add default reviewer" puts it back.
-  const [removedReviewer, setRemovedReviewer] = useState<RoleChoice | null>(null);
-  const addReviewerButton = useRef<HTMLButtonElement>(null);
   const reviewerProvider = useRef<HTMLSelectElement>(null);
   const speechSection = useRef<HTMLElement>(null);
   const speechProviderSelect = useRef<HTMLSelectElement>(null);
@@ -89,17 +84,9 @@ export function PreferencesDialog({
     setClearAllSpeechKeys(false);
     setShowSpeechApiKey(false);
     setError(null);
-    setRemovedReviewer(null);
     // Only `open`: do not reset the form when the defaults change while the
     // dialog is open.
   }, [open]);
-
-  // The defaults can arrive after the dialog opened.
-  useEffect(() => {
-    if (open && !form && defaults) {
-      setForm({ ...defaults, speech: normalizeSpeechPreferences(defaults.speech) });
-    }
-  }, [open, form, defaults]);
 
   // Scroll to and focus the speech section when opened from a dictation control.
   useEffect(() => {
@@ -138,13 +125,14 @@ export function PreferencesDialog({
     try {
       await savePreferences(result.changes);
       onOpenChange(false);
-      const hasTaskDefaults = "roles" in result.changes || "max_reviews" in result.changes || "yolo" in result.changes;
+      const hasConversationDefaults = ["default_mode", "chat_agent", "chat_yolo", "roles", "max_reviews", "yolo"]
+        .some((key) => key in result.changes);
       const hasSearchDefaults = "search_sources" in result.changes || "search_include_hidden" in result.changes;
       setToast(
-        hasTaskDefaults && hasSearchDefaults
-          ? "Preferences saved. New tasks and search screens use them."
-          : hasTaskDefaults
-            ? "Preferences saved. New tasks use them."
+        hasConversationDefaults && hasSearchDefaults
+          ? "Preferences saved. New conversations and search screens use them."
+          : hasConversationDefaults
+            ? "Preferences saved. New conversations use them."
             : hasSearchDefaults
               ? "Preferences saved. New search screens use them."
               : "Preferences saved.",
@@ -170,64 +158,101 @@ export function PreferencesDialog({
             save();
           }}
         >
-          <section aria-labelledby="pref-task-heading" className="flex flex-col gap-3">
+          <section aria-labelledby="pref-conversation-heading" className="flex flex-col gap-3">
             <div className="flex flex-col gap-0.5">
-              <h3 id="pref-task-heading" className="text-[14px] font-bold text-ink">
-                Task preferences
+              <h3 id="pref-conversation-heading" className="text-[14px] font-bold text-ink">
+                Conversation preferences
               </h3>
               <p className="text-[12px] text-muted">
-                New tasks start with these values. A draft keeps the values that you changed in it. Without a default reviewer, new conversations are chats.
+                A draft keeps its mode and the settings that you changed.
               </p>
             </div>
 
+            <fieldset disabled={saving} className="min-w-0 disabled:opacity-50">
+              <legend className="mb-1.5 font-bold">Default conversation mode</legend>
+              <div className="flex gap-2">
+                {(["chat", "task"] as const).map((mode) => (
+                  <label
+                    key={mode}
+                    className="flex cursor-pointer items-center gap-2 rounded-md border border-line px-3 py-1.5 font-medium hover:bg-sunk has-checked:border-impl has-checked:bg-impl-soft has-checked:text-impl"
+                  >
+                    <input
+                      type="radio"
+                      name="default-mode"
+                      value={mode}
+                      checked={form.default_mode === mode}
+                      onChange={() => setForm({ ...form, default_mode: mode })}
+                      className="size-4 accent-impl"
+                    />
+                    {mode === "chat" ? "Chat" : "Task"}
+                  </label>
+                ))}
+              </div>
+            </fieldset>
+
+            <h4 className="mt-1 font-bold">Chat defaults</h4>
+            <RolePicker
+              role="implementer"
+              label="Default chat agent"
+              value={form.chat_agent}
+              workspace={workspace}
+              disabled={saving}
+              onChange={(chat_agent) => setForm({ ...form, chat_agent })}
+            >
+              <Toggle
+                checked={form.chat_yolo}
+                disabled={saving}
+                onChange={(chat_yolo) => setForm({ ...form, chat_yolo })}
+                label="Approve tool actions automatically in new chats (YOLO)"
+              />
+              {form.chat_yolo && (
+                <p className="text-[12px] text-wait">
+                  The agent can run tools without your approval. Questions still need your answer.
+                </p>
+              )}
+            </RolePicker>
+
+            <h4 className="mt-1 font-bold">Task defaults</h4>
             <div className="flex flex-col gap-3">
               {ROLES.map((role) => {
-                const choice = form.roles[role];
-                if (choice === null) {
-                  return (
-                    <AddRole
-                      key={role}
-                      role={role}
-                      label="Add default reviewer"
-                      note="No default reviewer. New conversations are chats with the implementer only."
-                      disabled={saving}
-                      buttonRef={addReviewerButton}
-                      onAdd={() => {
-                        setForm({ ...form, roles: { ...form.roles, reviewer: removedReviewer ?? defaults?.roles.reviewer ?? { provider: null, model: null, effort: null } } });
-                        focusSoon(() => reviewerProvider.current?.focus());
-                      }}
-                    />
-                  );
-                }
+                const choice = form.roles[role] ?? { provider: null, model: null, effort: null };
                 return (
                   <RolePicker
                     key={role}
                     role={role}
                     label={DEFAULT_ROLE_LABELS[role]}
+                    providerRef={role === "reviewer" ? reviewerProvider : undefined}
                     value={choice}
                     workspace={workspace}
                     disabled={saving}
                     onChange={(v) => setForm({ ...form, roles: { ...form.roles, [role]: v } })}
-                    onRemove={
-                      role === "reviewer"
-                        ? () => {
-                            setRemovedReviewer(choice);
-                            setForm({ ...form, roles: { ...form.roles, reviewer: null } });
-                            focusSoon(() => addReviewerButton.current?.focus());
-                          }
-                        : undefined
-                    }
-                    providerRef={role === "reviewer" ? reviewerProvider : undefined}
                   >
                     {role === "reviewer" && (
-                      <button
-                        type="button"
-                        className="text-[13px] text-muted enabled:hover:text-ink disabled:opacity-50"
-                        onClick={() => setForm({ ...form, roles: { ...form.roles, reviewer: { ...form.roles.implementer } } })}
-                        disabled={!form.roles.implementer.provider}
-                      >
-                        Use the default implementer settings for the default reviewer
-                      </button>
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[13px] text-muted">
+                        <button
+                          type="button"
+                          className="enabled:hover:text-ink disabled:opacity-50"
+                          onClick={() => setForm({ ...form, roles: { ...form.roles, reviewer: { ...form.roles.implementer } } })}
+                          disabled={!form.roles.implementer.provider}
+                        >
+                          Use the default implementer settings for the default reviewer
+                        </button>
+                        {form.roles.reviewer === null || (defaults?.roles.reviewer === null && !choice.provider) ? (
+                          <p>No default reviewer. The terminal starts in Chat. Select a reviewer before you start a task.</p>
+                        ) : (
+                          <button
+                            type="button"
+                            className="enabled:hover:text-ink disabled:opacity-50"
+                            onClick={() => {
+                              reviewerProvider.current?.focus();
+                              setForm({ ...form, roles: { ...form.roles, reviewer: null } });
+                            }}
+                            disabled={!form.roles.implementer.provider}
+                          >
+                            Clear default reviewer
+                          </button>
+                        )}
+                      </div>
                     )}
                   </RolePicker>
                 );
@@ -251,11 +276,11 @@ export function PreferencesDialog({
                   checked={form.yolo}
                   disabled={saving}
                   onChange={(v) => setForm({ ...form, yolo: v })}
-                  label="Approve tool actions automatically by default (yolo)"
+                  label="Approve tool actions automatically in new tasks (YOLO)"
                 />
                 {form.yolo && (
                   <span className="text-[12px] text-wait">
-                    New tasks start with yolo on. Both agents can then run tools without your approval. Questions still need your answer.
+                    New tasks start with YOLO on. Both agents can then run tools without your approval. Questions still need your answer.
                   </span>
                 )}
               </div>
@@ -446,7 +471,7 @@ export function PreferencesDialog({
                     disabled={saving}
                     onChange={(e) => setForm({ ...form, search_include_hidden: e.target.checked })}
                   />
-                  <span>Include hidden tasks</span>
+                  <span>Include hidden conversations</span>
                 </label>
               </div>
             </div>
@@ -702,7 +727,7 @@ export function PreferencesDialog({
           </section>
 
           <p className="text-[12px] text-faint">
-            Mash saves the default roles in ~/.mash/config.toml, as /save-defaults does. The mash terminal command also uses them. The review limit, the yolo choice, the chimes, the default task output, the local file link setting, the search preferences, and the speech-to-text preferences apply only to this app.
+            Mash saves the task roles in ~/.mash/config.toml. The terminal also uses these roles. The other settings apply only to the app.
           </p>
 
           <div className="sticky -bottom-5 -mx-5 -mb-5 flex flex-col gap-2 border-t border-line bg-panel px-5 py-3">

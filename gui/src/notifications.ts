@@ -1,4 +1,4 @@
-// System notifications, the dock badge, and the dock bounce when a task needs
+// System notifications, the dock badge, and the dock bounce when a conversation needs
 // the user. lib/attention.ts has the rules. In a browser (development), only
 // web notifications appear, and only if the browser already permits them.
 
@@ -8,7 +8,7 @@ import { desktop, logMessage, reportError } from "./lib/backend";
 import { completionKey, detect, playsSystemSound, stillStopped, stoppedNotice, waitingCount, type Notice, type Snapshot } from "./lib/attention";
 import { installChimeUnlock, playCompletionChime, playInputChime } from "./lib/chime";
 
-// A stop is shown only if the task still waits after this time. The
+// A stop is shown only if the conversation still waits after this time. The
 // completion or a new prompt often arrives just after the turns stop.
 const STOP_DELAY_MS = 1500;
 const mac = desktop && /Mac/.test(navigator.userAgent);
@@ -31,7 +31,7 @@ function snapshot(state: State): Snapshot {
   return { summaries, workers: state.workers };
 }
 
-// The user sees the task now. No notification is necessary.
+// The user sees the conversation now. No notification is necessary.
 function visible(conversation: string) {
   return document.visibilityState === "visible" && document.hasFocus() && useStore.getState().selection?.conversation === conversation;
 }
@@ -113,7 +113,7 @@ async function setBadge(count: number) {
   }
 }
 
-// Show the task of a clicked notification.
+// Open the conversation when the user clicks a notification.
 async function openTask(conversation: string | undefined) {
   if (!conversation) return;
   const summary = snapshot(useStore.getState()).summaries[conversation];

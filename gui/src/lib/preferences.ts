@@ -1,8 +1,8 @@
-// Preferences: the defaults for new tasks and app preferences. No runtime
+// Preferences: the defaults for new conversations and app preferences. No runtime
 // DOM imports, so `npm test` can run it in Node.
 //
-// The roles go to ~/.mash/config.toml, as /save-defaults saves them. The CLI
-// also reads them. The review limit, the yolo choice, the chime settings, the
+// The task roles go to ~/.mash/config.toml, as /save-defaults saves them. The CLI
+// also reads them. The mode, chat agent, review limit, yolo choices, chimes,
 // local file link handler, the default search checkboxes, and speech-to-text
 // settings go to ~/.mash/gui-preferences.json: only the app uses them. See PROTOCOL.md 4.6.
 
@@ -21,6 +21,10 @@ const KEYS = ["provider", "model", "effort"] as const;
 const FILE_LINK_HANDLERS: readonly FileLinkHandler[] = ["finder", "vscode", "cursor", "zed", "windsurf", "sublime", "copy"];
 const TASK_OUTPUT_MODES: readonly TaskOutputMode[] = ["focused", "compact", "verbose"];
 
+function sameChoice(a: RoleChoice, b: RoleChoice): boolean {
+  return KEYS.every((key) => (a[key] || null) === (b[key] || null));
+}
+
 // True when both roles have the same provider, model, and effort. A reviewer
 // of null (no reviewer) is the same only as another null reviewer.
 export function sameRoles(a: Roles, b: Roles | undefined): boolean {
@@ -28,7 +32,7 @@ export function sameRoles(a: Roles, b: Roles | undefined): boolean {
     const x = a[r];
     const y = b[r];
     if (x === null || y === null) return x === y;
-    return KEYS.every((k) => (x?.[k] || null) === (y?.[k] || null));
+    return sameChoice(x, y);
   });
 }
 
@@ -37,15 +41,13 @@ function cleanChoice(choice: RoleChoice): RoleChoice {
 }
 
 export interface PreferenceChanges {
-  // Only the values that are different from the saved defaults.
+  // Values to save, including any earlier defaults that must stay unchanged.
   changes: DefaultsSavePatch;
   // Why the changes cannot be saved, or null.
   error: string | null;
 }
 
-// The values to send to `defaults.save`. The roles are saved together, and only
-// when each role has a provider (the same rule as /save-defaults). The reviewer
-// can also be null: then new conversations are chats.
+// Task roles are saved together. Chat does not require task defaults.
 export function preferenceChanges(
   saved: Defaults,
   form: Defaults,
@@ -55,12 +57,28 @@ export function preferenceChanges(
 ): PreferenceChanges {
   const changes: DefaultsSavePatch = {};
   let error: string | null = null;
-  if (!sameRoles(form.roles, saved.roles)) {
-    const { implementer, reviewer } = form.roles;
+  // A user can select a provider and then return to the saved empty choice.
+  const roles = saved.roles.reviewer === null && !form.roles.reviewer?.provider
+    ? { ...form.roles, reviewer: null }
+    : form.roles;
+  if (!sameRoles(roles, saved.roles)) {
+    const { implementer, reviewer } = roles;
     if (implementer.provider && (reviewer === null || reviewer.provider)) {
       changes.roles = { implementer: cleanChoice(implementer), reviewer: reviewer === null ? null : cleanChoice(reviewer) };
     } else error = "Select a provider for both roles.";
   }
+  // Keep the previous values when a task edit would change a legacy fallback.
+  const reviewerToggled = changes.roles && (changes.roles.reviewer === null) !== (saved.roles.reviewer === null);
+  if (form.default_mode !== saved.default_mode || reviewerToggled) {
+    changes.default_mode = form.default_mode;
+  }
+  const keepAgent = changes.roles && form.chat_agent.provider && sameChoice(saved.chat_agent, saved.roles.implementer)
+    && !sameChoice(form.roles.implementer, saved.roles.implementer);
+  if (keepAgent || !sameChoice(form.chat_agent, saved.chat_agent)) {
+    if (form.chat_agent.provider) changes.chat_agent = cleanChoice(form.chat_agent);
+    else error ??= "Select a provider for the chat agent.";
+  }
+  if (form.chat_yolo !== saved.chat_yolo) changes.chat_yolo = form.chat_yolo;
   if (form.max_reviews !== saved.max_reviews) {
     if (Number.isSafeInteger(form.max_reviews) && form.max_reviews > 0) changes.max_reviews = form.max_reviews;
     else error ??= "Enter a review limit of 1 or more.";

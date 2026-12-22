@@ -451,7 +451,7 @@ pub async fn phone_control(
             .await
             .map_err(|_| "starting")?;
         ensure(
-            backend["protocol"] == 10 && backend["features"]["phone_projects"] == true,
+            backend["protocol"] == 11 && backend["features"]["phone_projects"] == true,
             "incompatible",
         )?;
     }
