@@ -560,6 +560,50 @@ class ClaudeHost(Host):
         args += self.extra_args
         return args
 
+    @staticmethod
+    def _is_missing_session_result(msg: dict[str, Any], resume: str | None) -> bool:
+        return bool(
+            resume
+            and msg.get("type") == "result"
+            and ClaudeHost._classify(msg) == FAILED
+            and msg.get("num_turns") == 0
+            and any(_is_claude_missing_session(error, resume)
+                    for error in msg.get("errors", []))
+        )
+
+    def _missing_session_on_exit(self, resume: str | None, *,
+                                 stderr: list[str] | None = None) -> str | None:
+        """Return the matching missing-session error after an early Claude exit."""
+        if not resume or self.proc is None or self.alive:
+            return None
+        for thread in getattr(self.proc, "threads", ()):
+            thread.join(timeout=0.5)
+        saw_result = False
+        while not self.proc.stdout_q.empty():
+            line = self.proc.read_stdout_line(timeout=0)
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(msg, dict) or msg.get("type") != "result":
+                continue
+            saw_result = True
+            if self._is_missing_session_result(msg, resume):
+                return next(str(e).strip() for e in msg.get("errors", [])
+                            if _is_claude_missing_session(e, resume))
+        if saw_result:
+            return None
+        err = stderr
+        if err is None:
+            drain = getattr(self.proc, "drain_stderr", None)
+            err = drain() if drain else []
+        for line in err:
+            if _is_claude_missing_session(line, resume):
+                return line.strip()
+        return None
+
     def start(self, resume: str | None = None) -> dict[str, Any]:
         self.resume_requested = resume
         self.resume_confirmed = False
@@ -581,7 +625,14 @@ class ClaudeHost(Host):
         self._spawn(self.build_args(resume), self.scene.workspace)
         time.sleep(0.4)
         if not self.alive:
-            err = self.proc.drain_stderr()
+            for thread in getattr(self.proc, "threads", ()):
+                thread.join(timeout=0.5)
+            drain = getattr(self.proc, "drain_stderr", None)
+            err = drain() if drain else []
+            missing = self._missing_session_on_exit(resume, stderr=err)
+            if missing:
+                raise SessionUnavailableError(
+                    f"Claude session {resume} is not available: {missing}")
             raise HostStartError(
                 f"claude host exited at start: exit={self.proc.poll()} "
                 f"stderr={err[-6:]}")
@@ -591,8 +642,19 @@ class ClaudeHost(Host):
         deadline = time.monotonic() + 20
         for subtype in ("initialize", "get_settings"):
             rid = "mash-effort-" + subtype
-            self.proc.send_line({"type": "control_request", "request_id": rid,
-                                 "request": {"subtype": subtype}})
+            try:
+                self.proc.send_line({"type": "control_request", "request_id": rid,
+                                     "request": {"subtype": subtype}})
+            except OSError:
+                if resume:
+                    wait = getattr(self.proc, "wait", None)
+                    if wait and self.alive:
+                        wait(0.5)
+                    missing = self._missing_session_on_exit(resume)
+                    if missing:
+                        raise SessionUnavailableError(
+                            f"Claude session {resume} is not available: {missing}")
+                raise
             # Only an explicit effort must be verified before sending the prompt.
             # Otherwise leave all messages (including resume events) to run_turn.
             if self.effort:
@@ -600,8 +662,17 @@ class ClaudeHost(Host):
                     msg = rpc.read_message(TICK)
                     if msg is None:
                         if not self.alive:
+                            missing = self._missing_session_on_exit(resume)
+                            if missing:
+                                raise SessionUnavailableError(
+                                    f"Claude session {resume} is not available: {missing}")
                             raise HostStartError("Claude stopped while checking effort.")
                         continue
+                    if self._is_missing_session_result(msg, resume):
+                        missing = next(str(e).strip() for e in msg.get("errors", [])
+                                       if _is_claude_missing_session(e, resume))
+                        raise SessionUnavailableError(
+                            f"Claude session {resume} is not available: {missing}")
                     if msg.get("type") in CLAUDE_CONTROL_TYPES:
                         _, req_rid, req_sub = claude_control_parts(msg)
                         send_claude_control_error(self.proc, req_rid, req_sub)
@@ -972,6 +1043,15 @@ class ClaudeHost(Host):
                         "message": {"role": "user",
                                     "content": [{"type": "text", "text": prompt}]}})
                 except OSError:
+                    resume = getattr(self, "resume_requested", None)
+                    if resume:
+                        wait = getattr(self.proc, "wait", None)
+                        if wait and self.alive:
+                            wait(0.5)
+                        if self._missing_session_on_exit(resume):
+                            turn.status = "session_unavailable"
+                            self._finish_turn_state(clear_in_flight=True, clear_wire_active=True)
+                            return turn
                     self._finish_turn_state(clear_in_flight=True, clear_wire_active=True)
                     raise
             last_tick = 0.0
@@ -1036,10 +1116,7 @@ class ClaudeHost(Host):
                 if kind == "result":
                     turn.terminal = msg
                     turn.status = self._classify(msg)
-                    if (getattr(self, "resume_requested", None) and turn.status == FAILED
-                            and msg.get("num_turns") == 0
-                            and any(_is_claude_missing_session(error, self.resume_requested)
-                                    for error in msg.get("errors", []))):
+                    if self._is_missing_session_result(msg, getattr(self, "resume_requested", None)):
                         turn.status = "session_unavailable"
                         self._emit_event(text)
                         self._finish_turn_state(clear_in_flight=True, clear_wire_active=True)

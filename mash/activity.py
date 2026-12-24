@@ -338,8 +338,12 @@ class Activity:
                     self.error(error)
             else:
                 self.prose(msg.get("result"), key="final", dedup_all=True)
-        elif kind == "system" and msg.get("subtype") in {"compact_boundary", "status"}:
-            self.say("Context was compacted." if msg.get("subtype") == "compact_boundary" else (msg.get("status") or "Provider is working."))
+        elif kind == "system" and msg.get("subtype") == "compact_boundary":
+            self.say("Context was compacted.")
+        elif kind == "system" and msg.get("subtype") == "status":
+            status = msg.get("status")
+            if status != "requesting":
+                self.say(status or "Provider is working.")
 
     def codex(self, msg):
         method = msg.get("method", "")

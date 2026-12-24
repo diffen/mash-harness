@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/diffen/homebrew-mash/releases/download/v0.1.33/mash-0.1.33-macos-arm64.dmg"><strong>Download</strong></a> &nbsp; · &nbsp;
+  <a href="https://github.com/diffen/homebrew-mash/releases/download/v0.1.34/mash-0.1.34-macos-arm64.dmg"><strong>Download</strong></a> &nbsp; · &nbsp;
   <a href="#get-started">Get started</a> &nbsp; · &nbsp;
   <a href="#use-mash-on-your-phone">Set up on your phone</a> &nbsp; · &nbsp;
   <a href="LICENSE">MIT license</a>
@@ -62,7 +62,7 @@ To remove the app and terminal command, run `brew uninstall --cask diffen/mash/m
 
 ### Or download the app
 
-[Download the DMG for Apple Silicon](https://github.com/diffen/homebrew-mash/releases/download/v0.1.33/mash-0.1.33-macos-arm64.dmg). Open it and drag `mash.app` to **Applications**. The app also needs [Python 3.11 or later](https://www.python.org/downloads/macos/).
+[Download the DMG for Apple Silicon](https://github.com/diffen/homebrew-mash/releases/download/v0.1.34/mash-0.1.34-macos-arm64.dmg). Open it and drag `mash.app` to **Applications**. The app also needs [Python 3.11 or later](https://www.python.org/downloads/macos/).
 
 If macOS cannot verify the developer, go to **System Settings → Privacy & Security → Open Anyway**.
 
