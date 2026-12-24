@@ -1,5 +1,6 @@
 """Atomic conversation records and turn acceptance."""
 from __future__ import annotations
+from bisect import bisect_left
 from contextlib import contextmanager
 from functools import lru_cache
 import copy
@@ -179,6 +180,20 @@ def _check_steers(data):
                 check_time(entry["applied_at"])
 
 
+class ConversationTurnNumbers:
+    """Display positions from saved turns, independent of the GUI journal."""
+
+    def __init__(self, data):
+        # Chat turns in older records precede all Task turns. Each Task ID
+        # counts once even when it was retried or ended without a log.
+        self._after = [turn.get("after_turn_number", 0) for turn in data.get("chat_turns", [])]
+        self.chat = {number: number + after for number, after in enumerate(self._after, 1)}
+
+    def task(self, number):
+        # Only chats after a strictly smaller Task ID precede this turn.
+        return number + bisect_left(self._after, number)
+
+
 class Conversation:
     def __init__(self, directory, data):
         self.directory = Path(directory).resolve()
@@ -244,7 +259,7 @@ class Conversation:
             prompted_sessions={r: None for r in ROLES},
             provider_sessions={r: None for r in ROLES}, clarify_notes={r: None for r in ROLES},
             ask_user_history=[], resume_pending=[], attempt_id=None, validation_failures=0,
-            role_changes=[], replacement_pending=[], user_instructions=[],
+            role_changes=[], replacement_pending=[], user_instructions=[], provider_runs=[],
             reopenings=[], reopen_notes={r: None for r in ROLES},
             created_at=now(), updated_at=now(), **settings)
         for choice in data["roles"].values():
@@ -263,6 +278,8 @@ class Conversation:
         else:
             data.update(exchange_layout_version=1,
                         exchange_root=str(prepare_exchange(workspace, identifier)))
+        if "brainstorm" in data:
+            data.update(schema_version=4, mode="brainstorm")
         obj = cls(directory, data)
         if claim:
             obj.owner = cls.claim(directory)
@@ -273,7 +290,7 @@ class Conversation:
     def load(cls, directory):
         directory = Path(directory).resolve()
         data = json.loads((directory / "conversation.json").read_text())
-        if not isinstance(data, dict) or data.get("schema_version") not in (1, 2, 3) or data.get("id") != directory.name:
+        if not isinstance(data, dict) or data.get("schema_version") not in (1, 2, 3, 4) or data.get("id") != directory.name:
             raise ValueError("Invalid conversation schema or identifier.")
         if data.get("status") not in {"in_progress", "interrupted", "completed", "aborted"}:
             raise ValueError("Invalid conversation status.")
@@ -290,7 +307,14 @@ class Conversation:
             if not isinstance(data[key], dict) or set(data[key]) != set(ROLES):
                 raise ValueError(f"Invalid saved role data: {key}")
         chat = data["roles"]["reviewer"] is None
-        if data["schema_version"] == 2:
+        if data["schema_version"] == 4:
+            from .brainstorm import validate
+            if data.get("mode") != "brainstorm" or not chat:
+                raise ValueError("Invalid Brainstorm state.")
+            validate(data.get("brainstorm"))
+        elif data.get("brainstorm") is not None:
+            raise ValueError("Unsupported panel.")
+        elif data["schema_version"] == 2:
             cls._check_chat_fields(data)
         elif data["schema_version"] == 3:
             cls._check_schema3_fields(data)
@@ -312,7 +336,7 @@ class Conversation:
                 raise ValueError("Invalid saved reasoning effort.")
             choice.setdefault("effort", None)
         obj = cls(directory, data)
-        for key in ("role_changes", "replacement_pending", "user_instructions", "reopenings"):
+        for key in ("role_changes", "replacement_pending", "user_instructions", "reopenings", "provider_runs"):
             if not isinstance(data.get(key, []), list):
                 raise ValueError(f"Invalid saved {key}.")
             data.setdefault(key, [])
@@ -556,9 +580,13 @@ class Conversation:
                 prev_n = n
 
     @property
+    def panel(self):
+        return self.data.get("schema_version") == 4
+
+    @property
     def chat(self):
         """True for a conversation without a reviewer: one agent and no protocol logs."""
-        return self.data["roles"]["reviewer"] is None
+        return not self.panel and self.data["roles"]["reviewer"] is None
 
     @property
     def chat_origin(self):

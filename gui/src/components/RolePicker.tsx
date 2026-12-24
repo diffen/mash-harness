@@ -20,6 +20,7 @@ function catalogEfforts(catalog: Catalog, model: string | null): EffortOptions |
 export function RolePicker({
   role,
   label,
+  labelAction,
   providerRef,
   value,
   onChange,
@@ -29,6 +30,7 @@ export function RolePicker({
 }: {
   role: Role;
   label?: string;
+  labelAction?: ReactNode;
   providerRef?: Ref<HTMLSelectElement>;
   value: RoleChoice;
   onChange: (v: RoleChoice) => void;
@@ -85,7 +87,8 @@ export function RolePicker({
       <legend className="sr-only">{heading}</legend>
       <div className="mb-2 flex items-center gap-2">
         <span className="h-3 w-1 rounded-full bg-(--role)" aria-hidden />
-        <span className="font-bold text-(--role)">{heading}</span>
+        <span className="min-w-0 break-words font-bold text-(--role)">{heading}</span>
+        {labelAction}
       </div>
       <div className="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_1.4fr_1fr]">
         <Field label="Provider" hint={providerHint(providerList, value.provider)}>

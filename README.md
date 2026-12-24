@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/diffen/homebrew-mash/releases/download/v0.1.32/mash-0.1.32-macos-arm64.dmg"><strong>Download</strong></a> &nbsp; · &nbsp;
+  <a href="https://github.com/diffen/homebrew-mash/releases/download/v0.1.33/mash-0.1.33-macos-arm64.dmg"><strong>Download</strong></a> &nbsp; · &nbsp;
   <a href="#get-started">Get started</a> &nbsp; · &nbsp;
   <a href="#use-mash-on-your-phone">Set up on your phone</a> &nbsp; · &nbsp;
   <a href="LICENSE">MIT license</a>
@@ -25,7 +25,8 @@ https://github.com/user-attachments/assets/d1066514-1a6e-411f-9adb-806636d59c87
 * **Catch bugs before you ship.** The reviewer checks the code against your request and can run tests. If it finds a blocker, Mash sends the review to the implementer and starts another check after the fix.
 * **Skip the copy and paste.** Mash passes the logs between agents and shares your answers with both. You can see what changed, what failed and how the team fixed it.
 * **Start with one agent.** Talk through an idea in chat. Select **Add reviewer** when you want a second opinion on the work so far.
-* **Find past work across providers.** Search a project’s chats, tasks and reviews, even if you forget which agent you used.
+* **Discuss an idea with a panel.** In a [source build](REFERENCE.md#build-from-source), choose [Brainstorm](REFERENCE.md#brainstorm-with-a-panel). Ask two or more agents to compare ideas. You can ask one member directly or let the group take turns until everyone passes.
+* **Find past work across providers.** Search a project’s chats, brainstorms, tasks and reviews, even if you forget which agent you used.
 * **Keep working from your phone.** Start a conversation, answer a question or approve a tool request from your phone. Tailscale connects you privately to your Mac, where the agents keep running.
 
 ## Get started
@@ -61,7 +62,7 @@ To remove the app and terminal command, run `brew uninstall --cask diffen/mash/m
 
 ### Or download the app
 
-[Download the DMG for Apple Silicon](https://github.com/diffen/homebrew-mash/releases/download/v0.1.32/mash-0.1.32-macos-arm64.dmg). Open it and drag `mash.app` to **Applications**. The app also needs [Python 3.11 or later](https://www.python.org/downloads/macos/).
+[Download the DMG for Apple Silicon](https://github.com/diffen/homebrew-mash/releases/download/v0.1.33/mash-0.1.33-macos-arm64.dmg). Open it and drag `mash.app` to **Applications**. The app also needs [Python 3.11 or later](https://www.python.org/downloads/macos/).
 
 If macOS cannot verify the developer, go to **System Settings → Privacy & Security → Open Anyway**.
 

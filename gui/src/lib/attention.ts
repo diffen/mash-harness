@@ -2,6 +2,7 @@
 // the notices, and `npm test` tests these rules.
 
 import { taskLabel } from "./attachments.ts";
+import { panelName } from "./providers.ts";
 import type { RequestEvent, Role, Summary, WorkerStatus } from "./types";
 
 export interface Notice {
@@ -27,10 +28,10 @@ export function clip(text: string, max: number): string {
   return `${line.slice(0, end).trimEnd()}…`;
 }
 
-const roleName = (role: Role | undefined) => (role === "reviewer" ? "Reviewer" : "Implementer");
+const roleName = (role: Role | undefined) => role && /^Agent[0-9]+$/.test(role) ? role : (role === "reviewer" ? "Reviewer" : "Implementer");
 
 function conversationLine(summary: Summary | undefined) {
-  return summary ? `${summary.chat ? "Chat" : "Task"}: ${clip(summary.name || taskLabel(summary.task), 90)}` : "";
+  return summary ? `${summary.mode === "brainstorm" ? "Brainstorm" : summary.chat ? "Chat" : "Task"}: ${clip(summary.name || taskLabel(summary.task), 90)}` : "";
 }
 
 function join(...lines: string[]) {
@@ -48,16 +49,17 @@ function field(lines: string[], name: string): string {
 export function requestNotice(conversation: string, summary: Summary | undefined, request: RequestEvent): Notice {
   const key = `request:${conversation}:${request.id}`;
   const base = { conversation, key, urgent: true };
+  const speaker = "role" in request && summary?.panel ? panelName(summary.panel, request.role) : undefined;
   switch (request.kind) {
     case "permission": {
       const tool = field(request.lines, "Tool");
       const action = field(request.lines, "Action");
       const what = clip([tool, action].filter(Boolean).join(": "), 120);
-      return { ...base, title: `${roleName(request.role)} asks for permission`, body: join(what, conversationLine(summary)) };
+      return { ...base, title: `${speaker ?? roleName(request.role)} asks for permission`, body: join(what, conversationLine(summary)) };
     }
     case "questions": {
       const count = request.items.length;
-      const title = count > 1 ? `${roleName(request.role)} asks ${count} questions` : `${roleName(request.role)} asks a question`;
+      const title = `${speaker ?? roleName(request.role)} asks ${count > 1 ? count + " questions" : "a question"}`;
       const first = request.items[0]?.text || request.message;
       return { ...base, title, body: join(clip(first ?? "", 120), conversationLine(summary)) };
     }
@@ -199,6 +201,27 @@ export function detect(
   }
   for (const [id, summary] of Object.entries(next.summaries)) {
     const before = prev.summaries[id];
+    const panel = summary.panel_status ?? summary.panel;
+    if (panel) {
+      const previousPanel = before?.panel_status ?? before?.panel;
+      const failed = panel.reason.endsWith("needs attention");
+      if (
+        previousPanel?.phase === "running" &&
+        !next.workers[id]?.pending_request &&
+        ((panel.phase === "idle" &&
+          ["Everyone passed", "Round limit reached", "Request served"].includes(panel.reason)) ||
+          failed)
+      ) {
+        notices.push({
+          conversation: id,
+          key: `panel:${id}:${panel.run}:${failed ? panel.revision : "end"}`,
+          title: failed ? panel.reason : "Brainstorm finished",
+          body: join(panel.reason, conversationLine(summary)),
+          urgent: failed,
+        });
+      }
+      continue;
+    }
     // Only a change in this window. Tasks that were complete before do not notify.
     if (before && before.status !== "completed" && summary.status === "completed") {
       notices.push(completedNotice(id, summary));

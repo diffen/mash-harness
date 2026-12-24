@@ -1,7 +1,7 @@
 import { RenameButton } from "./RenameDialog";
+import { panelName } from "../lib/providers";
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type RefObject } from "react";
 import {
-  Check,
   ChevronDown,
   ChevronRight,
   CircleSlash,
@@ -9,7 +9,6 @@ import {
   EyeOff,
   Folder,
   FolderPlus,
-  MessageSquare,
   MoreHorizontal,
   PanelLeftClose,
   PanelLeftOpen,
@@ -38,18 +37,22 @@ import { dropSlot, moveProject, orderProjects } from "../lib/projectOrder";
 import { focusIfLost, focusSoon } from "../focus";
 import type { Project, Summary, WorkerStatus } from "../lib/types";
 import { DeleteTaskDialog } from "./DeleteTaskDialog";
-import { Button, IconButton } from "./ui";
+import { Button, IconButton, ModeIcon } from "./ui";
 
 export function StateMark({ summary, worker }: { summary: Summary; worker?: WorkerStatus }) {
   const state = conversationState(summary, worker);
+  const mode = summary.mode ?? (summary.chat ? "chat" : "task");
+  const chatWarning = mode === "chat" && state === "ready" && summary.chat_turn_count > 0 && summary.last_chat_outcome !== "replied";
+  return <ModeIcon mode={mode} size={mode === "task" ? 18 : 15} color={chatWarning ? "text-wait" : undefined} />;
+}
+
+export function ActivityMark({ summary, state }: { summary: Summary; state: ReturnType<typeof conversationState> }) {
   const role = summary.current_role ?? summary.next_role ?? "implementer";
   switch (state) {
     case "waiting":
       return <span className="pulse-wait h-2 w-2 shrink-0 rounded-full bg-wait" />;
     case "running":
       return <span className={`role-${role} h-3 w-3 shrink-0 animate-spin rounded-full border-2 border-(--role) border-t-transparent`} />;
-    case "done":
-      return <Check size={13} className="shrink-0 text-pass" />;
     case "blocked":
       return <span className="h-2 w-2 shrink-0 rounded-sm bg-block" />;
     case "stopped":
@@ -57,13 +60,18 @@ export function StateMark({ summary, worker }: { summary: Summary; worker?: Work
     case "aborted":
       return <CircleSlash size={12} className="shrink-0 text-faint" />;
     default:
-      // A chat waits for the next message.
-      if (summary.chat) return <MessageSquare size={12} className={`shrink-0 ${summary.last_chat_outcome === "replied" || summary.chat_turn_count === 0 ? "text-muted" : "text-wait"}`} />;
-      return <span className="h-2 w-2 shrink-0 rounded-full border-[1.5px] border-faint" />;
+      return null;
   }
 }
 
 export function stateText(summary: Summary, worker?: WorkerStatus) {
+  if (summary.panel_status) {
+    const { waiting, working, reason } = summary.panel_status;
+    const display = (name: string) => summary.panel ? panelName(summary.panel, name) : name;
+    if (waiting) return display(waiting) + " waiting for you";
+    if (working.length) return (working.length > 1 ? working.length + " agents" : display(working[0])) + " working";
+    return "Brainstorm · " + (reason.replace(/^Agent\d+\b/, display) || "Starting");
+  }
   const state = conversationState(summary, worker);
   if (summary.chat && state === "ready") {
     return summary.last_chat_outcome === "failed" ? "Chat: the last turn failed"
@@ -82,6 +90,7 @@ export function stateText(summary: Summary, worker?: WorkerStatus) {
 }
 
 const menuItem = "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[13px] enabled:hover:bg-sunk disabled:opacity-50";
+const rowIconColumn = "flex w-4.5 shrink-0 justify-center";
 
 function TaskRow({
   summary,
@@ -107,7 +116,7 @@ function TaskRow({
   const [menu, setMenu] = useState<"above" | "below" | null>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const menuId = "task-actions-" + summary.id;
-  const kind = summary.chat ? "chat" : "task";
+  const kind = summary.mode ?? (summary.chat ? "chat" : "task");
   return (
     <li
       className={"group relative flex items-center rounded-lg " + (current ? "bg-side-active" : "hover:bg-side-hover")}
@@ -128,10 +137,11 @@ function TaskRow({
         aria-current={current ? "page" : undefined}
         className={"flex min-w-0 flex-1 items-center gap-2.5 rounded-lg py-1.5 pl-8 pr-1 text-left text-[13px]" + (hidden ? " text-faint" : "")}
       >
-        <span className="flex w-3 justify-center" aria-label={status}>
+        <span className={rowIconColumn} role="img" aria-label={`${kind} · ${status}`}>
           <StateMark summary={summary} worker={worker} />
         </span>
         <span className="min-w-0 flex-1 truncate">{summary.name || taskLabel(summary.task)}</span>
+        <ActivityMark summary={summary} state={state} />
         {favorite && (
           <span className={"shrink-0 " + (hidden ? "text-wait opacity-60" : "text-wait")} aria-label="Favorite">
             <Star size={12} className="fill-current" aria-hidden />
@@ -246,7 +256,7 @@ function DraftRow({ id, project, current, focusProjectRow }: { id: string; proje
         aria-current={current ? "page" : undefined}
         className="flex min-w-0 flex-1 items-center gap-2.5 rounded-lg py-1.5 pl-8 pr-1 text-left text-[13px]"
       >
-        <span className="flex w-3 justify-center">
+        <span className={rowIconColumn}>
           {starting ? (
             <span className="h-3 w-3 shrink-0 animate-spin rounded-full border-2 border-muted border-t-transparent" />
           ) : warning ? (

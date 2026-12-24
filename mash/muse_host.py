@@ -498,8 +498,10 @@ class MuseHost(Host):
                         turn.status = CANCELLED
                     else:
                         turn.status = FAILED
-                        if params.get("error"):
-                            turn.errors.append(str(params["error"])[:500])
+                        error = params.get("error")
+                        if error:
+                            message = error.get("message") if isinstance(error, dict) else None
+                            turn.errors.append(str(message or error)[:500])
                     if self.cancel_requested:
                         turn.status = CANCELLED
                     terminal_received = True

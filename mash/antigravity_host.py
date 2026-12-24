@@ -312,6 +312,7 @@ class AntigravityHost(Host):
                 raise HostStartError(f"{self.LABEL} does not offer effort {self.effort} for {self.resolved_model}.")
             session = self._set_config(self.EFFORT_ID, self.effort)
         self.effort_option = config_option(session, self.EFFORT_ID)
+        self.resolved_effort = self.effort_option.get("currentValue")
         self.start_info = {"args": self.args, "host": self.HOST_DESCRIPTION, "resume": resume}
         return self.start_info
 
@@ -555,6 +556,8 @@ class AntigravityHost(Host):
             self._turn = None
 
     def _update(self, update, turn):
+        self.resolved_model = config_option(update, "model").get("currentValue") or self.resolved_model
+        self.resolved_effort = config_option(update, self.EFFORT_ID).get("currentValue") or self.resolved_effort
         kind = update.get("sessionUpdate")
         if not kind:
             return

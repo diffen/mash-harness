@@ -108,7 +108,17 @@ def gui_text(text):
     return COMMAND_NAMES.sub(lambda m: f"Run {m[1]}", text).strip()
 
 
-def summary(c):
+def chat_run(run):
+    """Return only the display fields for one Chat dispatch."""
+    if (isinstance(run, dict) and run.get("mode") == "chat" and type(run.get("turn")) is int
+            and isinstance(run.get("provider"), str)):
+        model = run.get("model")
+        return dict(number=run["turn"], provider=safe_text(run["provider"]),
+                    model=safe_text(model) if isinstance(model, str) else None)
+    return None
+
+
+def summary(c, *, detail=True):
     """Return the conversation fields that the GUI shows."""
     d = c.data
     blockers = None
@@ -124,7 +134,17 @@ def summary(c):
             "current_role", "roles", "yolo", "max_reviews", "accepted_turns",
             "completion_reason", "pending_review_limit_decision", "created_at", "updated_at")
     out = {key: d.get(key) for key in keys}
+    if c.panel:
+        from .brainstorm import panel_status, snapshot
+        out.update(mode="brainstorm", panel_status=panel_status(d["brainstorm"]))
+        if detail:
+            out["panel"] = snapshot(d["brainstorm"], d["workspace"], c.directory)
+    else:
+        out["mode"] = "chat" if c.chat else "task"
     turns = d.get("chat_turns") or []
+    runs = d.get("provider_runs")
+    if turns and runs and (latest := chat_run(runs[-1])):
+        out["last_chat_run"] = latest
     raw_resume_error = d.get("resume_error") or {r: None for r in ROLES}
     resume_error = {
         r: (gui_text(safe_text(raw_resume_error.get(r))) if raw_resume_error.get(r) else None)
@@ -376,11 +396,17 @@ class RemoteUI(UI):
             with self.lock:
                 self.end_stream()
                 request = {"type": "request", "id": self.next_id(), "kind": kind, **body}
+                if getattr(self, "panel_attempt", None):
+                    request.update(attempt=self.panel_attempt,role=self.panel_member)
                 published = request
                 self.pending = request
                 self.emit(request)
             while True:
                 msg = self.answers.get()
+                if msg.get("cancel_panel"):
+                    if msg.get("attempt") == getattr(self, "panel_attempt", None):
+                        raise InterruptedError("Stopped.")
+                    continue
                 if msg.get("request_id") == request["id"]:
                     value = msg.get("value")
                     cancelled = False
@@ -575,6 +601,8 @@ class Worker:
         self.ui = RemoteUI(self.emit, debug=args.debug, next_id=self.next_seq, on_saved=self.saved)
         self.steering = None
         self.ui.open_steering = self.open_steering
+        self.ui.panel_activity = lambda attempt, text: self.write(
+            dict(type="panel_activity", attempt=attempt, text=text))
         argv = ["--workspace", args.workspace, "--state-dir", args.state_dir]
         self.app = Application(parser().parse_args(argv), read_config(), self.ui)
         # The GUI header shows the roles, limits, and state. Do not repeat them.
@@ -660,7 +688,9 @@ class Worker:
             if not isinstance(msg, dict):
                 continue
             kind = msg.get("type")
-            if kind == "answer":
+            if kind == "panel":
+                self.panel_control(msg["params"], live=True)
+            elif kind == "answer":
                 self.ui.answers.put(msg)
             elif kind == "interrupt":
                 self.cancel(msg.get("upto"))
@@ -681,13 +711,46 @@ class Worker:
         if self.busy:
             os.kill(os.getpid(), signal.SIGINT)
 
+    def panel_control(self, params, live=False):
+        from .brainstorm import LIVE, Panel
+        panel = self.app.engine
+        try:
+            if not isinstance(panel, Panel):
+                raise ValueError("Open a brainstorm.")
+            if live and (params["action"] not in LIVE or not panel.running):
+                raise ValueError("Refresh the current run.")
+            receipt = panel.control(**params)
+        except (KeyError, ValueError, OSError, RuntimeError, TypeError) as exc:
+            self.write(dict(type="panel_result", operation=params["operation"], error=str(exc)))
+            return
+        self.write(dict(type="panel_result", operation=params["operation"], receipt=receipt))
+        if not live and panel.p["phase"] == "running":
+            panel.run()
+
     def handle(self, name, params):
         app = self.app
+        if name == "panel":
+            return self.panel_control(params)
         if name == "start":
             if app.engine is not None:
                 raise ValueError("This worker already has a conversation.")
             settings = params.get("settings") or {}
+            if settings.get("mode") == "brainstorm":
+                from .brainstorm import check_config
+                if "roles" in settings or "max_reviews" in settings or type(settings.get("yolo", False)) is not bool:
+                    raise ValueError("Invalid panel settings.")
+                for name, row in check_config(settings.get("brainstorm")).items():
+                    check_provider(name, row["provider"])
+                topic = str(params.get("task") or "").strip()
+                if not topic:
+                    raise ValueError("Enter a discussion topic.")
+                return app.start_panel(topic, settings["brainstorm"], settings.get("yolo", False))
+            if "brainstorm" in settings or settings.get("mode") not in (None, "chat", "task"):
+                raise ValueError("Invalid conversation mode.")
             given = settings.get("roles") or {}
+            if settings.get("mode") and (not isinstance(given, dict) or "reviewer" not in given or
+                    (given["reviewer"] is None) != (settings["mode"] == "chat")):
+                raise ValueError("The selected mode and reviewer do not agree.")
             for role in ROLES:
                 choice = given.get(role)
                 if role == "reviewer" and role in given and choice is None:

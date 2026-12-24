@@ -249,6 +249,7 @@ class Host:
         self.steering = None
         self._active_tools: set[str] = set()
         self.resolved_model: str | None = None
+        self.resolved_effort: str | None = None
 
     # -- helpers ---------------------------------------------------------
     def _spawn(self, args: list[str], cwd: Path) -> None:
@@ -317,6 +318,8 @@ class Host:
         raise NotImplementedError
 
     def check_effort(self, reported):
+        if isinstance(reported, str) and reported.strip():
+            self.resolved_effort = reported.strip()
         if self.effort and isinstance(reported, str) and reported != self.effort:
             raise HostStartError(f"{self.provider} applied effort {reported}; mash requested {self.effort}.")
 
@@ -584,13 +587,15 @@ class ClaudeHost(Host):
                 f"stderr={err[-6:]}")
         self.start_info = {"args": self.args, "resume": resume,
                            "host": self.HOST_DESCRIPTION}
-        if self.effort:
-            rpc = JsonRpc(self.proc)
-            deadline = time.monotonic() + 20
-            for subtype in ("initialize", "get_settings"):
-                rid = "mash-effort-" + subtype
-                self.proc.send_line({"type": "control_request", "request_id": rid,
-                                    "request": {"subtype": subtype}})
+        rpc = JsonRpc(self.proc)
+        deadline = time.monotonic() + 20
+        for subtype in ("initialize", "get_settings"):
+            rid = "mash-effort-" + subtype
+            self.proc.send_line({"type": "control_request", "request_id": rid,
+                                 "request": {"subtype": subtype}})
+            # Only an explicit effort must be verified before sending the prompt.
+            # Otherwise leave all messages (including resume events) to run_turn.
+            if self.effort:
                 while time.monotonic() < deadline:
                     msg = rpc.read_message(TICK)
                     if msg is None:
@@ -603,13 +608,22 @@ class ClaudeHost(Host):
                         continue
                     response = msg.get("response") or {}
                     if msg.get("type") == "control_response" and response.get("request_id") == rid:
-                        if response.get("subtype") == "success" and subtype == "get_settings":
-                            applied = (response.get("response") or {}).get("applied") or {}
-                            self.check_effort(applied.get("effort"))
+                        self._record_settings(response)
                         break
                 else:
                     raise HostStartError("Claude did not answer the effort check.")
         return self.start_info
+
+    def _record_settings(self, response):
+        if response.get("request_id") != "mash-effort-get_settings" or response.get("subtype") != "success":
+            return
+        data = response.get("response")
+        applied = data.get("applied") if isinstance(data, dict) else None
+        if not isinstance(applied, dict):
+            return
+        self.check_effort(applied.get("effort"))
+        if not self.resolved_model and isinstance(applied.get("model"), str):
+            self.resolved_model = applied["model"]
 
     def _send_reply(self, req: Req, decision: Decision) -> None:
         if decision.action == "deny":
@@ -988,6 +1002,10 @@ class ClaudeHost(Host):
                 subtype = str(msg.get("subtype") or "")
                 label = f"{kind}/{subtype}" if subtype else kind
                 self._log(label)
+                if kind == "control_response" and isinstance(msg.get("response"), dict) and msg["response"].get("request_id") in (
+                        "mash-effort-initialize", "mash-effort-get_settings"):
+                    self._record_settings(msg["response"])
+                    continue
                 earlier = self._earlier_output(msg)
                 if earlier is None:
                     if self._check_session_id(msg, turn):
@@ -1197,6 +1215,11 @@ class CodexHost(Host):
         args += ["app-server", "--listen", "stdio://"]
         return args
 
+    def _turn_settings(self, turn):
+        self.check_effort(turn.get("reasoningEffort"))
+        if isinstance(turn.get("model"), str) and turn["model"]:
+            self.resolved_model = turn["model"]
+
     def thread_config(self) -> dict[str, Any]:
         config: dict[str, Any] = dict(self.config_overrides)
         if self.effort:
@@ -1251,12 +1274,13 @@ class CodexHost(Host):
                 raise SessionUnavailableError(f"codex {method} error: {started['error']}")
             raise HostStartError(f"codex {method} error: {started['error']}")
         thread = (started.get("result") or {}).get("thread") or {}
-        self.check_effort((started.get("result") or {}).get("reasoningEffort"))
+        settings = started.get("result") or {}
+        self.check_effort(settings.get("reasoningEffort") or thread.get("reasoningEffort"))
         self.session_id = thread.get("id")
         if resume and self.session_id and self.session_id != resume:
             raise HostResumeError(f"Codex returned session ID {self.session_id}; mash requested {resume}.")
         self.model = thread.get("model") or self.model
-        self.resolved_model = thread.get("model") or self.model
+        self.resolved_model = settings.get("model") or thread.get("model")
         self.start_info = {
             "args": self.args, "host": self.HOST_DESCRIPTION, "method": method,
             "params": params, "thread": thread,
@@ -1510,6 +1534,7 @@ class CodexHost(Host):
                         self._turn_in_flight = False
                         break
                     self.turn_id = turn.turn_id = turn_id
+                    self._turn_settings(result_turn)
                     self.turn_accepted = True
                     self._log("turn/start:result")
                     continue
@@ -1546,7 +1571,7 @@ class CodexHost(Host):
                 if request and method:
                     self._on_server_request(msg, method, params, policy)
                     continue
-                self.check_effort((params.get("turn") or {}).get("reasoningEffort"))
+                self._turn_settings(params.get("turn") or {})
                 if method == "item/agentMessage/delta":
                     turn.text += str(params.get("delta") or "")
                 elif method in {"item/started", "item/completed"}:
@@ -1856,7 +1881,8 @@ class GrokHost(Host):
             if config_option(result, key).get("currentValue") != value:
                 raise HostStartError(f"Grok did not confirm {key}: {value}.")
         models = result.get("models") or {}
-        self.resolved_model = self.model or models.get("currentModelId")
+        self.resolved_model = config_option(result, "model").get("currentValue") or self.model or models.get("currentModelId")
+        self.check_effort(config_option(result, "reasoning_effort").get("currentValue"))
         self.start_info = {
             "args": self.args, "host": self.HOST_DESCRIPTION, "method": method,
             "client_capabilities": self.client_capabilities(),
@@ -2144,6 +2170,7 @@ class GrokHost(Host):
             self._approved_writes = [(tool, key) for tool, key in self._approved_writes
                                      if tool != update.get("toolCallId")]
         self.check_effort(config_option(update, "reasoning_effort").get("currentValue"))
+        self.resolved_model = config_option(update, "model").get("currentValue") or self.resolved_model
         kind = str(update.get("sessionUpdate") or "")
         if kind == "agent_message_chunk":
             turn.text += str((update.get("content") or {}).get("text") or "")

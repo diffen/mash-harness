@@ -31,12 +31,12 @@ from .speech import (
 )
 from .task_search import ALL_SOURCES, DEFAULT_LIMIT, DEFAULT_SOURCES, MAX_LIMIT, search_project_tasks
 from .state import Conversation, atomic_write, read_name, list_conversations, valid_steer_id
-from .gui_worker import JOURNAL, STEER_PROVIDERS, gui_providers, read_gui_settings, summary
+from .gui_worker import JOURNAL, STEER_PROVIDERS, chat_run, gui_providers, read_gui_settings, summary
 from .output import Output, run_and_exit
 from .ui import safe_text
 from .usage import provider_usage
 
-PROTOCOL_VERSION = 11
+PROTOCOL_VERSION = 12
 # Commands of a chat (a conversation without a reviewer). See PROTOCOL.md 4.2.2.
 CHAT_COMMANDS = {"message", "add_reviewer", "reinstate_review", "set_role", "reset_session", "yolo"}
 
@@ -96,6 +96,8 @@ class WorkerProxy:
         self.exits_when_complete = not completed
         self.errors = []
         self.held = []
+        self.panel_waiters = {}
+        self.panel_activity = {}
         self.send_lock = threading.Lock()
         # -P: do not put the current directory on sys.path. The worker must run
         # the mash package of this server, not code from the project folder.
@@ -220,6 +222,7 @@ class WorkerProxy:
             # numbered command. Finishing that open does not free the worker.
             busy = self.alive and (self.next_command == 0 or bool(self.outstanding) or self.busy)
             return {"command_token": self.command_token, "alive": self.alive, "busy": busy, "pending_request": self.pending_request,
+                    **({"panel_activity": self.panel_activity} if self.panel_activity else {}),
                     "supports_steer": self.supports_steer, "steer_target": self.steer_target,
                     "can_steer": bool(self.steer_target and self.busy and not self.pending_request),
                     "version": self.version}
@@ -248,7 +251,15 @@ class WorkerProxy:
             except ValueError:
                 continue
             kind = msg.get("type")
-            if kind == "steering":
+            if kind == "panel_result":
+                with self.lock:
+                    waiter = self.panel_waiters.get(msg["operation"])
+                    if waiter:
+                        waiter.put(msg)
+            elif kind == "panel_activity":
+                self._update(panel_activity={**self.panel_activity, msg["attempt"]: msg["text"]})
+                self._status()
+            elif kind == "steering":
                 with self.lock:
                     if msg["command"] not in self.outstanding or msg["command"] <= self.interrupted:
                         continue
@@ -281,6 +292,12 @@ class WorkerProxy:
                 self._status()
             elif kind == "state":
                 self.state = msg.get("conversation")
+                if self.panel_activity:
+                    turns = self.state.get("panel", {}).get("turns", [])
+                    live = {t["attempt"] for t in turns if t["state"] in ("working", "waiting", "queued")}
+                    if self.panel_activity.keys() - live:
+                        self._update(panel_activity={k: v for k, v in self.panel_activity.items() if k in live})
+                        self._status()
                 if self.conversation_id:
                     self.server.notify("conversation", self.state)
             elif kind == "busy":
@@ -304,6 +321,8 @@ class WorkerProxy:
         self._settle_steers(None)
         with self.lock:
             self.outstanding.clear()
+            for waiter in self.panel_waiters.values():
+                waiter.put(dict(error="The worker stopped. Check saved panel state before retrying."))
         code = self.proc.wait()
         how = "normally" if code == 0 else f"with signal {-code}" if code < 0 else f"with exit code {code}"
         self.server.log(f"Worker {self.proc.pid} ({self.conversation_id or 'no conversation'}) stopped {how}.")
@@ -490,7 +509,7 @@ class Server:
         yolo = preferences.get("yolo") is True
         # Earlier versions used one agent and permission setting for both modes.
         default_mode = preferences.get("default_mode")
-        if default_mode not in ("chat", "task"):
+        if default_mode not in ("chat", "task", "brainstorm"):
             default_mode = "chat" if d["roles"]["reviewer"] is None else "task"
         try:
             chat_agent = self.default_choice(preferences.get("chat_agent"), "chat agent")
@@ -518,8 +537,21 @@ class Server:
         if not isinstance(search_include_hidden, bool):
             search_include_hidden = True
         speech = public_speech_preferences(preferences.get("speech"))
+        panel = {}
+        if "brainstorm" in preferences:
+            from .brainstorm import check_config
+            try:
+                choices = check_config(preferences["brainstorm"])
+                for role, choice in choices.items():
+                    self.default_choice(choice,role)
+                panel["brainstorm"] = dict(preferences["brainstorm"], members=list(choices.values()))
+            except (ValueError, RpcError):
+                self.log("Invalid Brainstorm defaults. Select the agents again.")
+        if type(preferences.get("brainstorm_yolo")) is bool:
+            panel["brainstorm_yolo"] = preferences["brainstorm_yolo"]
         return {"roles": d["roles"], "max_reviews": limit, "yolo": yolo, "completion_chime": chime,
                 "default_mode": default_mode, "chat_agent": chat_agent, "chat_yolo": chat_yolo,
+                **panel,
                 "input_chime": input_chime, "file_link_handler": file_link_handler,
                 "task_output_mode": task_output_mode,
                 "search_sources": search_sources, "search_include_hidden": search_include_hidden,
@@ -539,9 +571,19 @@ class Server:
                     continue
                 roles[role] = self.default_choice(choice, role)
         preferences = {}
+        if "brainstorm" in params:
+            from .brainstorm import check_config
+            choices = check_config(params["brainstorm"])
+            for role, choice in choices.items():
+                self.default_choice(choice, role)
+            preferences["brainstorm"] = dict(params["brainstorm"], members=list(choices.values()))
+        if "brainstorm_yolo" in params:
+            if type(params["brainstorm_yolo"]) is not bool:
+                raise RpcError("Invalid Brainstorm YOLO setting.")
+            preferences["brainstorm_yolo"] = params["brainstorm_yolo"]
         if "default_mode" in params:
-            if params["default_mode"] not in ("chat", "task"):
-                raise RpcError("Select chat or task as the default mode.")
+            if params["default_mode"] not in ("chat", "task", "brainstorm"):
+                raise RpcError("Select a conversation mode.")
             preferences["default_mode"] = params["default_mode"]
         if "chat_agent" in params:
             preferences["chat_agent"] = self.default_choice(params["chat_agent"], "chat agent")
@@ -1045,7 +1087,7 @@ class Server:
             hidden_ids=hidden_ids,
             include_hidden=include_hidden,
             limit=limit,
-            describe=self.describe,
+            describe=lambda c: self.describe(c, detail=False),
         )
 
     def m_conversations_list(self, params):
@@ -1056,15 +1098,26 @@ class Server:
         for c in list_conversations(self.state_dir):
             if workspace and c.data["workspace"] != workspace:
                 continue
-            out.append(self.describe(c))
+            out.append(self.describe(c, detail=False))
         return out
 
-    def describe(self, c):
-        data = summary(c)
+    def describe(self, c, *, detail=True):
+        data = summary(c, detail=detail)
         # Take the version first. A worker that starts after this point sends
         # notifications with larger versions, so the client keeps those.
         version = self.next_version()
         worker = self.worker(c.data["id"], start=False)
+        if c.panel and not worker:
+            # The owner commits this recovery before it accepts a command.
+            # A read alone must not start a worker or write the record.
+            from copy import deepcopy
+            from .brainstorm import panel_status, recover, snapshot
+            p = deepcopy(c.data["brainstorm"])
+            if recover(p, preview=True):
+                p["revision"] += 1
+                data["panel_status"] = panel_status(p)
+                if detail:
+                    data["panel"] = snapshot(p, c.data["workspace"], c.directory)
         data["worker"] = worker.snapshot() if worker else {"alive": False, "busy": False, "pending_request": None,
                                                             "supports_steer": False, "can_steer": False,
                                                             "steer_target": None, "version": version}
@@ -1092,9 +1145,12 @@ class Server:
             logs.append({"turn_number": turn["turn_number"], "role": turn["role"],
                          "path": str(c.exchange_log_path(turn["turn_number"], turn["role"])), "text": safe_text(text)})
         chat = []
+        runs = {item["number"]: item for run in c.data.get("provider_runs", []) if (item := chat_run(run))}
         for record in c.chat_records():
             chat.append({key: safe_text(record[key]) if isinstance(record[key], str) else record[key]
                          for key in ("number", "after_turn_number", "message", "reply", "outcome", "started_at", "ended_at")})
+            if record["number"] in runs:
+                chat[-1].update(runs[record["number"]])
             if "steer_id" in record:
                 chat[-1]["steer_id"] = record["steer_id"]
             if record.get("steers"):
@@ -1176,6 +1232,42 @@ class Server:
                 raise RpcError("\n".join(worker.errors) or "The conversation did not start.")
         return {"id": worker.conversation_id}
 
+    def m_conversation_brainstorm_control(self, params):
+        from .brainstorm import CONTROLS, LIVE
+        c = self.load(params.get("id"))
+        data = dict(params.get("control") or {})
+        op = data.get("operation")
+        if (not c.panel or not isinstance(op, str) or not op or not isinstance(data.get("action"), str)
+                or data["action"] not in CONTROLS
+                or any(type(data.get(k)) is not int for k in ("revision","run"))):
+            raise RpcError("Invalid panel control.")
+        worker = self.worker(c.data["id"])
+        waiter = queue.Queue()
+        with worker.lock:
+            if worker.closing:
+                raise RpcError("The worker is stopping.")
+            if op in worker.panel_waiters:
+                raise RpcError("Operation pending.")
+            worker.panel_waiters[op] = waiter
+            live = bool(worker.outstanding)
+        try:
+            if live:
+                if data["action"] not in LIVE:
+                    raise RpcError("Wait for the active turns.")
+                worker.send(dict(type="panel", params=data))
+            else:
+                worker.command("panel", data)
+            try:
+                result = waiter.get(timeout=30)
+            except queue.Empty:
+                raise RpcError("Check the discussion before retrying this operation.")
+            if "error" in result:
+                raise RpcError(result["error"])
+            return result["receipt"]
+        finally:
+            with worker.lock:
+                worker.panel_waiters.pop(op, None)
+
     def m_conversation_command(self, params):
         name = params.get("name")
         if name not in {"run", "yolo", "max_reviews", "clarify", "abort", "set_role", "reopen", "enter_chat", "reset_session"} | CHAT_COMMANDS:
@@ -1193,6 +1285,8 @@ class Server:
             # The new worker takes its own lock before opening saved state.
             with Conversation.claim(c.directory):
                 pass
+        if c.panel:
+            raise RpcError("Use Brainstorm controls.")
         chat = c.chat
         if chat and name not in CHAT_COMMANDS:
             raise RpcError(
@@ -1264,6 +1358,8 @@ class Server:
         if not valid_steer_id(steer_id) or not valid_steer_id(target):
             raise RpcError("Invalid message ID or turn.")
         c = self.load(cid)
+        if c.panel:
+            raise RpcError("Use the Brainstorm message control.")
         if c.has_steer(steer_id):
             raise RpcError("This message was already saved.")
         # The role may have changed while the client prepared files. Only

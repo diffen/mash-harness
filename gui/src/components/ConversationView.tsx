@@ -1,6 +1,6 @@
-import { RenameButton } from "./RenameDialog";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
-import { Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, MessageCircleQuestion, MessageSquare, Pencil, Send, Square, Trash2, UserPlus } from "lucide-react";
+import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { providerLabel } from "../lib/providers";
+import { Check, ChevronLeft, ChevronRight, MessageCircleQuestion, MessageSquare, Pencil, UserPlus } from "lucide-react";
 import { call } from "../lib/backend";
 import { BackendReplyError } from "../lib/pending";
 import {
@@ -29,8 +29,8 @@ import {
   taskDraftKey,
   taskDraftText,
 } from "../lib/composer";
-import { mergeAttachments, splitAttachments, withAttachments } from "../lib/attachments";
-import { canReinstateOrAddReviewer, ledgerItems, reinstateInstructionsRequired, resumeRecoveryRoles, stabilizeGroups, timelineGroups, type Entry, type Group } from "../lib/merge";
+import { mergeAttachments, withAttachments } from "../lib/attachments";
+import { canReinstateOrAddReviewer, chatTurnState, conversationTurnNumbers, ledgerItems, reinstateInstructionsRequired, resumeRecoveryRoles, stabilizeGroups, timelineGroups, type ChatOutcomes, type Group } from "../lib/merge";
 import { atStripEnd, stripEdges, stripStep, type StripEdges } from "../lib/turnStrip";
 import { resolvePendingScroll } from "../lib/taskSearch";
 import { acceptedFindingTurnsKey, buildFindingsHistory, createFindingLogCache, findingsRelevantEntriesKey, logCardId, type FindingSource } from "../lib/reviewFindings";
@@ -38,6 +38,11 @@ import { reviewDecision } from "../lib/reviewLog";
 import {
   buildReferenceQaHistory,
   clampRestoredScrollTop,
+  followHistory,
+  observePinnedHistory,
+  trackHistoryScroll,
+  type HistoryPosition,
+  type ReferenceQaHistory,
   OUTPUT_MODE_LABELS,
   qaRelevantEntriesKey,
   resolveOutputMode,
@@ -45,21 +50,22 @@ import {
   TASK_OUTPUT_MODES,
 } from "../lib/timelineView";
 import { conversationState, discardAttachmentCopies, useStore, type ConversationView as View } from "../store";
-import { ROLES, type AcceptedLog, type ModeTransition, type Reopening, type Role, type RoleChoice, type Summary, type TaskOutputMode, type Detail, type SteerResult, type WorkerStatus } from "../lib/types";
-
-const IDLE: WorkerStatus = { alive: false, busy: false, pending_request: null };
-// Hide the per-conversation output selector for now. Users set the output mode in Preferences.
-const SHOW_CONVERSATION_OUTPUT_SELECTOR = false;
+import { ROLES, type AcceptedLog, type Conversion, type ModeTransition, type Role, type RoleChoice, type Summary, type TaskOutputMode, type Detail, type SteerResult, type WorkerStatus } from "../lib/types";
+import { Brainstorm } from "./Brainstorm";
 import { RequestPanel } from "./RequestPanel";
-import { ConversationFind } from "./ConversationFind";
-import { SentAttachments, stageAttachments, useComposeMessage } from "./Attachments";
+import { ConversationHeader } from "./ConversationHeader";
+import { stageAttachments, useComposeMessage } from "./Attachments";
 import { DeleteTaskDialog } from "./DeleteTaskDialog";
 import { QaHistoryDialog } from "./QaHistoryDialog";
 import { ReviewFindings, type FindingsSelection } from "./ReviewFindings";
 import { RolePicker } from "./RolePicker";
 import { TaskDescription, type TaskDescriptionHandle } from "./TaskDescription";
 import { Timeline, type LogNavigation } from "./Timeline";
-import { Button, Field, IconButton, Modal, RoleMark, Select, Toggle, roleName } from "./ui";
+import { Button, Field, IconButton, MessageActions, ModelLabel, Modal, RoleMark, Select, TurnNumbers, roleName } from "./ui";
+
+const IDLE: WorkerStatus = { alive: false, busy: false, pending_request: null };
+// Hide the per-conversation output selector for now. Users set the output mode in Preferences.
+const SHOW_CONVERSATION_OUTPUT_SELECTOR = false;
 
 // Send one conversation command. `pending` is true until the response
 // arrives, so that the controls cannot send the same command two times.
@@ -95,57 +101,6 @@ function useCommand(id: string) {
   return [command, pending] as const;
 }
 
-// The header shows up to 3 lines of the original request. Then a
-// button shows the full text, and a second button shows only 3 lines again.
-// Both forms keep the line breaks that the user typed. Thus a request with many
-// short lines also gets the button.
-function TaskTitle({ task: fullTask, workspace, ref, name }: {
-  name?: string | null;
-  task: string;
-  workspace: string;
-  ref: RefObject<HTMLHeadingElement | null>;
-}) {
-  // The attached files show as chips below the title, not as the text list.
-  const { body: task, paths } = splitAttachments(fullTask);
-  const [expanded, setExpanded] = useState(false);
-  const [clamped, setClamped] = useState(false);
-
-  // Measure only the 3-line form. The full form keeps the last result, so
-  // that the "Show less" button stays visible.
-  useLayoutEffect(() => {
-    const el = ref.current;
-    if (!el || expanded) return;
-    const measure = () => setClamped(el.scrollHeight > el.clientHeight + 1);
-    measure();
-    const observer = new ResizeObserver(measure);
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, [task, expanded, ref, name]);
-
-  return (
-    <div className="min-w-0 flex-1">
-      <h1
-        ref={ref}
-        // The full form can scroll. Keyboard users can focus it and then scroll it with the arrow keys.
-        tabIndex={expanded ? 0 : undefined}
-        className={`min-w-0 whitespace-pre-wrap break-words leading-snug ${name ? "text-[13px] text-muted" : "text-[19px] font-bold"} ${
-          expanded ? "max-h-[40vh] overflow-y-auto" : "line-clamp-3"
-        }`}
-      >
-        {name && <span className="mb-1 block text-[19px] font-bold text-ink">{name}</span>}
-        {task.trim() || (paths.length === 1 ? "Attached file" : "Attached files")}
-      </h1>
-      <SentAttachments paths={paths} workspace={workspace} className="mt-1.5" />
-      {clamped && (
-        <button className="mt-1 flex items-center gap-1 text-[12px] text-faint hover:text-muted" onClick={() => setExpanded(!expanded)} aria-expanded={expanded}>
-          {expanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
-          {expanded ? "Show less" : "Show more"}
-        </button>
-      )}
-    </div>
-  );
-}
-
 // An arrow at one side of the turn strip. Only the round button takes
 // clicks; the fade lets clicks through to the pills below it.
 function StripArrow({ side, onClick }: { side: "before" | "after"; onClick: () => void }) {
@@ -171,34 +126,36 @@ function StripArrow({ side, onClick }: { side: "before" | "after"; onClick: () =
   );
 }
 
-// The turn strip (GUI-9a): accepted turns and user follow-ups in sequence, then
-// the turn in progress or the next role. The strip stays one line and follows
-// its end, so that the newest item is visible, until the user scrolls it away
-// from the end.
-function Ledger({
+// Follow the newest turn until the user scrolls back to an earlier one.
+export function Ledger({
   summary,
   logs,
-  entries,
-  reopenings,
+  groups,
+  conversion,
+  qaHistory,
+  chatOutcomes,
   busy,
   waiting,
   onJump,
 }: {
   summary: Summary;
   logs: AcceptedLog[];
-  entries: Entry[];
-  reopenings: Reopening[];
+  groups: Group[];
+  conversion?: Conversion;
+  qaHistory: ReferenceQaHistory;
+  chatOutcomes: ChatOutcomes;
   busy: boolean;
   waiting: boolean;
   onJump: (targetId: string) => void;
 }) {
   const strip = useRef<HTMLOListElement>(null);
+  const numbers = useContext(TurnNumbers);
   const following = useRef(true);
   const [edges, setEdges] = useState<StripEdges>({ before: false, after: false });
 
   const blockers = useMemo(() => new Map(logs.filter((log) => log.role === "reviewer")
     .map((log) => [log.turn_number, reviewDecision(log.text)])), [logs]);
-  const items = ledgerItems(summary, entries, reopenings);
+  const items = useMemo(() => ledgerItems(summary, groups, conversion, qaHistory), [summary, groups, conversion, qaHistory]);
   const empty = items.length === 0;
 
   const sync = useCallback(() => {
@@ -266,10 +223,10 @@ function Ledger({
                 {connector}
                 <button
                   onClick={() => onJump(`turn-${item.turn_number}`)}
-                  title={`Turn ${item.turn_number}: ${roleName(item.role)}${item.role === "reviewer" ? (b === "Yes" ? ", blockers" : b === "No" ? ", no blockers" : "") : ""}`}
+                  title={`Turn ${numbers.task(item.turn_number)}: ${roleName(item.role)}${item.role === "reviewer" ? (b === "Yes" ? ", blockers" : b === "No" ? ", no blockers" : "") : ""}`}
                   className="flex h-8 items-center gap-1.5 rounded-full bg-(--role) pl-2.5 pr-3 text-[12px] font-bold text-(--on-role)"
                 >
-                  <span className="font-mono">{item.turn_number}</span>
+                  <span className="font-mono">{numbers.task(item.turn_number)}</span>
                   <span>{item.role === "implementer" ? "Impl" : "Review"}</span>
                   {item.role === "reviewer" && b === "Yes" && <span className="ml-0.5 rounded-full bg-white px-1.5 text-[11px] text-block">Blockers</span>}
                   {item.role === "reviewer" && b === "No" && <Check size={13} strokeWidth={3} />}
@@ -277,33 +234,60 @@ function Ledger({
               </li>
             );
           }
-          if (item.kind === "followup") {
-            const preview = item.text.replace(/\s+/g, " ").trim();
-            const title = preview ? `Follow-up ${item.number}: ${preview.length > 80 ? preview.slice(0, 79).trimEnd() + "…" : preview}` : `Follow-up ${item.number}`;
+          if (item.kind === "chat") {
+            const number = numbers.chat(item.number);
+            const model = item.model || (item.provider ? "Default" : "Unknown model");
+            const name = providerLabel({ provider: item.provider, model, effort: null }) || model;
+            const { running, outcome } = chatTurnState(item.number, item.record, chatOutcomes, summary, busy);
+            const status = running ? (waiting ? "Waiting for you" : "Working")
+              : outcome === "failed" ? "Failed" : outcome === "replied" ? "" : "Stopped";
+            const title = `Turn ${number}: ${name}${status ? ", " + status : ""}`;
             return (
-              <li key={`followup-${item.number}`} className="flex shrink-0 items-center">
+              <li key={`chat-${item.number}`} className="flex shrink-0 items-center">
                 {connector}
                 <button
-                  onClick={() => onJump(`followup-${item.number}`)}
+                  onClick={() => onJump(item.target)}
                   title={title}
-                  className="flex h-8 items-center gap-1.5 rounded-full border border-user/50 bg-user-soft pl-2.5 pr-3 text-[12px] font-bold text-user hover:bg-user hover:text-(--on-role)"
+                  aria-label={title}
+                  className={`panel-pill panel-violet whitespace-nowrap${running ? " live" : ""}${running && waiting ? " pulse-wait" : ""}`}
                 >
-                  <MessageSquare size={12} aria-hidden />
-                  <span>Follow-up</span>
+                  <span className="font-mono">{number}</span>
+                  <ModelLabel provider={item.provider} label={model} />
+                  {status && " · " + status}
                 </button>
               </li>
             );
           }
-          if (item.kind === "live") {
+          if (item.kind === "user") {
+            const label = item.followUp ? `Follow-up ${item.followUp}` : "You";
+            const preview = item.text.replace(/\s+/g, " ").trim();
+            const title = preview ? `${label}: ${preview.length > 80 ? preview.slice(0, 79).trimEnd() + "…" : preview}` : label;
+            return (
+              <li key={item.target} className="flex shrink-0 items-center">
+                {connector}
+                <button
+                  onClick={() => onJump(item.target)}
+                  title={title}
+                  aria-label={title}
+                  className="flex h-8 items-center gap-1.5 rounded-full border border-user/50 bg-user-soft pl-2.5 pr-3 text-[12px] font-bold text-user hover:bg-user hover:text-(--on-role)"
+                >
+                  <MessageSquare size={12} aria-hidden />
+                  <span>{item.followUp ? "Follow-up" : "You"}</span>
+                </button>
+              </li>
+            );
+          }
+          if (item.kind === "live" || item.kind === "stopped") {
+            const active = item.kind === "live" && busy;
             return (
               <li key={`live-${item.turn_number}`} className={`role-${item.role} flex shrink-0 items-center`}>
                 {connector}
                 <button
                   onClick={() => onJump(`turn-${item.turn_number}`)}
-                  className={`flex h-8 items-center gap-1.5 rounded-full border-2 border-dashed border-(--role) px-3 text-[12px] font-bold text-(--role) ${waiting ? "pulse-wait" : ""}`}
+                  className={`flex h-8 items-center gap-1.5 rounded-full border-2 border-dashed border-(--role) px-3 text-[12px] font-bold text-(--role) ${active && waiting ? "pulse-wait" : ""}`}
                 >
-                  <span className="font-mono">{item.turn_number}</span>
-                  <span>{busy ? (waiting ? "Waiting for you" : "Working") : summary.status === "interrupted" ? "Stopped" : "Not accepted"}</span>
+                  <span className="font-mono">{numbers.task(item.turn_number)}</span>
+                  <span>{active ? (waiting ? "Waiting for you" : "Working") : item.kind === "stopped" || summary.status === "interrupted" ? "Stopped" : "Not accepted"}</span>
                 </button>
               </li>
             );
@@ -493,6 +477,7 @@ function ContinueBar({ summary, findingsControl }: { summary: Summary; findingsC
 
 // The active task role and the chat implementer use the same send path.
 function MessageComposer({ summary, findingsControl, pin }: { summary: Summary; findingsControl: ReactNode; pin: () => void }) {
+  const numbers = useContext(TurnNumbers);
   const id = summary.id;
   const draftId = summary.chat ? id : taskDraftKey(id);
   const role = summary.chat ? "implementer" : summary.current_role ?? summary.next_role ?? "implementer";
@@ -629,25 +614,20 @@ function MessageComposer({ summary, findingsControl, pin }: { summary: Summary; 
               <span className="text-[13px] text-muted">
                 {sending || staging ? "Sending…" : target ? steerHint
                   : worker.supports_steer ? "Starting turn…" : summary.chat ? "The implementer is working."
-                    : `${roleName(role)} is working on turn ${summary.turn_number}.`}
+                    : `${roleName(role)} is working on turn ${numbers.task(summary.turn_number)}.`}
               </span>
             </>
           ) : (
             <span className="text-[12px] text-faint">Enter sends. Shift-Enter adds a new line.</span>
           )}
-          <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
+          <MessageActions
+            onStop={busy ? () => call("conversation.interrupt", { id, command_token: worker.command_token }).catch((e) => setToast(e.message)) : undefined}
+            stopLabel={summary.chat ? "Stop" : "Stop turn"}
+            onSend={!busy || worker.supports_steer || sending ? send : undefined}
+            canSend={canSend}
+          >
             {findingsControl}
-            {busy && (
-              <Button onClick={() => call("conversation.interrupt", { id, command_token: worker.command_token }).catch((e) => setToast(e.message))}>
-                <Square size={12} fill="currentColor" /> {summary.chat ? "Stop" : "Stop turn"}
-              </Button>
-            )}
-            {(!busy || worker.supports_steer || sending) && (
-              <Button variant="role" aria-label={busy ? "Send mid-turn message" : "Send"} disabled={!canSend} onClick={send}>
-                <Send size={13} /> Send
-              </Button>
-            )}
-          </div>
+          </MessageActions>
         </div>
       </div>
     </div>
@@ -962,7 +942,6 @@ export function ConversationView({ id }: { id: string }) {
   const [qaOpen, setQaOpen] = useState(false);
   const [editLimit, setEditLimit] = useState(false);
   const [limit, setLimit] = useState(0);
-  const title = useRef<HTMLHeadingElement>(null);
   const scroller = useRef<HTMLDivElement>(null);
   const timelineContent = useRef<HTMLDivElement>(null);
   const findingsScroller = useRef<HTMLDivElement>(null);
@@ -979,7 +958,7 @@ export function ConversationView({ id }: { id: string }) {
   const [logNavigation, setLogNavigation] = useState<LogNavigation>();
   const [returningFromSource, setReturningFromSource] = useState(memory.returningFromSource);
   const [missingSource, setMissingSource] = useState<FindingSource>();
-  const pinned = useRef(!pendingScroll);
+  const historyPosition = useRef<HistoryPosition>({ pinned: !pendingScroll });
   const scrollAnchor = useRef<{ groupId: string; topOffset: number } | null>(null);
   const [command, pending] = useCommand(id);
 
@@ -992,13 +971,14 @@ export function ConversationView({ id }: { id: string }) {
       prevGroups.current = { id, groups: [] };
       return [];
     }
-    const raw = timelineGroups(view.entries, view.logs, view.chat, view.reopenings, view.modeTransitions, view.taskSteers);
+    const raw = timelineGroups(view.entries, view.logs, view.chat, view.reopenings, view.modeTransitions, view.taskSteers, view.summary.accepted_turns);
     const prior = prevGroups.current.id === id ? prevGroups.current.groups : [];
     const next = stabilizeGroups(prior, raw);
     prevGroups.current = { id, groups: next };
     return next;
-  }, [id, view?.entries, view?.logs, view?.chat, view?.reopenings, view?.modeTransitions, view?.taskSteers]);
+  }, [id, view?.entries, view?.logs, view?.chat, view?.reopenings, view?.modeTransitions, view?.taskSteers, view?.summary.accepted_turns]);
 
+  const numbers = useMemo(() => conversationTurnNumbers(groups), [groups]);
   const activeRequestId = worker.alive ? (worker.pending_request?.id ?? null) : null;
   const turnRunning = worker.alive && worker.busy;
 
@@ -1030,7 +1010,7 @@ export function ConversationView({ id }: { id: string }) {
   const closeFindings = useCallback(() => {
     memory.visible = false;
     restoringPane.current = "timeline";
-    pinned.current = false;
+    historyPosition.current.pinned = false;
     setFindingsVisible(false);
   }, [memory]);
   const completeLogJump = useCallback((request: number) => {
@@ -1041,7 +1021,7 @@ export function ConversationView({ id }: { id: string }) {
     memory.visible = false;
     memory.returningFromSource = true;
     sourceOpener.current = opener;
-    pinned.current = false;
+    historyPosition.current.pinned = false;
     setMissingSource(undefined);
     setReturningFromSource(true);
     setLogNavigation({ target, request: ++logRequest.current, onComplete: completeLogJump });
@@ -1082,7 +1062,7 @@ export function ConversationView({ id }: { id: string }) {
   // Fingerprint Q&A-relevant entries so live stream/activity/debug updates reuse the previous qaHistory.
   const qaEntriesKey = view ? qaRelevantEntriesKey(view.entries) : "";
   const qaHistory = useMemo(() => {
-    if (!view) return { ordered: [], decisionsSeparate: [], restoredOnly: [], canonicalByQaKey: new Map(), totalCount: 0 };
+    if (!view) return { ordered: [], decisionsSeparate: [], restoredOnly: [], inlineAnswers: new Map(), canonicalByQaKey: new Map(), totalCount: 0 };
     return buildReferenceQaHistory(groups, view.askUserHistory, view.chat, view.modeTransitions, {
       activeRequestId,
       running: turnRunning,
@@ -1092,7 +1072,7 @@ export function ConversationView({ id }: { id: string }) {
   }, [qaEntriesKey, view?.logs, view?.askUserHistory, view?.chat, view?.reopenings, view?.modeTransitions, activeRequestId, turnRunning]);
 
   const captureVisibleAnchor = (el: HTMLDivElement | null): { groupId: string; topOffset: number } | null => {
-    if (!el || pinned.current) return null;
+    if (!el || historyPosition.current.pinned) return null;
     const rect = el.getBoundingClientRect();
     const sections = el.querySelectorAll<HTMLElement>("[data-timeline-group]");
     for (const sec of sections) {
@@ -1114,7 +1094,9 @@ export function ConversationView({ id }: { id: string }) {
     setLogNavigation(undefined);
     const target = document.getElementById(targetId);
     if (!target) return;
-    pinned.current = false;
+    const details = target.closest("details");
+    if (details) details.open = true;
+    historyPosition.current.pinned = false;
     if (findingsVisible) {
       memory.visible = false;
       setFindingsVisible(false);
@@ -1127,7 +1109,7 @@ export function ConversationView({ id }: { id: string }) {
 
   useLayoutEffect(() => {
     const el = scroller.current;
-    if (el && !findingsVisible && !logNavigation && pinned.current) el.scrollTop = el.scrollHeight;
+    if (el && !findingsVisible && !logNavigation) followHistory(el, historyPosition.current);
   }, [view?.entries, findingsVisible, logNavigation]);
 
   const prevOutputMode = useRef(outputMode);
@@ -1137,7 +1119,7 @@ export function ConversationView({ id }: { id: string }) {
     if (!modeChanged || findingsVisible || logNavigation) return;
     const el = scroller.current;
     if (!el) return;
-    const saved = scrollAnchor.current ?? (pinned.current ? null : visibleAnchor.current);
+    const saved = scrollAnchor.current ?? (historyPosition.current.pinned ? null : visibleAnchor.current);
     scrollAnchor.current = null;
     if (saved) {
       const target = Array.from(el.querySelectorAll<HTMLElement>("[data-timeline-group]")).find(
@@ -1149,8 +1131,8 @@ export function ConversationView({ id }: { id: string }) {
         el.scrollTop = clampRestoredScrollTop(el.scrollTop, currentTopOffset, saved.topOffset, targetRect.height);
         visibleAnchor.current = captureVisibleAnchor(el);
       }
-    } else if (pinned.current) {
-      el.scrollTop = el.scrollHeight;
+    } else {
+      followHistory(el, historyPosition.current);
     }
   }, [outputMode, findingsVisible, logNavigation]);
 
@@ -1159,16 +1141,11 @@ export function ConversationView({ id }: { id: string }) {
   useEffect(() => {
     const el = scroller.current;
     if (!el || findingsVisible || logNavigation) return;
-    const observer = new ResizeObserver(() => {
-      if (pinned.current) el.scrollTop = el.scrollHeight;
-    });
-    observer.observe(el);
-    if (streaming && timelineContent.current) observer.observe(timelineContent.current);
-    return () => observer.disconnect();
+    return observePinnedHistory(el, historyPosition.current, streaming ? timelineContent.current : null);
   }, [view != null, findingsVisible, logNavigation, streaming]);
 
   useEffect(() => {
-    pinned.current = useStore.getState().pendingScroll?.conversation !== id;
+    historyPosition.current.pinned = useStore.getState().pendingScroll?.conversation !== id;
   }, [id]);
 
   useEffect(() => {
@@ -1182,13 +1159,13 @@ export function ConversationView({ id }: { id: string }) {
     const action = resolvePendingScroll(!!target, pendingScroll.settled);
     if (action === "wait") return;
     if (action === "scroll" && target) {
-      pinned.current = false;
+      historyPosition.current.pinned = false;
       const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
       target.scrollIntoView({ behavior: reduce ? "auto" : "smooth", block: "start" });
     } else if (action === "clear") {
-      pinned.current = true;
+      historyPosition.current.pinned = true;
       const el = scroller.current;
-      if (el) el.scrollTop = el.scrollHeight;
+      if (el) followHistory(el, historyPosition.current);
     }
     clearPendingScroll(id);
   }, [
@@ -1229,30 +1206,31 @@ export function ConversationView({ id }: { id: string }) {
     </Button>
   ) : null;
   syncComposerMode(id, chat, worker.busy, summary.chat_turn_count);
+  if (summary.panel)
+    return (
+      <>
+        <Brainstorm key={id} summary={summary} worker={worker} onDelete={() => setConfirmDelete(true)} />
+        {confirmDelete && <DeleteTaskDialog summary={summary} onClose={() => setConfirmDelete(false)} />}
+      </>
+    );
 
   return (
+    <TurnNumbers.Provider value={numbers}>
     <div className="isolate flex h-full min-w-0 flex-col">
-      <header className="relative border-b border-line bg-panel">
-        <ConversationFind
-          key={findingsVisible ? "findings" : "timeline"}
-          title={title}
-          pane={findingsVisible ? findingsScroller : scroller}
-        />
-        <div className="mx-auto flex max-w-[900px] flex-col gap-3 px-8 pb-3 pt-5">
-          <div className="flex items-start gap-3">
-            <TaskTitle ref={title} task={summary.task} workspace={summary.workspace} name={summary.name} />
-            <RenameButton summary={summary} />
-            <IconButton label={chat ? "Delete chat" : "Delete task"} onClick={() => setConfirmDelete(true)} disabled={worker.busy}>
-              <Trash2 size={15} />
-            </IconButton>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            {ROLES.map((role) => {
-              const choice = summary.roles[role];
-              return choice && <RoleChip key={role} role={role} choice={choice} editable={editable} onEdit={() => setEditRole(role)} />;
-            })}
-            <span className="mx-1 h-4 w-px bg-line" aria-hidden />
-            <Toggle checked={summary.yolo} label={summary.yolo ? "YOLO · automatic approval" : "YOLO"} disabled={!summary.incomplete || worker.busy || pending} onChange={(v) => command("yolo", { enabled: v })} />
+      <ConversationHeader
+        summary={summary}
+        pane={findingsVisible ? findingsScroller : scroller}
+        findingsVisible={findingsVisible}
+        busy={worker.busy}
+        onDelete={() => setConfirmDelete(true)}
+        models={ROLES.map((role) => {
+          const choice = summary.roles[role];
+          return choice && <RoleChip key={role} role={role} choice={choice} editable={editable} onEdit={() => setEditRole(role)} />;
+        })}
+        yoloDisabled={!summary.incomplete || pending}
+        onYoloChange={(enabled) => command("yolo", { enabled })}
+        controls={
+          <>
             <span className="mx-1 h-4 w-px bg-line" aria-hidden />
             {chat ? (
               <span className="role-reviewer">
@@ -1330,10 +1308,21 @@ export function ConversationView({ id }: { id: string }) {
                 )}
               </div>
             )}
-          </div>
-          {(!chat || summary.accepted_turns.length > 0 || view.logs.length > 0) && <Ledger summary={summary} logs={view.logs} entries={view.entries} reopenings={view.reopenings} busy={worker.busy} waiting={state === "waiting"} onJump={jumpToAnchor} />}
-        </div>
-      </header>
+          </>
+        }
+      >
+        <Ledger
+          summary={summary}
+          logs={view.logs}
+          groups={groups}
+          conversion={view.conversions[0]}
+          qaHistory={qaHistory}
+          chatOutcomes={view.chatOutcomes}
+          busy={turnRunning}
+          waiting={state === "waiting"}
+          onJump={jumpToAnchor}
+        />
+      </ConversationHeader>
 
       <div
         ref={scroller}
@@ -1342,7 +1331,7 @@ export function ConversationView({ id }: { id: string }) {
         onScroll={(e) => {
           const el = e.currentTarget;
           if (findingsVisible || logNavigation) return;
-          pinned.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+          trackHistoryScroll(el, historyPosition.current);
           visibleAnchor.current = captureVisibleAnchor(el);
         }}
       >
@@ -1354,26 +1343,25 @@ export function ConversationView({ id }: { id: string }) {
           view.reopenings.length === 0 &&
           view.modeTransitions.length === 0 ? (
             <p className="text-muted">{chat ? "The chat starts..." : "No agent activity is saved for this task."}</p>
-          ) : (
-            <Timeline
-              entries={view.entries}
-              logs={view.logs}
-              askUserHistory={view.askUserHistory}
-              groups={groups}
-              qaHistory={qaHistory}
-              chat={view.chat}
-              conversions={view.conversions}
-              reopenings={view.reopenings}
-              modeTransitions={view.modeTransitions}
-              chatOutcomes={view.chatOutcomes}
-              summary={summary}
-              busy={turnRunning}
-              activeRequestId={activeRequestId}
-              outputMode={outputMode}
-              logNavigation={logNavigation}
-              logWarnings={timelineLogWarnings}
-            />
-          )}
+          ) : null}
+          <Timeline
+            entries={view.entries}
+            logs={view.logs}
+            askUserHistory={view.askUserHistory}
+            groups={groups}
+            qaHistory={qaHistory}
+            chat={view.chat}
+            conversions={view.conversions}
+            reopenings={view.reopenings}
+            modeTransitions={view.modeTransitions}
+            chatOutcomes={view.chatOutcomes}
+            summary={summary}
+            busy={turnRunning}
+            activeRequestId={activeRequestId}
+            outputMode={outputMode}
+            logNavigation={logNavigation}
+            logWarnings={timelineLogWarnings}
+          />
         </div>
       </div>
 
@@ -1401,7 +1389,7 @@ export function ConversationView({ id }: { id: string }) {
 
       {missingSource && (
         <p ref={missingSourceNotice} role="status" tabIndex={-1} className="mx-auto w-full max-w-[900px] px-8 py-2 text-[13px] text-muted">
-          The {roleName(missingSource.role).toLowerCase()} log for turn {missingSource.turn_number} is unavailable.
+          The {roleName(missingSource.role).toLowerCase()} log for turn {numbers.task(missingSource.turn_number)} is unavailable.
         </p>
       )}
       {request && worker.alive ? (
@@ -1412,9 +1400,9 @@ export function ConversationView({ id }: { id: string }) {
           onStop={worker.busy ? () => call("conversation.interrupt", { id, command_token: worker.command_token }).catch((e) => setToast(e.message)) : undefined}
         />
       ) : chat ? (
-        <MessageComposer key={id} summary={summary} findingsControl={findingsControl} pin={() => { pinned.current = true; }} />
+        <MessageComposer key={id} summary={summary} findingsControl={findingsControl} pin={() => { historyPosition.current.pinned = true; }} />
       ) : (
-        <ActionBar key={id} view={view} findingsControl={findingsControl} pin={() => { pinned.current = true; }} />
+        <ActionBar key={id} view={view} findingsControl={findingsControl} pin={() => { historyPosition.current.pinned = true; }} />
       )}
 
       {editRole && <ChangeRole view={view} role={editRole} onClose={() => setEditRole(null)} />}
@@ -1422,5 +1410,6 @@ export function ConversationView({ id }: { id: string }) {
       {confirmDelete && <DeleteTaskDialog summary={summary} onClose={() => setConfirmDelete(false)} />}
       <QaHistoryDialog open={qaOpen} onOpenChange={setQaOpen} history={qaHistory} onJump={jumpToAnchor} />
     </div>
+    </TurnNumbers.Provider>
   );
 }

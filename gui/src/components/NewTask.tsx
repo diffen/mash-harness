@@ -1,6 +1,8 @@
+import { PanelSetup } from "./Brainstorm";
+import { providerLabel } from "../lib/providers";
 import { RenameButton } from "./RenameDialog";
 import { useEffect, useRef, useState } from "react";
-import { CircleCheck, MessageSquare, Play, TriangleAlert, Users } from "lucide-react";
+import { CircleCheck, Play, TriangleAlert } from "lucide-react";
 import { useStore } from "../store";
 import { canStart, clip, draftTitle, formValues, isBlank, isChat, reviewLimitFromInput, timeOf, type DraftPatch } from "../lib/drafts";
 import { ROLES, type Project, type RoleChoice, type Summary } from "../lib/types";
@@ -9,7 +11,7 @@ import { focusIfLost, focusSoon } from "../focus";
 import { RolePicker } from "./RolePicker";
 import { TaskDescription, type TaskDescriptionHandle } from "./TaskDescription";
 import { UsageSummary } from "./UsageSummary";
-import { Button, Field, Toggle, roleName } from "./ui";
+import { Button, Field, ModeIcon, Toggle, roleName } from "./ui";
 
 // Fetches and shows usage for one selected provider without blocking the form.
 // Depends only on `provider`, so model or effort changes do not trigger a refresh.
@@ -50,12 +52,20 @@ function choiceText(choice: RoleChoice | null) {
 
 function PossibleMatch({ summary, onOpen }: { summary: Summary; onOpen: () => void }) {
   const time = new Date(timeOf(summary.created_at)).toLocaleString([], { dateStyle: "short", timeStyle: "short" });
-  const roles = ROLES.map((r) => `${roleName(r)}: ${choiceText(summary.roles[r])}`).join(" · ");
+  const roles = summary.panel_status
+    ? "Brainstorm"
+    : ROLES.map((r) => `${roleName(r)}: ${choiceText(summary.roles[r])}`).join(" · ");
   return (
     <li className="flex flex-wrap items-center gap-x-3 gap-y-1">
       <span className="min-w-0 flex-1">
-        {summary.name && <strong className="break-all">{summary.name} · </strong>}
-        "{clip(draftTitle(taskLabel(summary.task)), 60)}" · {roles} · {summary.max_reviews === null ? "chat" : `review limit ${summary.max_reviews}`} · {time}
+        {summary.name && <strong className="break-all">{summary.name} · </strong>}"
+        {clip(draftTitle(taskLabel(summary.task)), 60)}" · {roles} ·{" "}
+        {summary.panel_status
+          ? summary.panel_status.reason
+          : summary.max_reviews === null
+            ? "chat"
+            : `review limit ${summary.max_reviews}`}{" "}
+        · {time}
       </span>
       <RenameButton summary={summary} />
       <Button onClick={onOpen}>Open conversation</Button>
@@ -64,8 +74,9 @@ function PossibleMatch({ summary, onOpen }: { summary: Summary; onOpen: () => vo
 }
 
 const MODES = [
-  { mode: "chat", title: "Chat", description: "with 1 agent", Icon: MessageSquare },
-  { mode: "task", title: "Task", description: "1 implementer/1 reviewer", Icon: Users },
+  { mode: "chat", title: "Chat", description: "with 1 agent" },
+  { mode: "task", title: "Task", description: "1 implementer/1 reviewer" },
+  { mode: "brainstorm", title: "Brainstorm", description: "2 or more agents" },
 ] as const;
 
 // The form of one draft. `draftId` can name a draft that does not exist yet:
@@ -108,7 +119,7 @@ export function NewTask({ project, draftId }: { project: Project; draftId: strin
     ? "Draft saved. Mash keeps it until you start or discard it."
     : chat
       ? "Press Command-Enter to start the chat."
-      : "The implementer starts first. Press Command-Enter to start.";
+      : values.brainstorm ? "Press Command-Enter to start the discussion." : "The implementer starts first. Press Command-Enter to start.";
   const matches = start?.state === "unknown"
     ? start.matches.map((id) => conversations?.find((c) => c.id === id)).filter((c): c is Summary => !!c)
     : [];
@@ -123,8 +134,8 @@ export function NewTask({ project, draftId }: { project: Project; draftId: strin
 
         <fieldset disabled={starting} className="grid min-w-0 auto-cols-fr grid-flow-col gap-3">
           <legend className="sr-only">Conversation mode</legend>
-          {MODES.map(({ mode, title, description, Icon }) => {
-            const selected = mode === (chat ? "chat" : "task");
+          {MODES.map(({ mode, title, description }) => {
+            const selected = mode === (values.brainstorm ? "brainstorm" : chat ? "chat" : "task");
             return (
               <label key={mode} className={starting ? "cursor-wait" : "cursor-pointer"}>
                 <input
@@ -135,13 +146,21 @@ export function NewTask({ project, draftId }: { project: Project; draftId: strin
                   checked={selected}
                   onChange={() => update({ mode })}
                 />
-                <span className={`flex h-full items-center gap-3 rounded-lg border px-4 py-3 peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-impl peer-disabled:opacity-50 ${
-                  selected ? "border-impl bg-impl-soft text-impl ring-1 ring-impl" : "border-line bg-panel hover:bg-sunk"
-                }`}>
-                  <Icon size={19} aria-hidden className="shrink-0" />
+                <span
+                  className={`flex h-full items-center gap-3 rounded-lg border px-4 py-3 peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-impl peer-disabled:opacity-50 ${
+                    selected
+                      ? "border-impl bg-impl-soft text-impl ring-1 ring-impl"
+                      : "border-line bg-panel hover:bg-sunk"
+                  }`}
+                >
+                  <ModeIcon mode={mode} size={19} />
                   <span className="flex min-w-0 flex-col wrap-anywhere">
                     <span className="text-[15px] font-bold">{title}</span>
-                    <span className="text-[13px] text-muted">{description}</span>
+                    <span className="text-[13px] text-muted">
+                      {mode === "brainstorm"
+                        ? `${(draft?.brainstorm ?? defaults?.brainstorm)?.members.length ?? 2} agents`
+                        : description}
+                    </span>
                   </span>
                   {selected && <CircleCheck size={17} aria-hidden className="ml-auto shrink-0" />}
                 </span>
@@ -151,8 +170,11 @@ export function NewTask({ project, draftId }: { project: Project; draftId: strin
         </fieldset>
 
         <TaskDescription
-          label={chat ? "Message" : "Task"}
-          placeholder={chat ? "Write a message. Type @ to find a project file." : undefined}
+          label={values.brainstorm ? "Topic" : chat ? "Message" : "Task"}
+          placeholder={values.brainstorm ? "Describe the topic for everyone. Type @ to mention an agent or file." : chat ? "Write a message. Type @ to find a project file." : undefined}
+          agents={values.brainstorm?.members.map((member, index) => ({
+            name: "Agent" + (index + 1), provider: member.provider, label: providerLabel(member),
+          }))}
           ref={text}
           workspace={project.path}
           value={task}
@@ -169,28 +191,37 @@ export function NewTask({ project, draftId }: { project: Project; draftId: strin
         {/* The form does not show "Save roles as defaults" or "Use the implementer settings for the reviewer",
             so that it is compact. Preferences saves the default roles and has the copy link. */}
         <div className="flex flex-col gap-3">
-          {ROLES.map((role) => {
-            const choice = roles[role];
-            if (choice === null) return null;
-            const roleProvider = choice.provider;
-            return (
-              <RolePicker
-                key={chat ? "chat" : role}
-                label={chat ? "Agent" : undefined}
-                role={role}
-                value={choice}
-                workspace={project.path}
-                disabled={starting}
-                onChange={(v) => update(chat ? { chat_agent: v } : { roles: { [role]: v } })}
-              >
-                {roleProvider && <RoleUsage provider={roleProvider} />}
-              </RolePicker>
-            );
-          })}
+          {values.brainstorm ? (
+            <PanelSetup
+              value={values.brainstorm}
+              workspace={project.path}
+              change={(brainstorm) => update({ brainstorm })}
+              disabled={starting}
+            />
+          ) : (
+            ROLES.map((role) => {
+              const choice = roles[role];
+              if (choice === null) return null;
+              const roleProvider = choice.provider;
+              return (
+                <RolePicker
+                  key={chat ? "chat" : role}
+                  label={chat ? "Agent" : undefined}
+                  role={role}
+                  value={choice}
+                  workspace={project.path}
+                  disabled={starting}
+                  onChange={(v) => update(chat ? { chat_agent: v } : { roles: { [role]: v } })}
+                >
+                  {roleProvider && <RoleUsage provider={roleProvider} />}
+                </RolePicker>
+              );
+            })
+          )}
         </div>
 
         <div className="flex flex-wrap items-end gap-6 rounded-lg border border-line bg-panel p-3">
-          {!chat && (
+          {!values.brainstorm && !chat && (
             <Field label="Review limit">
               <input
                 type="number"
@@ -204,17 +235,31 @@ export function NewTask({ project, draftId }: { project: Project; draftId: strin
             </Field>
           )}
           <div className="flex flex-col gap-1 pb-1.5">
-            <Toggle checked={yolo} disabled={starting} onChange={(v) => update(chat ? { chat_yolo: v } : { yolo: v })} label="Approve tool actions automatically (YOLO)" />
+            <Toggle
+              checked={yolo}
+              disabled={starting}
+              onChange={(v) =>
+                update(values.brainstorm ? { brainstorm_yolo: v } : chat ? { chat_yolo: v } : { yolo: v })
+              }
+              label="Approve tool actions automatically (YOLO)"
+            />
             {yolo && (
               <span className="text-[12px] text-wait">
-                {chat ? "The agent can run tools without your approval." : "Both agents can run tools without your approval."} Questions still need your answer.
+                {values.brainstorm
+                  ? "All members can run tools without your approval."
+                  : chat
+                    ? "The agent can run tools without your approval."
+                    : "Both agents can run tools without your approval."}{" "}
+                Questions still need your answer.
               </span>
             )}
           </div>
           {/* The debug display choice is hidden for now. A draft keeps its saved value, and the start uses it. */}
         </div>
 
-        {start?.state === "failed" && <p className="whitespace-pre-wrap rounded-md bg-block-soft px-3 py-2 text-block">{start.error}</p>}
+        {start?.state === "failed" && (
+          <p className="whitespace-pre-wrap rounded-md bg-block-soft px-3 py-2 text-block">{start.error}</p>
+        )}
         {start?.state === "unknown" && (
           <div className="flex flex-col gap-2 rounded-md bg-wait-soft px-3 py-2 text-wait">
             <p className="flex items-start gap-2">
@@ -230,7 +275,11 @@ export function NewTask({ project, draftId }: { project: Project; draftId: strin
                 <p className="font-medium">{matches.length === 1 ? "Possible match:" : "Possible matches:"}</p>
                 <ul className="mt-1 flex flex-col gap-1.5">
                   {matches.map((c) => (
-                    <PossibleMatch key={c.id} summary={c} onOpen={() => select({ project: project.path, conversation: c.id })} />
+                    <PossibleMatch
+                      key={c.id}
+                      summary={c}
+                      onOpen={() => select({ project: project.path, conversation: c.id })}
+                    />
                   ))}
                 </ul>
               </div>
@@ -246,8 +295,16 @@ export function NewTask({ project, draftId }: { project: Project; draftId: strin
             title="Command-Enter"
             onClick={() => startTask(draftId)}
           >
-            {chat ? <MessageSquare size={15} /> : <Play size={15} />}
-            {starting ? (chat ? "Starting the chat..." : "Starting the agents...") : chat ? "Start chat" : "Start task"}
+            <Play size={15} />
+            {starting
+              ? chat
+                ? "Starting the chat..."
+                : "Starting the agents..."
+              : values.brainstorm
+                ? "Start brainstorm"
+                : chat
+                  ? "Start chat"
+                  : "Start task"}
           </Button>
           {!isBlank(draft) && (
             <Button className="py-2" disabled={starting} onClick={(e) => discard(e.detail === 0)}>

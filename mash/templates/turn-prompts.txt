@@ -28,6 +28,7 @@ Placeholders:
 - `<latest-review-log-path>` (latest accepted review `.md` file, if any)
 - `<assigned-log-path>` (current role's output `.md` file; separate from accepted inputs)
 - `<role>`
+- `<review-actions>` (the shared `review-actions` block, only in `reviewer` and `manual-reviewer`)
 - `<next-blocker>` and `<next-note>` (positive decimal numbers without the ID prefix)
 - `<previous-turn-context>` (fixed text from saved state, as defined below)
 - `<validation-error>`
@@ -69,8 +70,14 @@ The accepted logs are inputs. Do not change them. You may inspect older turn log
 
 ## finding-reviewer
 
-Read the latest accepted review if present. Use "### ID | Short title"
-for each open item. Keep existing IDs. Start new IDs at B<next-blocker>
+Write "## Checks" before "## List of blockers". For each main requirement
+and changed interface, report each check as Passed, Failed, or Not checked.
+Give evidence and limits. On later reviews, group reused passes in one entry.
+Name the checks it covers.
+List new, repeated, failed and unchecked results separately. For reused results,
+cite the original role and turn and explain why the evidence still applies.
+Use "### ID | Short title" for each open item. Keep existing IDs.
+Start new IDs at B<next-blocker>
 and N<next-note>, subject to any scan warning below. Never reuse an ID.
 Write "## Closed findings" before "## Message to implementer".
 List only this review's closures as
@@ -91,11 +98,15 @@ give it a fresh ID.
 
 ## finding-implementer
 
-If the latest accepted review has open items, reply to each open ID under
-"## Message to reviewer". Use "### ID | Fixed", "### ID | Partial",
+In "## Explanations", report the checks and results. Identify later changes
+that can affect those results and any affected behavior you did not check again.
+
+In "## Message to reviewer", list the files you changed since the last accepted review
+and the behavior each change can affect. If the review has open items,
+reply to each open ID. Use "### ID | Fixed", "### ID | Partial",
 "### ID | Declined", or "### ID | User decision". Give current evidence
 or reasons, even if you already replied to this review. Do not copy replies
-to earlier reviews. If there are no open items, give general notes or None.
+to earlier reviews. If there are no open items or changes, give general notes or None.
 
 ---
 
@@ -141,6 +152,21 @@ Write that log as your last action. Then stop.
 
 ---
 
+## review-actions
+
+Judge the complete result independently. Reuse valid evidence from either role.
+
+- If there is no accepted review, check each main requirement and test a likely failure case independently. Do the same for new requirements on later reviews.
+- Otherwise, inspect changes since the last accepted review. Verify each correction. Focus on open findings, affected behavior, dependent code and gaps in evidence.
+- Inspect changed tests. Compare changed interfaces with existing ones. Repeat checks only for affected behavior, gaps in evidence or specific risks.
+- Run a full suite only if focused checks cannot cover a specific risk or the user or project requires it.
+- Stop investigating a possible problem if you cannot identify how it could affect the task or cause a regression. Report unrelated defects as non-blocking.
+- Use a practical alternative for an unavailable check when possible. If an important risk remains uncertain after reasonable checks, mark the missing check "Not checked" and explain the limit.
+
+Give evidence for each blocker and explain its effect.
+
+---
+
 ## reviewer
 
 Your assigned role is reviewer.
@@ -149,15 +175,19 @@ User task:
 
 <task>
 
-The implementer finished. Read the implementation log in:
-
-`<latest-implementation-log-path>`
-
 Inspect the current workspace at:
 
 `<workspace-path>`
 
-Judge whether the user task is complete. Check whether the corrections introduced new problems. Report defects, risks, omissions, and incorrect statements. Give evidence for each blocker. Write your review to:
+Determine the expected behavior from the user instructions and similar work in the project. Then read the latest accepted implementation log in:
+
+`<latest-implementation-log-path>`
+
+Read the latest accepted review if present.
+
+<review-actions>
+
+Write your review to:
 
 `<assigned-log-path>`
 
@@ -201,7 +231,7 @@ User task:
 
 Workspace: `<workspace-path>`
 
-Read both latest accepted logs listed in the `log-paths` block when they exist. They contain the saved record from the previous sessions. Your assigned write file is separate and may be empty or contain unaccepted partial work.
+For a review, first determine the expected behavior from the user instructions and the project. Read both latest accepted logs listed in the `log-paths` block when they exist. They contain the saved record from the previous sessions. Your assigned write file is separate and may be empty or contain unaccepted partial work.
 
 ---
 
@@ -241,7 +271,11 @@ Workspace: `<workspace-path>`
 
 <previous-turn-context>
 
-Inspect the current workspace and the accepted logs supplied above when they exist. Judge the work against the user task under the user instructions for this turn. If no extra instructions were supplied, use the original task and your normal reviewer instructions. Review the available work even if the implementer has no accepted log. Undo any temporary workspace changes before you finish. Write your review to:
+Inspect the current workspace. Determine the expected behavior from the task, the user instructions for this turn, and similar work in the project. Then read the latest accepted implementation log and review log if available. Review the available work even if the implementer has no accepted log.
+
+<review-actions>
+
+Undo any temporary workspace changes before you finish. Write your review to:
 
 `<assigned-log-path>`
 

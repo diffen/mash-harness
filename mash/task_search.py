@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .gui_worker import JOURNAL
-from .state import list_conversations
+from .state import ConversationTurnNumbers, list_conversations
 from .ui import safe_text
 
 DEFAULT_SOURCES = (
@@ -146,7 +146,8 @@ def _role_title(role: str | None) -> str:
     return "Agent"
 
 
-def _journal_segments(conversation, want_agent: bool, want_reasoning: bool) -> tuple[list[Segment], set[int]]:
+def _journal_segments(conversation, numbers: ConversationTurnNumbers, want_agent: bool,
+                      want_reasoning: bool) -> tuple[list[Segment], set[int]]:
     """Read Agent and Reasoning stream blocks from gui-events.ndjson.
 
     Skips tool activity, tool output, permission requests, and debug lines without
@@ -203,12 +204,12 @@ def _journal_segments(conversation, want_agent: bool, want_reasoning: bool) -> t
                         anchor = f"chat-turn-{cnum}" if cnum is not None else None
                         if cnum is not None and source == "agent_responses":
                             seen_chat_agent_turns.add(cnum)
-                        base = f"Chat turn {cnum}" if cnum is not None else "Chat"
+                        base = f"Chat turn {numbers.chat.get(cnum, cnum)}" if cnum is not None else "Chat"
                         label = base if source == "agent_responses" else f"{base} · Reasoning"
                     else:
                         turn_number = cnum
                         anchor = f"turn-{cnum}" if cnum is not None else None
-                        base = f"Turn {cnum} · {rlabel}" if cnum is not None else rlabel
+                        base = f"Turn {numbers.task(cnum)} · {rlabel}" if cnum is not None else rlabel
                         label = base if source == "agent_responses" else f"{base} reasoning"
                 else:
                     rlabel = _role_title(role if isinstance(role, str) else None)
@@ -223,6 +224,7 @@ def _journal_segments(conversation, want_agent: bool, want_reasoning: bool) -> t
 def extract_segments(conversation, sources: set[str]) -> list[Segment]:
     """Collect normalized searchable text segments for one conversation."""
     d = conversation.data
+    numbers = ConversationTurnNumbers(d)
     segments: list[Segment] = []
 
     task_text = _compact(d.get("task") or "")
@@ -232,6 +234,15 @@ def extract_segments(conversation, sources: set[str]) -> list[Segment]:
         label = "First chat message" if conversation.chat_origin else "Task description"
         segments.append(Segment(source="task", label=label, text=task_text))
 
+    if d.get("brainstorm"):
+        from .brainstorm import display_text
+        for item in d["brainstorm"]["entries"][1:]:
+            if item["kind"] in ("question", "answer"):
+                source = "questions_answers"
+            else:
+                source = "follow_ups" if item["name"] == "User" else "agent_responses"
+            if source in sources:
+                segments.append(Segment(source=source, label=item["name"], text=_compact(display_text(item))))
     chat_records = None
     if ("follow_ups" in sources or "agent_responses" in sources) and d.get("chat_turns"):
         chat_records = conversation.chat_records()
@@ -312,7 +323,7 @@ def extract_segments(conversation, sources: set[str]) -> list[Segment]:
                 num = rec.get("number")
                 for steer in rec.get("steers", []):
                     if steer["status"] == "applied":
-                        segments.append(Segment(source="follow_ups", label=f"Chat message {num} (mid-turn)",
+                        segments.append(Segment(source="follow_ups", label=f"Chat message {numbers.chat[num]} (mid-turn)",
                                                 text=_compact(steer["text"]), turn_number=num,
                                                 anchor=f"chat-turn-{num}"))
                 msg = _compact(rec.get("message") or "")
@@ -324,7 +335,7 @@ def extract_segments(conversation, sources: set[str]) -> list[Segment]:
                 segments.append(
                     Segment(
                         source="follow_ups",
-                        label=f"Chat message {num}",
+                        label=f"Chat message {numbers.chat[num]}",
                         text=msg,
                         turn_number=tnum,
                         anchor=f"chat-turn-{tnum}" if tnum is not None else None,
@@ -334,6 +345,7 @@ def extract_segments(conversation, sources: set[str]) -> list[Segment]:
     if "agent_responses" in sources or "reasoning" in sources:
         journal_segs, seen_chat_agent_turns = _journal_segments(
             conversation,
+            numbers,
             want_agent="agent_responses" in sources,
             want_reasoning="reasoning" in sources,
         )
@@ -349,7 +361,7 @@ def extract_segments(conversation, sources: set[str]) -> list[Segment]:
                     segments.append(
                         Segment(
                             source="agent_responses",
-                            label=f"Chat turn {num}",
+                            label=f"Chat turn {numbers.chat[num]}",
                             text=reply,
                             turn_number=tnum,
                             anchor=f"chat-turn-{tnum}" if tnum is not None else None,
@@ -367,10 +379,10 @@ def extract_segments(conversation, sources: set[str]) -> list[Segment]:
                 continue
             if role == "implementer" and "implementer_logs" in sources:
                 source = "implementer_logs"
-                label = f"Turn {num} · Implementer log"
+                label = f"Turn {numbers.task(num)} · Implementer log"
             elif role == "reviewer" and "reviewer_logs" in sources:
                 source = "reviewer_logs"
-                label = f"Turn {num} · Reviewer log"
+                label = f"Turn {numbers.task(num)} · Reviewer log"
             else:
                 continue
             try:

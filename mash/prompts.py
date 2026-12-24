@@ -18,6 +18,7 @@ def _blocks(text):
 
 BLOCKS = _blocks(TEXT)
 CHAT_BLOCKS = _blocks(CHAT_TEXT)
+BRAINSTORM_BLOCKS = _blocks(ROOT.joinpath("brainstorm-prompts.txt").read_text(encoding="utf-8"))
 # The largest transcript that mash puts in one prompt, in characters.
 TRANSCRIPT_LIMIT = 100_000
 
@@ -224,8 +225,6 @@ def chat_prompt_details(c, message, *, new_session, number, limit=None):
         if transcript or omitted:
             values.update({"chat-transcript": transcript, "omitted-turns": _omitted_text(omitted)})
             parts.append(CHAT_BLOCKS["chat-new-session"])
-        if "implementer" in d.get("replacement_pending", []):
-            parts.append(CHAT_BLOCKS["chat-role-change"])
         if d["ask_user_history"]:
             parts.append(BLOCKS["ask-user-history"])
     else:
@@ -325,7 +324,10 @@ def turn_prompt(c, block, *, follow_up="", continuation=False, replacement=False
     parts = []
     reinstate_ids = (d.get("reinstate_pending") or {}).get(role) or []
     if role in d.get("exchange_migration_pending", []):
-        parts.append("Mash moved protocol logs to the workspace exchange and started a new provider session. Use the new paths below. Read both accepted logs when present before continuing; private session context is not available.")
+        parts.append("Mash moved protocol logs to the workspace exchange and started a new provider session. "
+                     "Private session context is not available. Use the new paths below. "
+                     "For a review, first determine the expected behavior from the task and the project. "
+                     "Read both accepted logs when present before continuing.")
     if new_session and (replacement or reinstate_ids):
         parts.append(BLOCKS["new-session-preamble"])
         if role in d.get("replacement_pending", []):
@@ -344,6 +346,8 @@ def turn_prompt(c, block, *, follow_up="", continuation=False, replacement=False
     if role == "reviewer":
         blocker, note, complete = next_finding_ids(c)
         values.update({"next-blocker": blocker, "next-note": note})
+        if block in ("reviewer", "manual-reviewer"):
+            values["review-actions"] = BLOCKS["review-actions"]
         parts.append(BLOCKS["finding-reviewer"])
         if not complete:
             parts.append(BLOCKS["finding-scan-warning"])

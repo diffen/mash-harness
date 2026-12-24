@@ -1,7 +1,8 @@
 // Pure functions that merge backend data into the view state.
 // This module has no runtime imports, so `npm test` can run it in Node.
 
-import type { AcceptedLog, ChatOutcome, ChatTurn, MashEvent, ModeTransition, Reopening, Role, Summary, TaskSteer, WorkerStatus } from "./types";
+import type { AcceptedLog, ChatOutcome, ChatTurn, Conversion, MashEvent, ModeTransition, Reopening, Role, Summary, TaskSteer, WorkerStatus } from "./types";
+import type { ReferenceQaHistory, ReferenceQaItem } from "./timelineView";
 
 // One timeline entry. A stream entry stays open while text chunks arrive.
 export type Entry = MashEvent & { key: number; open?: boolean };
@@ -324,6 +325,7 @@ export function timelineGroups(
   reopenings: Reopening[] = [],
   modeTransitions: ModeTransition[] = [],
   taskSteers: TaskSteer[] = [],
+  acceptedTurns: Summary["accepted_turns"] = [],
 ): Group[] {
   const canonical = new Map(logs.map((log) => [`${log.turn_number}:${log.role}`, log]));
   const chatByNumber = new Map(chat.map((t) => [t.number, t]));
@@ -363,33 +365,46 @@ export function timelineGroups(
       return [accepted];
     });
   }
-  for (const log of [...logs].sort((a, b) => a.turn_number - b.turn_number)) {
-    if (shown.has(`${log.turn_number}:${log.role}`)) continue;
+  // Keep a position for an accepted turn even if its log is unavailable.
+  const savedTurns = new Map(acceptedTurns.map((turn) => [turn.turn_number, turn]));
+  for (const log of logs) savedTurns.set(log.turn_number, log);
+  // A switch to Chat can be the only record of a stopped terminal turn.
+  for (const change of modeTransitions) {
+    const number = change.after_turn_number;
+    if (change.kind === "task_to_chat" && change.previous_turn_phase === "running" &&
+        change.previous_role && number > 0 && !savedTurns.has(number)) {
+      savedTurns.set(number, { turn_number: number, role: change.previous_role });
+    }
+  }
+  for (const { turn_number: number, role } of [...savedTurns.values()].sort((a, b) => a.turn_number - b.turn_number)) {
+    const key = `${number}:${role}`;
+    if (shown.has(key)) continue;
+    const log = canonical.get(key);
     // Negative keys do not conflict with the keys of live and saved events.
-    const base = -(log.turn_number * 4 + (log.role === "reviewer" ? 2 : 0));
-    const entry: LogEntry = { type: "log", role: log.role, path: log.path, text: log.text, key: base - 1, acceptedTurn: log.turn_number };
+    const base = -(number * 4 + (role === "reviewer" ? 2 : 0));
+    const entry: LogEntry | null = log ? { type: "log", role, path: log.path, text: log.text, key: base - 1, acceptedTurn: number } : null;
     let index = -1;
     for (let i = groups.length - 1; i > 0; i--) {
-      if (groups[i].turn?.number === log.turn_number && !isChatGroup(groups[i])) {
+      if (groups[i].turn?.number === number && !isChatGroup(groups[i])) {
         index = i;
         break;
       }
     }
     if (index > 0) {
-      groups[index].entries.push(entry);
+      if (entry) groups[index].entries.push(entry);
       continue;
     }
-    const turn: TurnEntry = { type: "turn", role: log.role, provider: "", model: null, number: log.turn_number, record: "", restored: true, key: base - 2 };
+    const turn: TurnEntry = { type: "turn", role, provider: "", model: null, number, record: "", restored: true, key: base - 2 };
     let at = groups.findIndex(
       (g, i) =>
         i > 0 &&
-        ((g.turn !== null && !g.turn.chat && g.turn.number > log.turn_number) ||
-          (g.turn !== null && g.turn.chat && chatAfterTurn(g) >= log.turn_number) ||
-          (g.reopen != null && g.reopen.turn_number >= log.turn_number) ||
-          (g.modeChange != null && g.modeChange.after_turn_number >= log.turn_number)),
+        ((g.turn !== null && !g.turn.chat && g.turn.number > number) ||
+          (g.turn !== null && g.turn.chat && chatAfterTurn(g) >= number) ||
+          (g.reopen != null && g.reopen.turn_number >= number) ||
+          (g.modeChange != null && g.modeChange.after_turn_number >= number)),
     );
     if (at < 0) at = groups.length;
-    groups.splice(at, 0, { turn, entries: [entry] });
+    groups.splice(at, 0, { turn, entries: entry ? [entry] : [] });
   }
   addReopenings(groups, reopenings, chatAfterTurn);
   addModeTransitions(groups, modeTransitions);
@@ -516,38 +531,125 @@ export function followUps(entries: Entry[], reopenings: Reopening[] = []): Follo
   return [...merged.values()].sort((a, b) => a.number - b.number);
 }
 
+// Only the last attempt has a navigation target. Count it once, including
+// when Task and Chat have the same local turn number. Keep IDs unchanged.
+export function conversationTurnNumbers(groups: Group[]) {
+  const task = new Map<number, number>();
+  const chatAfterTask = new Map<number, number>();
+  // A stopped turn may have no journal entry or log. Its ID still counts.
+  let lastTask = 0;
+  let lastChat = 0;
+  for (const { turn, anchor, chatAnchor, chat: record } of groups) {
+    if (turn && anchor) {
+      lastTask = turn.number;
+      task.set(lastTask, lastTask + lastChat);
+    } else if (turn && chatAnchor) {
+      lastChat = turn.number;
+      lastTask = record?.after_turn_number ?? lastTask;
+      chatAfterTask.set(lastChat, lastTask);
+    }
+  }
+  return {
+    task(number: number) {
+      const known = task.get(number);
+      if (known != null) return known;
+      // Saved Q&A can refer to a stopped turn missing from the timeline.
+      for (const [chat, after] of chatAfterTask) {
+        if (after >= number) return number + chat - 1;
+      }
+      return number + lastChat;
+    },
+    chat: (number: number) => number + (chatAfterTask.get(number) ?? lastTask),
+  };
+}
+
 export type LedgerItem =
   | { kind: "accepted"; turn_number: number; role: Role }
-  | { kind: "followup"; number: number; turn_number: number; text: string }
-  | { kind: "live"; turn_number: number; role: Role }
-  | { kind: "next"; role: Role };
+  | { kind: "live" | "stopped"; turn_number: number; role: Role }
+  | { kind: "next"; role: Role }
+  | { kind: "user"; target: string; text: string; followUp?: number }
+  | { kind: "chat"; number: number; target: string; record?: ChatTurn | null; provider: string; model: string | null };
 
-type LedgerSummary = Pick<Summary, "accepted_turns" | "turn_number" | "turn_phase" | "current_role" | "next_role" | "incomplete">;
+type LedgerSummary = Pick<Summary, "accepted_turns" | "turn_number" | "turn_phase" | "current_role" | "next_role" | "incomplete" | "task" | "chat_origin">;
 
-// Ordered pills for the turn strip: accepted turns and follow-ups in sequence,
-// followed by the active turn or the next role.
-export function ledgerItems(summary: LedgerSummary, entries: Entry[] = [], reopenings: Reopening[] = []): LedgerItem[] {
-  const accepted = [...summary.accepted_turns].sort((a, b) => a.turn_number - b.turn_number);
-  const acceptedNumbers = new Set(accepted.map((t) => t.turn_number));
-  const pending = followUps(entries, reopenings);
-  let cursor = 0;
+// Use the same reconciled sections as Timeline. Task and Chat have separate
+// number sequences, so sorting their turns together would change the order.
+export function ledgerItems(
+  summary: LedgerSummary,
+  groups: Group[],
+  conversion?: Conversion,
+  history?: Pick<ReferenceQaHistory, "inlineAnswers" | "restoredOnly">,
+): LedgerItem[] {
   const items: LedgerItem[] = [];
-  for (const turn of accepted) {
-    while (cursor < pending.length && pending[cursor].turn_number < turn.turn_number) {
-      items.push({ kind: "followup", ...pending[cursor++] });
+  const user = (target: string, text: string) => items.push({ kind: "user", target, text });
+  if (summary.task && !summary.chat_origin) user("task-request", summary.task);
+
+  // A confirmed form can include multiple questions, edits and a confirmation.
+  // Give its single answer card one pill. Permissions are separate controls.
+  const restored = new Map<string, ReferenceQaItem[]>();
+  const answerText = (qa: Pick<ReferenceQaItem, "combinedAnswer" | "items">) =>
+    qa.combinedAnswer ?? qa.items.map((pair) => pair.answer).join(" ");
+  const answer = (qa: ReferenceQaItem) => user(`qa-${qa.id}`, answerText(qa));
+  for (const qa of history?.restoredOnly ?? []) {
+    const key = qa.anchor ?? "";
+    const list = restored.get(key) ?? [];
+    list.push(qa);
+    restored.set(key, list);
+  }
+  // Records without a known turn appear with the saved Q&A section at the top.
+  restored.get("")?.forEach(answer);
+
+  const accepted = new Set(summary.accepted_turns.map((t) => t.turn_number));
+  let live = false;
+  for (const group of groups) {
+    const { turn, reopen, modeChange, entries } = group;
+    if (reopen) items.push({ kind: "user", target: `followup-${reopen.number}`, text: reopen.text, followUp: reopen.number });
+    if (modeChange?.kind === "chat_to_task" && modeChange.text) {
+      user(`mode-instructions-${modeChange.number}`, modeChange.text);
     }
-    items.push({ kind: "accepted", turn_number: turn.turn_number, role: turn.role });
-    while (cursor < pending.length && pending[cursor].turn_number === turn.turn_number) {
-      items.push({ kind: "followup", ...pending[cursor++] });
+
+    let anchor: string | undefined;
+    if (turn && group.anchor) {
+      anchor = `turn-${turn.number}`;
+      if (accepted.has(turn.number) || entries.some((e) => e.type === "log")) {
+        accepted.add(turn.number);
+        items.push({ kind: "accepted", turn_number: turn.number, role: turn.role });
+      } else if (summary.turn_phase === "running" && summary.turn_number === turn.number) {
+        items.push({ kind: "live", turn_number: turn.number, role: turn.role });
+        live = true;
+      } else {
+        items.push({ kind: "stopped", turn_number: turn.number, role: turn.role });
+      }
+    } else if (turn && group.chatAnchor) {
+      anchor = `chat-turn-${turn.number}`;
+      const message = entries.find((e) => e.type === "message");
+      if (message?.text) user(anchor, message.text);
+    }
+
+    let reply: Entry | undefined;
+    for (const entry of entries) {
+      if (entry.type === "instructions" || entry.type === "steer") user(`user-${entry.key}`, entry.text);
+      if (entry.type === "request") {
+        const qa = history?.inlineAnswers.get(entry.key);
+        if (qa) user(`qa-journal-${qa.key}`, answerText(qa));
+      }
+      if (entry.type === "stream" && entry.kind === "Agent") reply = entry;
+    }
+    if (anchor) restored.get(anchor)?.forEach(answer);
+    if (turn && group.chatAnchor) {
+      items.push({
+        kind: "chat", number: turn.number, record: group.chat,
+        provider: turn.provider || group.chat?.provider || "",
+        model: turn.model || group.chat?.model || null,
+        target: reply ? `agent-${reply.key}` : `chat-response-${turn.number}`,
+      });
+      if (conversion?.text && conversion.chat_turns === turn.number) user("review-instructions", conversion.text);
     }
   }
-  while (cursor < pending.length) {
-    items.push({ kind: "followup", ...pending[cursor++] });
-  }
-  const live = summary.turn_phase === "running" && summary.current_role && !acceptedNumbers.has(summary.turn_number);
-  if (live && summary.current_role) {
+  // The summary can arrive before the live turn event.
+  if (!live && summary.turn_phase === "running" && summary.current_role && !accepted.has(summary.turn_number)) {
     items.push({ kind: "live", turn_number: summary.turn_number, role: summary.current_role });
-  } else if (summary.incomplete && summary.next_role) {
+  } else if (!live && summary.incomplete && summary.next_role) {
     items.push({ kind: "next", role: summary.next_role });
   }
   return items;
@@ -646,6 +748,18 @@ type ChatSummary = Pick<Summary, "chat" | "chat_turn_count" | "last_chat_outcome
 export function recordPromotion(outcomes: ChatOutcomes, event: MashEvent): ChatOutcomes {
   if (event.type !== "steer_status" || event.status !== "promoted" || outcomes[event.number] === "replied") return outcomes;
   return { ...outcomes, [event.number]: "replied" };
+}
+
+// A provider can report its default only after dispatch. Keep the model with
+// that Chat event when the user changes providers or starts another turn.
+export function recordChatModel(entries: Entry[], run: Summary["last_chat_run"]): Entry[] {
+  if (!run?.model) return entries;
+  const index = entries.findLastIndex((e) => e.type === "turn" && e.chat && e.number === run.number);
+  const turn = entries[index];
+  if (turn?.type !== "turn" || turn.model || turn.provider !== run.provider) return entries;
+  const next = entries.slice();
+  next[index] = { ...turn, model: run.model };
+  return next;
 }
 
 // Record the outcome of the latest chat turn from a new conversation summary.

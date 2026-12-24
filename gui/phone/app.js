@@ -35,11 +35,13 @@ function button(text, fn, cls = "") {
   };
   return b;
 }
+const modeTitles = { chat: "Chat", task: "Task", brainstorm: "Brainstorm" };
 // Only these fixed paths can become icons. Reply text always goes through text nodes.
 const paths = {
   back: "M15 5l-7 7 7 7",
   right: "M9 5l7 7-7 7",
   down: "M5 9l7 7 7-7",
+  up: "M5 15l7-7 7 7",
   more: "M5 12h.1M12 12h.1M19 12h.1",
   close: "M6 6l12 12M18 6L6 18",
   plus: "M5 12h14M12 5v14",
@@ -49,8 +51,11 @@ const paths = {
   search: "M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0M15 15l6 6",
   gauge: "M3 18a10 10 0 1 1 18 0H3M12 14l5-6",
   bell: "M4 17h16l-2-4V9a6 6 0 0 0-12 0v4zM10 20q2 2 4 0",
-  task: "M12 2L2 7l10 5 10-5zM2 12l10 5 10-5M2 17l10 5 10-5",
-  chat: "M3 4h18v14H8l-5 4z",
+  // Match the desktop ModeIcon paths.
+  task: "M21 11v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11M7.5 11.8c1.4.5 2.8 2 3.6 4.2C13.8 10.7 18 6 22 3.5",
+  brainstorm: "M16 10a2 2 0 0 1-2 2H6.828a2 2 0 0 0-1.414.586l-2.202 2.202A.71.71 0 0 1 2 14.286V4a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z" +
+    "M20 9a2 2 0 0 1 2 2v10.286a.71.71 0 0 1-1.212.502l-2.202-2.202A2 2 0 0 0 17.172 19H10a2 2 0 0 1-2-2v-1",
+  chat: "M22 17a2 2 0 0 1-2 2H6.828a2 2 0 0 0-1.414.586l-2.202 2.202A.71.71 0 0 1 2 21.286V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2z",
   shield: "M12 2q4 3 9 4v5q0 7-9 11-9-4-9-11V6q5-1 9-4M8 12l3 3 5-6",
   question: "M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M9 9a3 3 0 1 1 5 2l-2 2v1M12 17v.3",
   terminal: "M3 3h18v18H3zM7 8l4 4-4 4M13 16h4",
@@ -73,6 +78,7 @@ function icon(name, size = 20) {
   svg.setAttribute("viewBox", "0 0 24 24");
   svg.setAttribute("width", size);
   svg.setAttribute("height", size);
+  if (Object.hasOwn(modeTitles, name)) svg.setAttribute("class", "modeIcon");
   path.setAttribute("d", paths[name]);
   svg.append(path);
   return svg;
@@ -131,6 +137,8 @@ function notice(e) {
   n.onclick = () => (n.hidden = true);
 }
 function showSheet(name, nodes, showDone) {
+  sheet.removal = null;
+  dialog.oncancel = null;
   const heading = el("strong", name);
   heading.id = "sheet-title";
   sheet.className = "sheet";
@@ -349,10 +357,9 @@ const pending = new Map(),
   previews = new WeakMap(),
   drafts = new Map(),
   files = new Map();
-let earlier = [],
+let historyRanges = [],
   partial = "",
   partialTimer,
-  cursor,
   requestKey,
   uploading = false;
 const send = (v) => ws.send(JSON.stringify(v));
@@ -410,7 +417,7 @@ async function change(op, fields = {}) {
   if (result.unknown || result.pending) throw Error("Result unknown. Check the history before trying again.");
   if (result.disposition === "not_sent") throw Error("This turn ended before delivery. Check history.");
   if (source && sheet.firstChild === source) dialog.close();
-  schedule(["answer", "command", "steer", "stop"].includes(op) ? fields.id : undefined);
+  schedule(["answer", "command", "panel", "steer", "stop"].includes(op) ? fields.id : undefined);
   return result;
 }
 function resetPartial() {
@@ -440,10 +447,13 @@ function clearPrivate() {
   usageCache.clear();
   files.clear();
   uncertain.clear();
-  earlier = [];
+  historyRanges = [];
   resetPartial();
   requestKey = null;
   page++;
+  waitingRemoval = null;
+  sheet.removal = null;
+  dialog.oncancel = null;
   dialog.close();
   sheet.replaceChildren();
   closePopup();
@@ -487,13 +497,14 @@ function confirmAction({ request: req, prompt }) {
   const scope = prompt?.scopes?.[req.value?.index];
   const choice = prompt?.choices?.[req.value?.index];
   const decision = prompt?.kind === "choose" ? prompt.actions?.[req.value?.index] : undefined;
-  const action = decision || req.name || req.op;
+  const action = req.control?.action || decision || req.name || req.op;
   const [name, effect] =
     {
       delete: [
         "Delete conversation",
         "This permanently deletes the conversation, logs and unshared attachment copies.",
       ],
+      remove: ["Remove "+req.control?.member, "This permanently removes the member. The discussion history stays."],
       reset_session: ["Reset " + req.args?.role + " session", "The next turn will start a new provider session."],
       set_role: ["Change " + req.args?.role, "This replaces the current selection and can start a new session."],
       preferences: ["Save defaults", "New conversations can run tools without asking for permission."],
@@ -509,7 +520,7 @@ function confirmAction({ request: req, prompt }) {
             : ["Send decision", "Your answer goes to the running agent."],
     }[action] || [];
   if (!name) throw Error("Review this change on your computer.");
-  const detail = req.args || req.settings || req.value;
+  const detail = req.control || req.args || req.settings || req.value;
   const card = el(
     "dialog.confirmation",
     el("h2", name + "?"),
@@ -805,6 +816,7 @@ function applyHome(result) {
   if (openId && !home.work.some((c) => c.id === openId)) {
     closePopup();
     current = null;
+    historyRanges = [];
     sheet.replaceChildren();
     drafts.delete(openId);
     files.delete(openId);
@@ -853,9 +865,8 @@ function navigate(id, proj = project) {
   project = proj;
   openId = id;
   current = null;
-  earlier = [];
+  historyRanges = [];
   resetPartial();
-  cursor = null;
   main.replaceChildren();
   bottom.replaceChildren();
   title.replaceChildren();
@@ -870,6 +881,11 @@ function openWork(c) {
 const hidden = (c) => projectInfo(c.project).hidden?.includes(c.id);
 const favorite = (c) => projectInfo(c.project).favorites?.includes(c.id);
 function stateName(c) {
+  if (c.mode === "brainstorm" && !c.worker.waiting) {
+    const panel = c.panel_status || c.panel;
+    if (panel?.phase === "paused" && panel.working?.length) return "Pausing…";
+    return panel?.reason || (c.worker.busy ? "Discussing" : "Brainstorm");
+  }
   if (c.worker.waiting)
     return (
       {
@@ -888,7 +904,7 @@ function stateName(c) {
 }
 function describe(c) {
   const state = stateName(c);
-  const context = projectInfo(c.project).name + (c.chat ? " · Chat" : " · Task");
+  const context = projectInfo(c.project).name + " · " + modeTitles[conversationMode(c)];
   return state === "Chat" ? [context] : [context, state];
 }
 function yoloBadge(c) {
@@ -970,13 +986,17 @@ function workTitle(c) {
   if (c.name) return c.name;
   return c.task.trim().split("\n")[0].replace(stagedFile, fileName) || "Untitled conversation";
 }
+function conversationMode(c) {
+  return c.mode ?? (c.chat ? "chat" : "task");
+}
 function card(c) {
   const w = c.worker;
   const b = button("", () => openWork(c), "item");
-  const name = w.waiting ? (w.request_kind === "permission" ? "shield" : "question") : c.chat ? "chat" : "task";
-  const status = w.waiting || w.busy || c.status === "aborted" ? stateName(c) : c.chat ? "Chat" : "Task";
+  const mode = conversationMode(c);
+  const name = w.waiting ? (w.request_kind === "permission" ? "shield" : "question") : mode;
+  const status = w.waiting || w.busy || mode === "brainstorm" || c.status === "aborted" ? stateName(c) : mode === "chat" ? "Chat" : "Task";
   b.append(
-    tile(name, w.waiting ? "wait" : c.chat ? "chat" : ""),
+    tile(name, w.waiting ? "wait" : name),
     el(
       "span.stack grow",
       el(
@@ -1275,7 +1295,7 @@ function search() {
             const c = home.work.find((c) => c.id === item.id);
             return el(
               "section.card",
-              el("strong", c.name || c.task.slice(0, 70)),
+              el("strong.line", icon(conversationMode(c), 18), c.name || c.task.slice(0, 70)),
               home.conversation_names && button("Rename", () => renameWork(c)),
               item.matches.map((m) =>
                 button(
@@ -1308,7 +1328,7 @@ function search() {
       );
       if (!items.length) results.append(p("No matches."));
     },
-    "primary",
+    "primary full",
   );
   submit.dataset.nameSearch = "";
   modal("Search saved work", label("Project", proj), label("Words", query), options.node, submit, results);
@@ -1369,7 +1389,7 @@ function sizeText(size) {
       ? Math.ceil(size / 1024) + " KiB"
       : size + " B";
 }
-function compose(key, proj, submit, action, optional = false) {
+function compose(key, proj, submit, action, optional = false, agents = null) {
   const text = input(drafts.get(key) || "", "textarea");
   text.rows = 1;
   text.placeholder = "Write a message…";
@@ -1512,9 +1532,13 @@ function compose(key, proj, submit, action, optional = false) {
     files.set(key, all);
     showFiles();
   }
-  text.oninput = () => {
+  text.oninput = (event) => {
     update();
-    if (text.value.endsWith("@") && enabled) browse(proj(), text);
+    const caret = text.selectionStart ?? text.value.length;
+    if (agents) {
+      if ((!event || event.data === "@") && /(?:^|[\s([{])@$/.test(text.value.slice(0, caret)))
+        browse(proj(), text, "", 0, agents, caret);
+    } else if (text.value.endsWith("@") && enabled) browse(proj(), text);
   };
   text.onpaste = (e) => {
     if (!enabled) return;
@@ -1573,7 +1597,7 @@ function showTextFile(name, text, line, done) {
   );
   show();
 }
-function browse(project, text, initial = "", line = 0) {
+function browse(project, text, initial = "", line = 0, agents = null, caret = text?.value.length) {
   const previous = dialog.open ? [...sheet.childNodes] : null;
   const layout = sheet.className,
     scroll = dialog.scrollTop;
@@ -1586,6 +1610,15 @@ function browse(project, text, initial = "", line = 0) {
   }
   const query = input(initial),
     results = el("div");
+  function insert(reference) {
+    const suffix = text.value.slice(caret);
+    const prefix = text.value.slice(0, caret - 1) + reference + (/^\s/.test(suffix) ? "" : " ");
+    text.value = prefix + suffix;
+    done();
+    text.focus({ preventScroll: true });
+    text.setSelectionRange(prefix.length, prefix.length);
+    text.oninput();
+  }
   async function find() {
     const items = await call("files", { project, query: query.value });
     if (!results.isConnected) return;
@@ -1596,12 +1629,7 @@ function browse(project, text, initial = "", line = 0) {
           p(file.name),
           row(
             text &&
-              button("Insert", () => {
-                text.value = text.value.replace(/@$/, "") + "@" + JSON.stringify(file.name) + " ";
-                done();
-                text.oninput();
-                text.focus({ preventScroll: true });
-              }),
+              button("Insert", () => insert("@" + JSON.stringify(file.name))),
             button("Preview", async () => {
               const data = await call("preview", { project, ref: file.ref });
               if (!results.isConnected) return;
@@ -1618,7 +1646,18 @@ function browse(project, text, initial = "", line = 0) {
     );
     if (!items.length) results.append(p("No permitted files. Check the name, file type and size."));
   }
-  modal("Project files", label("File name", query), button("Find", find), results);
+  const allowFiles = !agents || projectInfo(project).files;
+  modal(
+    agents ? (allowFiles ? "Agents and project files" : "Agents") : "Project files",
+    agents && agents.map(({ name, choice }) =>
+      button(
+        row(choice.provider && avatar(choice.provider), ["@" + name, providerName(choice.provider), choice.model].filter(Boolean).join(" · ")),
+        () => insert("@" + name),
+      ),
+    ),
+    agents && allowFiles && el("h2.group", "Project files"),
+    allowFiles && [label("File name", query), button("Find", find), results],
+  );
   sheet.querySelector("button").onclick = done;
   if (initial) find().catch(notice);
 }
@@ -1650,10 +1689,109 @@ function newWork(prefs = false) {
   const d = home.defaults,
     revision = home.revision;
   const initialMode = d.default_mode ?? (d.roles.reviewer ? "task" : "chat");
+  let panel = initialMode === "brainstorm";
+  const config = d.brainstorm
+    ? JSON.parse(JSON.stringify(d.brainstorm))
+    : {
+        members: [{}, {}],
+        rounds: 1,
+        independent: true,
+        length: "normal",
+      };
+  const panelYolo = input(d.brainstorm_yolo, "checkbox");
+  let changedPanel = false;
+  function panelRows() {
+    const rows = [];
+    for (const [i, m] of config.members.entries()) {
+      const name = "Agent" + (i + 1);
+      rows.push(
+        el(
+          "div.panelMember",
+          agentRow(name, m, (choice) => {
+            config.members[i] = choice;
+            changedPanel = true;
+          }),
+          i > 0 && control("up", "Move " + name + " up", () => {
+            config.members.splice(i - 1, 0, ...config.members.splice(i, 1));
+            changedPanel = true;
+            show();
+          }),
+          config.members.length > 2 && removeAgentButton(name, () => {
+            config.members.splice(i, 1);
+            changedPanel = true;
+            show();
+          }),
+        ),
+      );
+    }
+    const rounds = input(config.rounds, "number"),
+      independent = input(config.independent ?? true, "checkbox");
+    const safety = input(config.limit ?? 10, "number");
+    const cap = label("Round limit", safety);
+    rounds.min = 0;
+    safety.min = 1;
+    rounds.max = safety.max = 10000;
+    safety.onchange = () => {
+      changedPanel = true;
+      config.limit = Number(safety.value);
+      updateCount();
+    };
+    const count = small("");
+    const updateCount = () => {
+      cap.hidden = config.rounds !== 0;
+      count.textContent =
+        "Up to " + (config.rounds || config.limit || 10) * config.members.length + " turns before your next message.";
+    };
+    updateCount();
+    rounds.onchange = () => {
+      changedPanel = true;
+      config.rounds = Number(rounds.value);
+      updateCount();
+    };
+    independent.onchange = () => {
+      changedPanel = true;
+      config.independent = independent.checked;
+    };
+    return [
+      ...rows,
+      button("Add agent", () => {
+        config.members.push({});
+        changedPanel = true;
+        show();
+      }),
+      el("div.panelSetting",
+        label("Independent initial response", independent),
+        small("When enabled, agents give their first opinions simultaneously, without seeing each other’s answers. This helps prevent groupthink. Subsequent rounds proceed normally (turn-by-turn)."),
+      ),
+      el("div.panelSetting",
+        label("Discussion rounds", rounds),
+        small("Each agent gets one turn per round to reply or pass. Enter 0 to continue until everyone passes or the round limit is reached."),
+        cap,
+        count,
+      ),
+      el("fieldset.panelSetting lengths",
+        el("legend", "Agent response length per turn"),
+        [
+          ["brief", "Brief", "50–100 words"],
+          ["normal", "Normal", "100–250 words"],
+          ["detailed", "Detailed", "As much detail as needed"],
+        ].map(([length, title, hint]) => {
+          const radio = input(length, "radio");
+          radio.name = "panel-length";
+          radio.checked = (config.length ?? "normal") === length;
+          radio.onchange = () => {
+            changedPanel = true;
+            config.length = length;
+          };
+          return el("label", radio, el("span", title, small(hint)));
+        }),
+      ),
+    ];
+  }
   let task = initialMode === "task",
     selected = project;
   const roles = { ...d.roles, chat: d.chat_agent ?? d.roles.implementer };
-  const defaultModes = prefs && ["chat", "task"].map((value) => {
+  const defaultModes = prefs && Object.keys(modeTitles).map((value) => {
     const radio = input(value, "radio");
     radio.name = "default-mode";
     radio.checked = value === initialMode;
@@ -1662,7 +1800,7 @@ function newWork(prefs = false) {
   const defaultModeGroup = prefs && el(
     "fieldset.defaultMode",
     el("legend", "Default conversation mode"),
-    defaultModes.map((radio) => el("label", radio, radio.value === "chat" ? "Chat" : "Task")),
+    defaultModes.map((radio) => el("label", radio, icon(radio.value, 17), modeTitles[radio.value])),
   );
   const limit = counter("Review limit", d.max_reviews),
     taskYolo = input(d.yolo, "checkbox"),
@@ -1675,6 +1813,7 @@ function newWork(prefs = false) {
   });
   proj.setAttribute("aria-label", "Project");
   function settings() {
+    if (panel) return {mode:"brainstorm", brainstorm:config, yolo:panelYolo.checked};
     const implementer = task ? roles.implementer : roles.chat;
     if (!implementer.provider) throw Error("Select a provider for the agent.");
     if (task && !roles.reviewer?.provider) throw Error("Select a provider for the reviewer.");
@@ -1695,6 +1834,8 @@ function newWork(prefs = false) {
       search_sources: values.sources,
       search_include_hidden: values.include_hidden,
     };
+    if (changedPanel) settings.brainstorm=config;
+    if (panelYolo.checked!==!!d.brainstorm_yolo) settings.brainstorm_yolo=panelYolo.checked;
     if (roles.implementer !== d.roles.implementer || roles.reviewer !== d.roles.reviewer) {
       if (!roles.implementer.provider || !roles.reviewer?.provider) throw Error("Select both task providers.");
       settings.roles = { implementer: roles.implementer, reviewer: roles.reviewer };
@@ -1702,20 +1843,22 @@ function newWork(prefs = false) {
     if (roles.chat !== d.chat_agent || (settings.roles && roles.chat.provider)) settings.chat_agent = roles.chat;
     return settings;
   }
-  function agentRow(role) {
-    const agent = roles[role] ?? { provider: null, model: null, effort: null },
-      name = role === "reviewer" ? "Reviewer" : task ? "Implementer" : "Agent";
+  function roleRow(role) {
+    const name = role === "reviewer" ? "Reviewer" : task ? "Implementer" : "Agent";
+    return agentRow(name, roles[role] ?? {}, (choice) => { roles[role] = choice; });
+  }
+  function agentRow(name, agent, save) {
     const choose = button(
       "",
       () => {
         const choice = picker(agent, () => selected);
         popupSheet(
-          "Choose " + name.toLowerCase(),
+          panel ? name : "Choose " + name.toLowerCase(),
           choice.container,
           button(
             "Done",
             () => {
-              roles[role] = choice.value();
+              save(choice.value());
               closePopup();
               show();
             },
@@ -1733,15 +1876,15 @@ function newWork(prefs = false) {
     );
     return choose;
   }
-  function switchMode(next) {
-    task = next;
-    show();
-  }
-  function tab(value) {
-    const title = value ? "Task" : "Chat";
-    const description = value ? "1 implementer/1 reviewer" : "with 1 agent";
-    const b = button(el("span.stack", title, small(description)), () => switchMode(value));
-    b.setAttribute("aria-pressed", String(value === task));
+  function tab(mode) {
+    const description = mode === "brainstorm" ? config.members.length + " agents"
+      : mode === "task" ? ["1 implementer/", el("br"), "1 reviewer"] : "with 1 agent";
+    const b = button(el("span.stack", icon(mode, 19), modeTitles[mode], small(description)), () => {
+      panel = mode === "brainstorm";
+      task = mode === "task";
+      show();
+    });
+    b.setAttribute("aria-pressed", String(mode === (panel ? "brainstorm" : task ? "task" : "chat")));
     return b;
   }
   function show() {
@@ -1754,27 +1897,29 @@ function newWork(prefs = false) {
           const result = await change("start", { project: selected, text, settings: settings(), attachments });
           await navigate(result.id, selected);
         },
-        task ? "Start task" : "Start chat",
+        panel ? "Start brainstorm" : task ? "Start task" : "Start chat",
+        false,
+        panel ? config.members.map((choice, i) => ({ name: "Agent" + (i + 1), choice })) : null,
       );
     if (form) {
-      form.editor.placeholder = task ? "Describe your task…" : "Write a message…";
+      form.editor.placeholder = panel ? "Topic for everyone. Type @ for agents or files." : task ? "Describe your task…" : "Write a message…";
       form.sendButton.className = "primary full start";
-      form.sendButton.replaceChildren(task ? "Start task" : "Start chat", icon("right"));
+      form.sendButton.replaceChildren(panel ? "Start brainstorm" : task ? "Start task" : "Start chat", icon("right"));
     }
     modal(
       prefs ? "Shared preferences" : "New conversation",
       defaultModeGroup,
       prefs && el("h2.group", "Edit defaults"),
-      el("div.segment", tab(false), tab(true)),
+      el("div.segment", Object.keys(modeTitles).map(tab)),
       !prefs && el("div.field projectField", icon("folder"), proj),
       form,
-      el("h2.group", task ? "Agents" : "Agent"),
-      agentRow(task ? "implementer" : "chat"),
-      ...(task ? [agentRow("reviewer"), limit.node] : []),
+      el("h2.group", task || panel ? "Agents" : "Agent"),
+      ...(panel ? panelRows() : [roleRow(task ? "implementer" : "chat")]),
+      ...(task ? [roleRow("reviewer"), limit.node] : []),
       el(
         "details",
         el("summary", "Options"),
-        label("YOLO · skip tool permission prompts", task ? taskYolo : chatYolo),
+        label("YOLO · skip tool permission prompts", panel ? panelYolo : task ? taskYolo : chatYolo),
         prefs && label("Desktop task output", mode),
       ),
       prefs
@@ -2100,7 +2245,18 @@ function reviewerAction(c) {
     true,
   );
 }
+// Display numbers span both modes. Requests and filenames use the saved IDs.
+function turnPosition(c, number, chat = false) {
+  return c?.turn_numbers?.[chat ? "chat" : "task"]?.[number] ?? number;
+}
+function turnLabel(c, number, chat = false) {
+  return (chat ? "Chat " : "Turn ") + turnPosition(c, number, chat);
+}
 function actions(c) {
+  if (c.panel) return panelMenu(c);
+  // A mode change by itself does not start a new turn.
+  const lastChat = turnPosition(c, c.chat_turn_count, true) > turnPosition(c, c.turn_number);
+  const latest = lastChat ? turnLabel(c, c.chat_turn_count, true) : turnLabel(c, c.turn_number);
   const pr = projectInfo(),
     idle = !c.worker.busy && c.incomplete;
   const controls = [];
@@ -2146,11 +2302,7 @@ function actions(c) {
     heading,
     home.conversation_names && button("Rename", () => renameWork(current?.id === c.id ? current : c)),
     small(describe(c).join(" · ") + " · Focused"),
-    small(
-      c.chat
-        ? "Chat " + c.chat_turn_count
-        : "Turn " + c.turn_number + " · Reviews " + c.review_count + "/" + c.max_reviews,
-    ),
+    small(c.chat ? latest : latest + " · Reviews " + c.review_count + "/" + c.max_reviews),
     c.yolo && p("YOLO · automatic approval"),
     roles.map((role) => {
       const a = c.roles[role];
@@ -2204,30 +2356,31 @@ async function full(name, op, args, { findings = false, agent = false } = {}) {
 }
 function historyView() {
   const c = current;
-  const logs = c.accepted_turns
-    .slice()
-    .reverse()
-    .map((t) => {
-      const name = "Turn " + t.turn_number + " · " + t.role;
-      const fields = { number: t.turn_number, role: t.role };
-      return row(
+  const turns = [];
+  for (const { turn_number: number, role } of c.accepted_turns) {
+    const name = turnLabel(c, number) + " · " + role;
+    const fields = { number, role };
+    turns.push({
+      position: turnPosition(c, number),
+      node: row(
         button(name, () => full(name, "log", fields)),
-        t.role === "reviewer" && button("Findings", () => full(name, "log", fields, { findings: true })),
-      );
-    });
-  const chat = Array.from({ length: c.chat_turn_count }, (_, i) => {
-    const number = c.chat_turn_count - i;
-    return row(
-      ...["message", "reply"].map((role) =>
-        button("Chat " + number + " · " + role, () => full("Chat " + number, "chat", { number, role })),
+        role === "reviewer" && button("Findings", () => full(name, "log", fields, { findings: true })),
       ),
-    );
-  });
+    });
+  }
+  for (let number = 1; number <= c.chat_turn_count; number++) {
+    const name = turnLabel(c, number, true);
+    turns.push({
+      position: turnPosition(c, number, true),
+      node: row(...["message", "reply"].map((role) =>
+        button(name + " · " + role, () => full(name, "chat", { number, role })),
+      )),
+    });
+  }
   modal(
     "Saved history",
     p(c.task),
-    ...logs,
-    ...chat,
+    ...turns.sort((a, b) => b.position - a.position).map((turn) => turn.node),
     ...c.reopenings.map((r) => p("Follow-up · " + r.text)),
     ...c.transitions.map((t) => p(t.kind + " " + (t.text || ""))),
     ...c.notes.map((t) => p(t.role + " · " + t.text)),
@@ -2238,7 +2391,7 @@ function historyView() {
 function requestForm(c, r) {
   if (r.mac) return p("Review this large request on the Mac.");
   const permission = r.kind === "permission";
-  const provider = providerName(r.provider || c.roles[c.current_role]?.provider) || "Mash";
+  const provider = c.panel ? panelName(c.panel, r.role) : providerName(r.provider || c.roles[c.current_role]?.provider) || "Mash";
   const heading = permission
     ? "Allow this action?"
     : r.kind === "choose"
@@ -2302,9 +2455,7 @@ function requestForm(c, r) {
         item.header && p(item.text),
         item.error && el("p.notice", item.error),
         choices.length > 0 && small(item.multi ? "Select all that apply." : "Select one answer."),
-        choices.map((f, i) =>
-          el("label.choice", f, el("span", item.options[i], item.hints?.[i] && small(item.hints[i]))),
-        ),
+        choices.map((f, i) => el("label.choice", f, el("span", item.options[i]))),
         (!choices.length || item.other || !r.form) && text,
       );
       wrap.append(box);
@@ -2394,7 +2545,7 @@ function timelineGroups(events) {
   const progress = new Set();
   for (let i = events.length - 1; i >= 0; i--) {
     const e = events[i];
-    if (["turn", "log", "message", "reopen", "mode_change", "instructions"].includes(e.type)) latest.clear();
+    if (["turn", "log", "message", "reopen", "mode_change", "instructions", "history_gap"].includes(e.type)) latest.clear();
     if (e.type !== "stream" || e.kind !== "Agent") continue;
     if (latest.has(e.role)) progress.add(e);
     latest.add(e.role);
@@ -2478,7 +2629,18 @@ function timeline(events) {
     return group;
   });
 }
+function replyHeader(provider, name, role, date) {
+  return el(
+    "div.by",
+    avatar(provider),
+    el("b", name),
+    role && small(role),
+    date && Number.isFinite(date.getTime()) &&
+      el("time", date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })),
+  );
+}
 function entry(e, rendered, turn) {
+  if (e.type === "history_gap") return historyButton(e.range, true);
   if (e.type === "log") {
     const kind = e.role === "reviewer" ? "review" : "implementation";
     const name = "turn-" + String(e.number).padStart(3, "0") + "-" + kind + "-log.md";
@@ -2488,7 +2650,7 @@ function entry(e, rendered, turn) {
   const mine = ["message", "instructions", "steer", "answered", "reopen"].includes(e.type);
   const name =
     e.type === "turn"
-      ? (e.chat ? "Chat " : "Turn ") + e.number + " · " + e.role
+      ? turnLabel(current, e.number, e.chat) + " · " + e.role
       : e.type === "stream"
         ? e.role
         : e.type === "steer_status"
@@ -2503,13 +2665,11 @@ function entry(e, rendered, turn) {
   if (agent) {
     const provider = e.provider || (turn?.role === e.role && turn.provider) || current?.roles?.[e.role]?.provider;
     if (provider)
-      label = el(
-        "div.by",
-        avatar(provider),
-        el("b", providerName(provider)),
-        !(turn?.chat ?? current?.chat) && small(e.role),
-        e.seq > 1e15 &&
-          el("time", new Date(e.seq / 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })),
+      label = replyHeader(
+        provider,
+        providerName(provider),
+        !(turn?.chat ?? current?.chat) && e.role,
+        e.seq > 1e15 && new Date(e.seq / 1000),
       );
   }
   const node = el(
@@ -2533,15 +2693,27 @@ function entry(e, rendered, turn) {
   return node;
 }
 function stopButton(c) {
-  if (!c.worker.busy) return null;
+  const panel = c.panel;
+  if (panel ? panel.phase === "idle" : !c.worker.busy) return null;
   const token = c.worker.command_token;
   return button(
     "Stop",
-    () =>
-      confirmSheet("Stop this turn?", "This interrupts the current turn. File changes will remain.", "Stop", () =>
-        change("stop", { id: c.id, token }),
-      ),
+    () => panel
+      ? confirmSheet("Stop this discussion?", "Stop all agents and cancel the remaining turns. Completed replies stay visible.", "Stop", () =>
+          panelSend(c, "stop_discussion"),
+        )
+      : confirmSheet("Stop this turn?", "This interrupts the current turn. File changes will remain.", "Stop", () =>
+          change("stop", { id: c.id, token }),
+        ),
     "stop",
+  );
+}
+function editorBar(c, title, minimize) {
+  return el(
+    "div.line",
+    el("b.grow", title),
+    stopButton(c),
+    control("down", "Minimize reply", minimize),
   );
 }
 function composeReply(c, tail) {
@@ -2580,15 +2752,7 @@ function composeReply(c, tail) {
   form.editor.placeholder = reopen ? "What should change?" : w.busy ? "Send instructions…" : "Message " + agent + "…";
   tail.hidden = true;
   tail.replaceChildren();
-  bottom.replaceChildren(
-    el(
-      "div.line",
-      el("b.grow", c.chat && !w.busy ? "Reply to " + agent : action),
-      stopButton(c),
-      control("down", "Minimize reply", minimize),
-    ),
-    form,
-  );
+  bottom.replaceChildren(editorBar(c, c.chat && !w.busy ? "Reply to " + agent : action, minimize), form);
   if (reopen) bottom.append(limit.node);
   else if (!c.chat && !w.busy) bottom.append(label("Run role", role));
   form.update(follow);
@@ -2613,6 +2777,404 @@ function nextAction(c, tail) {
   }
   return section;
 }
+function panelSend(c, action, args = {}, attachments = []) {
+  return change("panel", {
+    id: c.id,
+    revision: c.revision,
+    attachments,
+    control: { action, run: c.panel.run, revision: c.panel.revision, ...args },
+  });
+}
+function panelModel(panel, name, turnModel) {
+  const member = panel.members[name];
+  return member?.choice.model || turnModel || member?.resolved_model;
+}
+function panelName(panel, name, turnModel) {
+  const choice = panel.members[name]?.choice;
+  if (!choice?.provider) return name === "User" ? "You" : name;
+  return [name, providerName(choice.provider), panelModel(panel, name, turnModel)].filter(Boolean).join(" · ");
+}
+function panelAvatar(panel, name) {
+  const provider = panel.members[name]?.choice?.provider;
+  return provider && avatar(provider);
+}
+function agentLabel(panel, name, turnModel) {
+  return name + " · " + (panelModel(panel, name, turnModel) || "Default");
+}
+function removeAgentButton(name, onRemove) {
+  return control("close", "Remove " + name, onRemove, "icon danger");
+}
+function panelMenu(c) {
+  const panel = c.panel,
+    rows = [button("Rename", () => renameWork(c))];
+  if (panel.phase === "running") rows.push(button("Pause", () => panelSend(c, "pause")));
+  for (const [member, m] of Object.entries(panel.members)) {
+    if (m.status === "removed") continue;
+    const name = panelName(panel, member);
+    rows.push(
+      el(
+        "div.panelMember",
+        el("h2.panelName", panelAvatar(panel, member),
+          el("span", agentLabel(panel, member), m.status !== "included" && small(" · Inactive"))),
+        !panel.preview && removeAgentButton(name, () => panelSend(c, "preview", { member })),
+      ),
+    );
+    const turn = panel.turns.find(t => t.name === member && ["working", "waiting", "queued"].includes(t.state));
+    if (turn) rows.push(button("Stop this turn", () => panelSend(c, "stop", { member, attempt: turn.attempt })));
+  }
+  if (!c.worker.busy)
+    rows.push(button(c.yolo ? "Turn off YOLO" : "Enable YOLO", () => panelSend(c, "yolo", { enabled: !c.yolo })));
+  if (!c.worker.busy)
+    rows.push(button("Delete conversation", () => change("delete", { id: c.id, revision: c.revision }), "danger"));
+  modal("Brainstorm", ...rows);
+}
+let waitingRemoval;
+function panelRemoval(c, actions) {
+  const panel = c.panel;
+  if (!panel.preview) {
+    if (dialog.open && sheet.removal) dialog.close();
+    return;
+  }
+  const { member, id: preview, lost, messages, held } = panel.preview;
+  const active = panel.turns.find((t) => t.name === member && ["working", "queued", "waiting"].includes(t.state));
+  const last = panel.members[member].status === "included" &&
+    Object.values(panel.members).filter((m) => m.status === "included").length === 1;
+  const key = JSON.stringify([c.id, c.revision, panel.revision, preview]);
+  function show() {
+    waitingRemoval = null;
+    const cancel = button("Cancel", () => panelSend(c, "cancel", { member, preview }), "secondary");
+    showSheet("Remove " + member + "?", [
+      el("h2.panelName", panelAvatar(panel, member), panelName(panel, member)),
+      p("Removal is permanent for this brainstorm. Earlier replies, questions and answers stay in the discussion."),
+      lost > 0 && p("Pending turns to cancel: " + lost),
+      messages?.length > 0 && p("Affected messages: " + messages.map((n) => "#" + n).join(", ")),
+      held && p("The completed opening reply will stay in the discussion."),
+      last && p("This is the last active agent. The discussion will become read-only."),
+      active && p("Wait for this turn to finish or stop it before you confirm removal. Stopping the turn pauses the discussion."),
+      el("div.split", cancel, active ? [
+        button("Wait for turn", () => {
+          waitingRemoval = preview;
+          dialog.close();
+          panelThread(c);
+        }),
+        button("Stop this turn", () => panelSend(c, "stop", { member, attempt: active.attempt }), "danger"),
+      ] : button("Remove " + member, () => panelSend(c, "remove", { member, preview }), "danger")),
+    ], false);
+    sheet.removal = key;
+    dialog.oncancel = (event) => {
+      event.preventDefault();
+      cancel.click();
+    };
+  }
+  if ((active && waitingRemoval === preview) || (dialog.open && !sheet.removal)) {
+    actions.push(button("Review removal of " + member, show));
+  } else if (!dialog.open || sheet.removal !== key) show();
+}
+function continuePanel(c, agents) {
+  const panel = c.panel;
+  const title = "Continue discussion";
+  const rounds = input(panel.rounds, "number");
+  rounds.min = "0";
+  rounds.max = "10000";
+  const box = compose(
+    c.id,
+    () => c.project,
+    (text, files) => {
+      const count = Number(rounds.value);
+      if (rounds.value === "" || !Number.isInteger(count) || count < 0 || count > 10000)
+        throw Error("Enter a whole number from 0 to 10000.");
+      return panelSend(c, "discuss", { text, rounds: count }, files);
+    },
+    title,
+    true,
+    agents,
+  );
+  box.editor.placeholder = "Add a message for the panel (optional). Type @ to reference an agent or file.";
+  box.sendButton.className = "primary full";
+  box.sendButton.textContent = title;
+  modal(
+    title,
+    box,
+    label("Discussion rounds", rounds),
+    small("0 = until everyone passes (max " + panel.limit + " rounds)"),
+    box.sendButton,
+  );
+  box.update();
+}
+
+// Keep the public message editor separate from the answer to a question.
+// A refresh can update the status without replacing either input.
+function panelMessage(c, agents, status, followRow, draftKey) {
+  function buttonForDraft(sent) {
+    const draft = !sent && (drafts.get(c.id) || files.get(c.id)?.length);
+    return control("reply", draft ? "Edit draft" : "Send message", open, "follow", true);
+  }
+  function open() {
+    const follow = nearEnd();
+    const close = (sent) => {
+      if (bottom.firstChild !== bar) return;
+      const end = nearEnd();
+      bottom.replaceChildren();
+      status.hidden = followRow.hidden = false;
+      followRow.replaceChildren(buttonForDraft(sent));
+      if (end) main.scrollTop = main.scrollHeight;
+    };
+    const bar = editorBar(c, "Send message", () => close(false));
+    bar.draftKey = draftKey;
+    const box = compose(c.id, () => c.project, async (text, files) => {
+      await panelSend(c, "broadcast", { text }, files);
+      close(true);
+    }, "Send", false, agents);
+    box.editor.placeholder = "Message everyone in this discussion…";
+    status.hidden = followRow.hidden = true;
+    bottom.replaceChildren(bar, box);
+    box.update(follow);
+    box.editor.focus({ preventScroll: true });
+  }
+  return buttonForDraft(false);
+}
+function panelThread(c) {
+  const previous = main.querySelector(".messages");
+  const panel = c.panel,
+    atEnd = !previous || nearEnd(),
+    position = main.scrollTop;
+  const turns = panel.turns;
+  const lastByTurn = new Map(panel.entries.map((e) => [e.turn, e.id]));
+  const models = new Map(turns.map((t) => [t.id, t.resolved_model]));
+  const members = Object.entries(panel.members)
+    .filter(([, m]) => m.status === "included")
+    .map(([n]) => n);
+  const pendingLabel = panel.phase !== "idle" ? "Queued"
+    : members.length ? "Agents get this when you continue." : "No active agents.";
+  const rows = [
+    ...panel.entries.map((entry) => ({ at: entry.id, entry })),
+    ...turns.filter((t) => t.state === "pass").map((t) => ({
+      at: t.pass_after ?? lastByTurn.get(t.id) ?? t.id,
+      pass: t,
+    })),
+  ].sort((a, b) => a.at - b.at);
+  for (const t of turns) {
+    if (t.opening_reply === undefined) continue;
+    rows.push(t.opening_reply === null ? { pass: t } : {
+      entry: { id: t.id, turn: t.id, name: t.name, kind: "reply", text: t.opening_reply, time: t.finished_at },
+    });
+  }
+  const renderRow = ({ entry: e, pass }) => {
+    if (pass)
+      return el("small.panelPass", panelAvatar(panel, pass.name), panelName(panel, pass.name, pass.resolved_model) + " · PASS");
+    let body = e.text;
+    if (e.kind === "membership") body = body.replace(/^Agent\d+\b/, name => panelName(panel, name));
+    if (e.kind === "question" || e.kind === "answer") {
+      try {
+        const values = JSON.parse(body);
+        if (Array.isArray(values))
+          body = values
+            .map((v) =>
+              v?.text
+                ? v.text + (v.options?.length ? " (" + v.options.join(", ") + ")" : "")
+                : typeof v === "string"
+                  ? v
+                  : JSON.stringify(v),
+            )
+            .join("\n");
+      } catch {
+        /* A closed question can have a plain text status. */
+      }
+    }
+    const provider = panel.members[e.name]?.choice.provider;
+    const node = el(
+      e.name === "User" ? "article.mine" : provider ? "article.reply" : "article.event",
+      provider && replyHeader(provider, panelName(panel, e.name, models.get(e.turn)), null, e.time && new Date(e.time)),
+      (e.kind === "reply" && markdown(body)) || el("div", messageText(body)),
+    );
+    if (e.kind === "message") {
+      const details = [
+        panel.preview?.messages?.includes(e.id) && "#" + e.id,
+        e.targets?.length > 0 && "To " + e.targets.map(n => panelName(panel, n)).join(", "),
+        e.delivery === "applied" ? "Delivered during turn" : !e.in_turn && e.delivery && e.delivery !== "delivered" && pendingLabel,
+        e.cancelled?.length > 0 && "Cancelled for " + e.cancelled.map(n => panelName(panel, n)).join(", "),
+      ].filter(Boolean);
+      if (details.length) node.append(small(details.join(" · ")));
+    }
+    node.id = "entry" + e.id;
+    return node;
+  };
+
+  // The snapshot already contains the public discussion. Keep the first
+  // displayed row stable across updates while the user reads older pages.
+  // Several passes can follow the same entry, so use the turn ID for a pass.
+  const messages = previous || el("div.messages");
+  const pageSize = 10;
+  const rowKey = ({ entry, pass }) => pass ? "pass" + pass.id
+    : entry.kind === "reply" && entry.turn != null ? "reply" + entry.turn : "entry" + entry.id;
+  function showFrom(start) {
+    const older = start > 0 && button("Earlier messages", () => {
+      const h = main.scrollHeight, y = main.scrollTop;
+      messages.opened = true;
+      showFrom(Math.max(0, start - pageSize));
+      revealEarlier(h, y);
+    }, "text");
+    messages.firstRow = rows[start] && rowKey(rows[start]);
+    messages.replaceChildren(...content([older, rows.slice(start).map(renderRow)]));
+  }
+  const first = messages.opened || !atEnd ? rows.findIndex(r => rowKey(r) === messages.firstRow) : -1;
+  showFrom(first >= 0 ? first : Math.max(0, rows.length - pageSize));
+
+  const tail = main.querySelector(".next") || el("div.next", el("section"), el("div"), el("div"), el("div.followRow"));
+  const [status, request, controls, followRow] = tail.children;
+  const key = JSON.stringify([c.id, panel.run, c.worker.command_token, !!c.request, c.request?.id]);
+  const changed = !previous || requestKey !== key;
+  if (changed) {
+    requestKey = key;
+    request.replaceChildren(...(c.request ? [requestForm(c, c.request)] : []));
+  }
+
+  const live = panel.phase === "running";
+  const agents = members.map((name) => ({ name, choice: panel.members[name].choice }));
+  const draftKey = JSON.stringify([c.id, panel.run, agents]);
+  const editing = live && !(changed && c.request) && bottom.firstChild?.draftKey === draftKey;
+  if (!editing) bottom.replaceChildren();
+  const working = turns.filter(t => t.state === "working");
+  const speaker = c.request?.role || (working.length === 1 && working[0].name);
+  const state = c.request ? (speaker || "Panel") + " is waiting…"
+    : panel.phase === "paused" && working.length ? (working.length === 1
+      ? speaker + " is finishing before the pause…"
+      : working.length + " agents are finishing before the pause…")
+    : !live ? panel.reason || "Paused"
+    : working.length > 1 ? working.length + " agents are working…"
+    : (speaker || "Panel") + " is working…";
+  const summary = (panel.phase === "idle" && panel.reason || "Round " + panel.round) + " · " + panel.remaining +
+    (panel.remaining === 1 ? " turn left" : " turns left") +
+    (panel.opening ? " · New messages wait until the first round ends." : "");
+  status.hidden = editing;
+  status.replaceChildren(...content([
+    panel.phase !== "idle" && el("div.line turnStatus", el("p.working", state), stopButton(c)),
+    el("small.panelSummary", summary),
+  ]));
+
+  const actions = [];
+  for (const t of turns) {
+    if (t.notice) actions.push(p(t.notice));
+    const activity = c.worker.panel_activity?.[t.attempt];
+    if (activity) actions.push(el("div", small(agentLabel(panel, t.name) + " · " + activity)));
+    if (t.error && !c.worker.busy && panel.members[t.name].status === "included")
+      actions.push(
+        p(t.error),
+        button("Retry " + panelName(panel, t.name), () => panelSend(c, "retry", { member: t.name }), "text"),
+        button("Skip", () => panelSend(c, "skip", { member: t.name }), "text"),
+      );
+  }
+  panelRemoval(c, actions);
+  if (!c.worker.busy && panel.opening) actions.push(button("Skip unfinished opening turns", () => panelSend(c, "publish")));
+  controls.replaceChildren(...actions);
+  const canResume = !c.worker.busy && panel.phase === "paused" && !panel.preview && !turns.some((t) => t.error);
+  const canContinue = members.length && panel.phase === "idle" && !panel.preview && !c.worker.busy;
+  followRow.hidden = editing || !(live || canContinue || canResume);
+  if (live) followRow.replaceChildren(panelMessage(c, agents, status, followRow, draftKey));
+  else if (canResume)
+    followRow.replaceChildren(control("reply", "Resume", () => panelSend(c, "continue"), "follow", true));
+  else if (canContinue)
+    followRow.replaceChildren(control("reply", "Continue discussion", () => continuePanel(c, agents), "follow", true));
+  else followRow.replaceChildren();
+
+  main.className = "thread";
+  if (!previous) main.replaceChildren(messages, tail);
+  main.scrollTop = atEnd ? main.scrollHeight : position;
+  if (atEnd && changed && c.request && tail.offsetHeight > main.clientHeight)
+    tail.scrollIntoView({ block: "start" });
+  jump.hidden = nearEnd();
+}
+// Keep a continuous range once the user opens history. A new live page
+// can displace events from the previous one before the next tap.
+function appendPage(range, events) {
+  const bySeq = new Map(range.events.map((e) => [e.seq, e]));
+  for (const event of events) bySeq.set(event.seq, event);
+  range.events = Array.from(bySeq.values());
+}
+function overlaps(left, right) {
+  const ids = new Set(right.events.map((e) => e.seq));
+  return left.events.some((e) => e.seq != null && ids.has(e.seq));
+}
+// A raw page can be all tool events, or progress text that folds into
+// Activity when the final reply is already on the next page.
+function visibleHistoryCount(older, newer) {
+  const ids = new Set(older.map((e) => e.seq));
+  const groups = timelineGroups(withDelivery([...older, ...newer]));
+  const activeRequest = current.request?.id;
+  return groups.filter(({ event }) =>
+    event && ids.has(event.seq) &&
+    !(event.type === "request" && activeRequest != null && event.request_id === activeRequest)
+  ).length;
+}
+function revealEarlier(h, y) {
+  // Show the end of the added page with some familiar text below it.
+  main.scrollTop = Math.max(0, y + Math.max(0, main.scrollHeight - h - main.clientHeight * 0.65));
+  jump.hidden = nearEnd();
+}
+function historyButton(range, gap = false) {
+  const label = gap ? "Load missing messages" : "Earlier messages";
+  const b = button(range.loading ? "Loading messages…" : label, async () => {
+    if (range.loading) return;
+    range.opened = true;
+    range.loading = true;
+    b.textContent = "Loading messages…";
+    let cursor = range.cursor;
+    let added = [];
+    try {
+      for (let page = 0; page < 8 && cursor; page++) {
+        const previous = await call("get", { id: openId, cursor });
+        const index = historyRanges.indexOf(range);
+        if (index < 0) return; // Navigation discarded this view.
+        added = [...previous.events, ...added];
+        cursor = previous.cursor;
+        if (index && overlaps(historyRanges[index - 1], previous)) break;
+        if (visibleHistoryCount(added, range.events) >= 4) break;
+      }
+    } finally {
+      range.loading = false;
+      if (historyRanges.includes(range)) {
+        range.button.disabled = false;
+        range.button.textContent = label;
+      }
+    }
+    const index = historyRanges.indexOf(range);
+    const h = main.scrollHeight,
+      y = main.scrollTop;
+    const before = historyRanges[index - 1];
+    // A larger history page may extend past this gap into another one.
+    // Keep the earlier range's cursor and only merge from the overlap.
+    const loaded = new Set(before?.events.map((e) => e.seq));
+    const start = added.findIndex((e) => e.seq != null && loaded.has(e.seq));
+    if (before && (start >= 0 || !cursor)) {
+      appendPage(before, [...added.slice(Math.max(0, start)), ...range.events]);
+      historyRanges.splice(index, 1);
+    } else {
+      range.events = [...added, ...range.events];
+      range.cursor = cursor;
+    }
+    conversation(current);
+    revealEarlier(h, y);
+  }, "text");
+  b.disabled = !!range.loading;
+  range.button = b;
+  return b;
+}
+function threadHistory(c) {
+  const live = { events: c.events, cursor: c.cursor };
+  const last = historyRanges.at(-1);
+  if (!last || !historyRanges[0].opened || !live.cursor) {
+    historyRanges = [live];
+  } else if (overlaps(last, live)) {
+    appendPage(last, live.events);
+  } else {
+    // After a long disconnect, load intervening pages only on request.
+    historyRanges.push(live);
+  }
+  const events = historyRanges.flatMap((range, i) =>
+    i ? [{ type: "history_gap", seq: range, range }, ...range.events] : range.events,
+  );
+  return withDelivery(events);
+}
 function conversation(c) {
   const w = c.worker;
   const first = !main.querySelector(".messages");
@@ -2636,31 +3198,11 @@ function conversation(c) {
       control("more", "Conversation details", () => actions(c)),
     ),
   );
+  if(c.panel) return panelThread(c);
   if (!w.busy) resetPartial();
-  if (!earlier.length) cursor = c.cursor;
-  const list = withDelivery([...earlier, ...c.events]);
-  if (earlier.length) {
-    // Keep updated statuses in the pages the user opened, without
-    // retaining every new event as it leaves the live page.
-    const cached = new Set(earlier.map((e) => e.seq));
-    earlier = list.filter((e) => cached.has(e.seq));
-  }
-  const older =
-    cursor &&
-    button(
-      "Earlier messages",
-      async () => {
-        const previous = await call("get", { id: c.id, cursor });
-        if (c.id !== openId) return;
-        earlier = [...previous.events, ...list];
-        cursor = previous.cursor;
-        const h = main.scrollHeight,
-          y = main.scrollTop;
-        conversation(current);
-        main.scrollTop = y + main.scrollHeight - h;
-      },
-      "text",
-    );
+  const list = threadHistory(c);
+  const cursor = historyRanges[0].cursor;
+  const older = cursor && historyButton(historyRanges[0]);
   if (first) {
     main.className = "thread";
     main.replaceChildren(el("div.messages"), el("div.next"));

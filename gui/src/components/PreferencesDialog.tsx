@@ -32,8 +32,10 @@ import {
   type SpeechProvider,
   type TaskOutputMode,
 } from "../lib/types";
+import { PanelSetup } from "./Brainstorm";
+import { emptyPanel } from "../lib/drafts";
 import { RolePicker } from "./RolePicker";
-import { Button, Field, Modal, Select, Toggle } from "./ui";
+import { Button, Field, Modal, ModeIcon, Select, Toggle } from "./ui";
 
 export const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.userAgent);
 export const PREFERENCES_SHORTCUT = IS_MAC ? "Command-Comma" : "Control-Comma";
@@ -125,7 +127,7 @@ export function PreferencesDialog({
     try {
       await savePreferences(result.changes);
       onOpenChange(false);
-      const hasConversationDefaults = ["default_mode", "chat_agent", "chat_yolo", "roles", "max_reviews", "yolo"]
+      const hasConversationDefaults = ["default_mode", "brainstorm", "brainstorm_yolo", "chat_agent", "chat_yolo", "roles", "max_reviews", "yolo"]
         .some((key) => key in result.changes);
       const hasSearchDefaults = "search_sources" in result.changes || "search_include_hidden" in result.changes;
       setToast(
@@ -152,15 +154,31 @@ export function PreferencesDialog({
       ) : (
         <form
           noValidate
-          className="flex flex-col gap-6"
+          className="preferences-form flex flex-col gap-6"
           onSubmit={(e) => {
             e.preventDefault();
             save();
           }}
         >
-          <section aria-labelledby="pref-conversation-heading" className="flex flex-col gap-3">
+          <nav aria-label="Preference sections" className="sticky -top-5 z-10 -mx-5 flex gap-1 overflow-x-auto border-y border-line bg-panel px-4 py-2">
+            {["General", "Chat", "Task", "Brainstorm", "Sounds", "Display", "Editor", "Search", "Speech"].map(label => (
+              <button
+                key={label}
+                type="button"
+                className="rounded-md px-2 py-1 text-[13px] font-medium hover:bg-sunk focus-visible:bg-impl-soft"
+                onClick={() => {
+                  const heading = document.getElementById("pref-" + label.toLowerCase() + "-heading");
+                  heading?.scrollIntoView({ block: "start" });
+                  heading?.focus({ preventScroll: true });
+                }}
+              >
+                {label}
+              </button>
+            ))}
+          </nav>
+          <section aria-labelledby="pref-general-heading" className="flex flex-col gap-3">
             <div className="flex flex-col gap-0.5">
-              <h3 id="pref-conversation-heading" className="text-[14px] font-bold text-ink">
+              <h3 id="pref-general-heading" tabIndex={-1} className="text-[14px] font-bold text-ink">
                 Conversation preferences
               </h3>
               <p className="text-[12px] text-muted">
@@ -170,8 +188,8 @@ export function PreferencesDialog({
 
             <fieldset disabled={saving} className="min-w-0 disabled:opacity-50">
               <legend className="mb-1.5 font-bold">Default conversation mode</legend>
-              <div className="flex gap-2">
-                {(["chat", "task"] as const).map((mode) => (
+              <div className="flex flex-wrap gap-2">
+                {(["chat", "task", "brainstorm"] as const).map((mode) => (
                   <label
                     key={mode}
                     className="flex cursor-pointer items-center gap-2 rounded-md border border-line px-3 py-1.5 font-medium hover:bg-sunk has-checked:border-impl has-checked:bg-impl-soft has-checked:text-impl"
@@ -184,13 +202,16 @@ export function PreferencesDialog({
                       onChange={() => setForm({ ...form, default_mode: mode })}
                       className="size-4 accent-impl"
                     />
-                    {mode === "chat" ? "Chat" : "Task"}
+                    <ModeIcon mode={mode} size={17} />
+                    {mode === "chat" ? "Chat" : mode === "brainstorm" ? "Brainstorm" : "Task"}
                   </label>
                 ))}
               </div>
             </fieldset>
 
-            <h4 className="mt-1 font-bold">Chat defaults</h4>
+          </section>
+          <section aria-labelledby="pref-chat-heading" className="flex flex-col gap-3 border-t border-line pt-5">
+            <h3 id="pref-chat-heading" tabIndex={-1} className="text-[14px] font-bold">Chat defaults</h3>
             <RolePicker
               role="implementer"
               label="Default chat agent"
@@ -212,7 +233,9 @@ export function PreferencesDialog({
               )}
             </RolePicker>
 
-            <h4 className="mt-1 font-bold">Task defaults</h4>
+          </section>
+          <section aria-labelledby="pref-task-heading" className="flex flex-col gap-3 border-t border-line pt-5">
+            <h3 id="pref-task-heading" tabIndex={-1} className="text-[14px] font-bold">Task defaults</h3>
             <div className="flex flex-col gap-3">
               {ROLES.map((role) => {
                 const choice = form.roles[role] ?? { provider: null, model: null, effort: null };
@@ -286,6 +309,24 @@ export function PreferencesDialog({
               </div>
             </div>
 
+          </section>
+          <section aria-labelledby="pref-brainstorm-heading" className="flex flex-col gap-3 border-t border-line pt-5">
+            <h3 id="pref-brainstorm-heading" tabIndex={-1} className="text-[14px] font-bold">Brainstorm defaults</h3>
+            <PanelSetup
+              workspace={workspace}
+              disabled={saving}
+              value={form.brainstorm ?? emptyPanel()}
+              change={(brainstorm) => setForm({ ...form, brainstorm })}
+            />
+            <Toggle
+              label="Approve tool actions automatically in new brainstorms (YOLO)"
+              checked={!!form.brainstorm_yolo}
+              disabled={saving}
+              onChange={(brainstorm_yolo) => setForm({ ...form, brainstorm_yolo })}
+            />
+          </section>
+          <section aria-labelledby="pref-sounds-heading" className="flex flex-col gap-3 border-t border-line pt-5">
+            <h3 id="pref-sounds-heading" tabIndex={-1} className="text-[14px] font-bold">Notification sounds</h3>
             <div className="flex flex-col gap-2.5 rounded-lg border border-line bg-panel p-3">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <label className="inline-flex cursor-pointer select-none items-center gap-2 text-[13px]">
@@ -338,7 +379,7 @@ export function PreferencesDialog({
 
           <section aria-labelledby="pref-display-heading" className="flex flex-col gap-3 border-t border-line pt-5">
             <div className="flex flex-col gap-0.5">
-              <h3 id="pref-display-heading" className="text-[14px] font-bold text-ink">
+              <h3 id="pref-display-heading" tabIndex={-1} className="text-[14px] font-bold text-ink">
                 Display preferences
               </h3>
               <p className="text-[12px] text-muted">
@@ -369,7 +410,7 @@ export function PreferencesDialog({
 
           <section aria-labelledby="pref-editor-heading" className="flex flex-col gap-3 border-t border-line pt-5">
             <div className="flex flex-col gap-0.5">
-              <h3 id="pref-editor-heading" className="text-[14px] font-bold text-ink">
+              <h3 id="pref-editor-heading" tabIndex={-1} className="text-[14px] font-bold text-ink">
                 Editor preferences
               </h3>
               <p className="text-[12px] text-muted">
@@ -404,7 +445,7 @@ export function PreferencesDialog({
 
           <section aria-labelledby="pref-search-heading" className="flex flex-col gap-3 border-t border-line pt-5">
             <div className="flex flex-col gap-0.5">
-              <h3 id="pref-search-heading" className="text-[14px] font-bold text-ink">
+              <h3 id="pref-search-heading" tabIndex={-1} className="text-[14px] font-bold text-ink">
                 Search preferences
               </h3>
               <p className="text-[12px] text-muted">
@@ -479,7 +520,7 @@ export function PreferencesDialog({
 
           <section ref={speechSection} aria-labelledby="pref-speech-heading" className="flex flex-col gap-3 border-t border-line pt-5">
             <div className="flex flex-col gap-0.5">
-              <h3 id="pref-speech-heading" className="text-[14px] font-bold text-ink">
+              <h3 id="pref-speech-heading" tabIndex={-1} className="text-[14px] font-bold text-ink">
                 Speech-to-text preferences
               </h3>
               <p className="text-[12px] text-muted">

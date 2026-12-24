@@ -16,6 +16,8 @@ export interface Draft {
   task?: string; // Absent when empty.
   attachments?: string[]; // Absolute paths of the attached files. Absent when empty.
   mode?: ConversationMode;
+  brainstorm?: Defaults["brainstorm"];
+  brainstorm_yolo?: boolean;
   chat_agent?: RoleChoice;
   chat_yolo?: boolean;
   roles?: Partial<Roles>; // Task choices. Older drafts used reviewer: null for chat.
@@ -85,6 +87,7 @@ export function parseSelection(text: string | null | undefined, id: () => string
 }
 
 export interface FormValues {
+  brainstorm?: Defaults["brainstorm"];
   task: string;
   attachments: string[];
   roles: Roles;
@@ -113,7 +116,9 @@ function draftWithMode(defaults: Defaults | null | undefined, draft: Draft): Dra
 // Only the active mode supplies settings to conversation.start.
 export function formValues(defaults: Defaults | null | undefined, saved: Draft | undefined): FormValues {
   const draft = saved && draftWithMode(defaults, saved);
-  const chat = (draft?.mode ?? defaults?.default_mode) === "chat";
+  const mode = draft?.mode ?? defaults?.default_mode;
+  const chat = mode === "chat";
+  const panel = mode === "brainstorm";
   const roles: Roles = chat
     ? { implementer: draft?.chat_agent ?? defaults?.chat_agent ?? EMPTY_ROLE, reviewer: null }
     : {
@@ -121,11 +126,16 @@ export function formValues(defaults: Defaults | null | undefined, saved: Draft |
         reviewer: draft?.roles?.reviewer ?? defaults?.roles.reviewer ?? EMPTY_ROLE,
       };
   return {
+    ...(panel && { brainstorm: draft?.brainstorm ?? defaults?.brainstorm ?? emptyPanel() }),
     task: draft?.task ?? "",
     attachments: draft?.attachments ?? [],
     roles,
     max_reviews: draft?.max_reviews ?? defaults?.max_reviews ?? 7,
-    yolo: chat ? draft?.chat_yolo ?? defaults?.chat_yolo ?? false : draft?.yolo ?? defaults?.yolo ?? false,
+    yolo: panel
+      ? draft?.brainstorm_yolo ?? defaults?.brainstorm_yolo ?? false
+      : chat
+        ? draft?.chat_yolo ?? defaults?.chat_yolo ?? false
+        : draft?.yolo ?? defaults?.yolo ?? false,
     debug: draft?.debug ?? false,
   };
 }
@@ -148,12 +158,21 @@ export function isChat(values: Pick<FormValues, "roles">): boolean {
   return values.roles.reviewer === null;
 }
 
-// True when the form values can start a task or a chat. A chat has no review
-// limit. Attached files are sufficient without text.
+export function emptyPanel() {
+  return { members: [{ ...EMPTY_ROLE }, { ...EMPTY_ROLE }], rounds: 1, length: "normal", independent: true };
+}
+
+// An attachment can start a conversation without text.
 export function canStart(values: FormValues): boolean {
+  if (!values.task.trim() && !values.attachments.length) return false;
+  if (values.brainstorm) {
+    const { members, rounds, limit = 10 } = values.brainstorm;
+    return members.length >= 2 && members.every((m) => !!m.provider)
+      && isReviewLimit(rounds) && rounds <= 10000
+      && isReviewLimit(limit) && limit >= 1 && limit <= 10000;
+  }
   const reviewer = values.roles.reviewer;
-  return (!!values.task.trim() || values.attachments.length > 0)
-    && !!values.roles.implementer.provider
+  return !!values.roles.implementer.provider
     && (reviewer === null || (!!reviewer.provider && isReviewLimit(values.max_reviews) && values.max_reviews > 0));
 }
 
@@ -170,6 +189,8 @@ export function editDraft(saved: Draft | undefined, patch: DraftPatch, now: stri
     created_at: draft?.created_at ?? now,
     updated_at: now,
   };
+  if (patch.brainstorm) next.brainstorm = patch.brainstorm;
+  if ("brainstorm_yolo" in patch) next.brainstorm_yolo = patch.brainstorm_yolo;
   if (patch.chat_agent) next.chat_agent = patch.chat_agent;
   if ("chat_yolo" in patch) next.chat_yolo = patch.chat_yolo;
   if ("task" in patch) next.task = patch.task;
@@ -213,7 +234,7 @@ export function projectDrafts(drafts: Drafts, project: string): [string, Draft][
 
 // The name of a draft in the sidebar and in messages.
 export function draftLabel(draft: Draft | undefined): string {
-  const empty = draft?.mode === "chat" ? "Chat" : draft?.mode === "task" ? "Task" : "No text";
+  const empty = draft?.mode === "brainstorm" ? "Brainstorm" : draft?.mode === "chat" ? "Chat" : draft?.mode === "task" ? "Task" : "No text";
   return draftTitle(draft?.task) || attachmentsLabel(draft?.attachments) || empty;
 }
 
@@ -224,7 +245,9 @@ function choiceText(choice: RoleChoice): string {
 // The settings that the draft changed, for the tooltip of its row.
 export function draftSettings(draft: Draft | undefined): string[] {
   const out: string[] = [];
-  if (draft?.mode) out.push(draft.mode === "chat" ? "Chat" : "Task");
+  if (draft?.mode) out.push(draft.mode === "brainstorm" ? "Brainstorm" : draft.mode === "chat" ? "Chat" : "Task");
+  if (draft?.brainstorm) out.push(`Brainstorm · ${draft.brainstorm.members.length} agents`);
+  if (draft?.brainstorm_yolo !== undefined) out.push(`Brainstorm YOLO: ${draft.brainstorm_yolo ? "on" : "off"}`);
   if (draft?.chat_agent) out.push(`Chat agent: ${choiceText(draft.chat_agent)}`);
   if (draft?.chat_yolo !== undefined) out.push(`Chat YOLO: ${draft.chat_yolo ? "on" : "off"}`);
   for (const role of ROLE_NAMES) {
@@ -264,7 +287,19 @@ function readDraft(value: unknown, project: unknown): Draft | undefined {
   const v = value as Record<string, unknown>;
   const updated = typeof v.updated_at === "string" ? v.updated_at : "";
   const draft: Draft = { project, created_at: typeof v.created_at === "string" ? v.created_at : updated, updated_at: updated };
-  if (v.mode === "chat" || v.mode === "task") draft.mode = v.mode;
+  if (v.mode === "chat" || v.mode === "task" || v.mode === "brainstorm") draft.mode = v.mode;
+  if (typeof v.brainstorm_yolo === "boolean") draft.brainstorm_yolo = v.brainstorm_yolo;
+  const panel = v.brainstorm as Defaults["brainstorm"];
+  if (
+    panel &&
+    Array.isArray(panel.members) &&
+    panel.members.length >= 2 &&
+    panel.members.every(isRoleChoice) &&
+    isReviewLimit(panel.rounds) &&
+    typeof panel.independent === "boolean" &&
+    ["brief", "normal", "detailed"].includes(panel.length)
+  )
+    draft.brainstorm = { ...panel, members: panel.members.map(({ provider, model, effort }) => ({ provider, model, effort })) };
   if (isRoleChoice(v.chat_agent)) draft.chat_agent = v.chat_agent;
   if (typeof v.chat_yolo === "boolean") draft.chat_yolo = v.chat_yolo;
   if (typeof v.task === "string" && v.task) draft.task = v.task;

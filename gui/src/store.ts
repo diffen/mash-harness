@@ -32,7 +32,7 @@ import { cachedPromise, groupByWorkspace, mergeName } from "./lib/cache";
 import { EMPTY_USAGE, UsageController, type FetchUsageOptions, type UsageSnapshot } from "./lib/usage";
 import { patchSearchState, type ProjectSearchState } from "./lib/taskSearch";
 import { patchOutputModeOverride } from "./lib/timelineView";
-import { applyEvent, conversationState, loadedLogs, mergeLogs, newerSummary, newerWorker, recordChatOutcome, recordPromotion, turnOfPath, type ChatOutcomes, type Entry } from "./lib/merge";
+import { applyEvent, conversationState, loadedLogs, mergeLogs, newerSummary, newerWorker, recordChatModel, recordChatOutcome, recordPromotion, turnOfPath, type ChatOutcomes, type Entry } from "./lib/merge";
 import { failPendingChatDraft, finishSteer, settleSteer, syncComposerMode, taskDraftKey } from "./lib/composer";
 import { attachmentCopies, attachmentsLabel, withAttachments, type StagedAttachment } from "./lib/attachments";
 import type {
@@ -62,7 +62,7 @@ export { conversationState };
 export type { Entry };
 
 // The `mash serve` protocol version that this app supports (PROTOCOL.md).
-export const PROTOCOL_VERSION = 11;
+export const PROTOCOL_VERSION = 12;
 
 export interface ConversationView {
   summary: Summary;
@@ -552,7 +552,11 @@ export const useStore = create<State>((set, get) => ({
         workspace: project,
         task,
         // A chat (no reviewer) has no review limit.
-        settings: isChat(values) ? { roles: values.roles, yolo: values.yolo } : { roles: values.roles, max_reviews: values.max_reviews, yolo: values.yolo },
+        settings: values.brainstorm
+          ? { mode: "brainstorm", brainstorm: values.brainstorm, yolo: values.yolo }
+          : isChat(values)
+            ? { roles: values.roles, yolo: values.yolo }
+            : { roles: values.roles, max_reviews: values.max_reviews, yolo: values.yolo },
         debug: values.debug,
       });
       // Only a confirmed start removes the draft.
@@ -774,7 +778,8 @@ export const useStore = create<State>((set, get) => ({
       const listed = Object.values(s.conversations).flat().find((c) => c.id === id);
       let current = newerSummary(s.views[id]?.summary, summary as Summary);
       withName(summary as Summary);
-      current = withName(newerSummary(listed, current));
+      // The list omits the panel history. Keep the complete detail response.
+      current = withName(listed?.panel_status && !listed.panel ? current : newerSummary(listed, current));
       const canonicalLogs = mergeLogs(s.views[id]?.canonicalLogs ?? [], logs);
       return {
         views: {
@@ -782,7 +787,7 @@ export const useStore = create<State>((set, get) => ({
           // The accepted logs do not depend on the timeline deduplication above.
           [id]: {
             summary: current,
-            entries,
+            entries: recordChatModel(entries, current.last_chat_run),
             logs: loadedLogs(s.views[id]?.logs ?? [], detail.events, live, canonicalLogs),
             canonicalLogs,
             askUserHistory,
@@ -976,7 +981,11 @@ onNotification((method, params) => {
       return {
         conversations: { ...s.conversations, [summary.workspace]: upsertSummary(s.conversations[summary.workspace], summary) },
         views: view
-          ? { ...s.views, [summary.id]: { ...view, summary: { ...view.summary, ...summary }, chatOutcomes: recordChatOutcome(view.chatOutcomes, summary) } }
+          ? { ...s.views, [summary.id]: {
+              ...view, summary: { ...view.summary, ...summary },
+              entries: recordChatModel(view.entries, summary.last_chat_run),
+              chatOutcomes: recordChatOutcome(view.chatOutcomes, summary),
+            } }
           : s.views,
       };
     });

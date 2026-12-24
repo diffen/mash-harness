@@ -19,7 +19,7 @@ import {
   type ReferenceQaItem,
 } from "../lib/timelineView";
 import type { AcceptedLog, AskUserRecord, ChatTurn, Conversion, ModeTransition, Reopening, Role, Summary, TaskOutputMode } from "../lib/types";
-import { Md, RoleMark } from "./ui";
+import { Md, RoleMark, TurnNumbers } from "./ui";
 import { SentAttachments } from "./Attachments";
 import { splitAttachments } from "../lib/attachments";
 import { restoreSteer, sendingSteer, taskDraftKey } from "../lib/composer";
@@ -142,11 +142,11 @@ function qaStatusLabel(qa: Pick<QaEntry, "status" | "statusDetail">): string | n
   return "Cancelled";
 }
 
-function QaCard({ qa }: { qa: Pick<QaEntry, "role" | "message" | "items" | "combinedAnswer" | "status" | "statusDetail"> }) {
+function QaCard({ id, qa }: { id: string; qa: Pick<QaEntry, "role" | "message" | "items" | "combinedAnswer" | "status" | "statusDetail"> }) {
   const status = qaStatusLabel(qa);
   const actorLabel = qa.role === "implementer" ? "Implementer asked" : qa.role === "reviewer" ? "Reviewer asked" : "Mash decision";
   return (
-    <div className={`${qa.role ? `role-${qa.role}` : ""} my-2.5 rounded-lg border border-line bg-panel px-4 py-3`}>
+    <div id={id} className={`${qa.role ? `role-${qa.role}` : ""} my-2.5 rounded-lg border border-line bg-panel px-4 py-3`}>
       <div className="mb-2 flex flex-wrap items-center gap-2 text-[12px]">
         <MessageCircleQuestion size={14} className={qa.role ? "text-(--role)" : "text-muted"} aria-hidden />
         <span className={`font-bold ${qa.role ? "text-(--role)" : "text-ink"}`}>{actorLabel}</span>
@@ -220,7 +220,7 @@ function EntryView({ entry, lastLog, workspace }: { entry: Entry; lastLog: boole
           <pre className="my-1 max-h-48 overflow-auto rounded-md bg-sunk px-3 py-2 font-mono text-[12px] leading-relaxed text-muted">{entry.text.trimEnd()}</pre>
         );
       return (
-        <div className="my-2">
+        <div id={entry.kind === "Agent" ? `agent-${entry.key}` : undefined} className="my-2 scroll-mt-4">
           <StreamingReply text={entry.text} open={entry.open} workspace={workspace} />
         </div>
       );
@@ -256,7 +256,7 @@ function EntryView({ entry, lastLog, workspace }: { entry: Entry; lastLog: boole
     case "message":
       return <UserMessage text={entry.text} workspace={workspace} />;
     case "instructions":
-      return <UserInstructions role={entry.role} text={entry.text} workspace={workspace} />;
+      return <UserInstructions id={`user-${entry.key}`} role={entry.role} text={entry.text} workspace={workspace} />;
     case "answered":
       return (
         <p className="my-1 whitespace-pre-wrap text-[13px]">
@@ -467,7 +467,7 @@ const SectionEntries = memo(function SectionEntries({
       {parts.map((part, idx) => {
         if (part.kind === "qa") {
           const qa = canonicalByQaKey?.get(part.qa.key) ?? part.qa;
-          return <QaCard key={`qa-${qa.key}`} qa={qa} />;
+          return <QaCard key={`qa-${qa.key}`} id={`qa-journal-${qa.key}`} qa={qa} />;
         }
         if (part.kind === "action") {
           return <ActionRow key={`${outputMode}-${part.entry.key}`} action={part} workspace={workspace} />;
@@ -499,7 +499,7 @@ function SteerMessage({ entry, workspace }: { entry: Extract<Entry, { type: "ste
   const status = entry.task_role && entry.status === "queued" && active !== entry.number ? "unknown" : entry.status;
   const { body, paths } = splitAttachments(entry.text);
   return (
-    <div className="my-2 flex justify-end">
+    <div id={`user-${entry.key}`} className="my-2 flex scroll-mt-4 justify-end">
       <div className="flex max-w-[80%] flex-col gap-1.5 rounded-2xl rounded-br-md border border-user/25 bg-user-soft px-4 py-2.5 text-[14px]">
         <div className="flex flex-wrap items-center gap-1.5 text-[12px] font-medium text-user">
           <CornerDownRight size={12} aria-hidden />
@@ -534,10 +534,10 @@ function UserMessage({ text, workspace }: { text: string; workspace?: string }) 
 
 // Instructions for the next turn of a role, or a note for both roles, with
 // the attached files below them.
-function UserInstructions({ role, text, workspace }: { role: "implementer" | "reviewer" | "both"; text: string; workspace?: string }) {
+function UserInstructions({ id, role, text, workspace }: { id: string; role: "implementer" | "reviewer" | "both"; text: string; workspace?: string }) {
   const { body, paths } = splitAttachments(text);
   return (
-    <div className="my-2 rounded-lg border-l-[3px] border-l-user bg-user-soft px-4 py-2.5">
+    <div id={id} className="my-2 scroll-mt-4 rounded-lg border-l-[3px] border-l-user bg-user-soft px-4 py-2.5">
       <p className="mb-1 text-[12px] font-bold text-user">
         {role === "both" ? "Your note for both roles" : `Your instructions for the ${role}`}
       </p>
@@ -559,7 +559,7 @@ function DividerText({ label, text, workspace }: { label: string; text: string; 
   );
 }
 
-function CopyReply({ text }: { text: string }) {
+export function CopyReply({ text }: { text: string }) {
   const [copied, setCopied] = useState(false);
   return (
     <button
@@ -614,7 +614,7 @@ function ChatTurnView({
       className="flex scroll-mt-4 flex-col gap-1"
     >
       {message && <UserMessage text={message} workspace={workspace} />}
-      <div className="role-implementer">
+      <div id={anchor ? `chat-response-${chatNumber}` : undefined} className="role-implementer scroll-mt-4">
         <SectionEntries
           entries={nonMessageEntries}
           outputMode={outputMode}
@@ -644,7 +644,7 @@ function ChatTurnView({
 
 function ReviewerAdded({ conversion, workspace }: { conversion: Conversion; workspace?: string }) {
   return (
-    <div className="flex flex-col gap-1">
+    <div id="review-instructions" className="flex scroll-mt-4 flex-col gap-1">
       <div className="flex items-center gap-3 text-[12px] font-medium text-muted">
         <span className="h-px flex-1 bg-line" aria-hidden />
         <span className="flex items-center gap-1.5">
@@ -683,7 +683,7 @@ function ModeChangeDivider({
   const paused = entry.kind === "task_to_chat";
   const reviewMeta = !paused && entry.reviews != null ? `+${entry.reviews} ${entry.reviews === 1 ? "review" : "reviews"}` : null;
   return (
-    <div data-timeline-group={`mode-${entry.key}`} className="flex flex-col gap-1.5">
+    <div id={`mode-instructions-${entry.number}`} data-timeline-group={`mode-${entry.key}`} className="flex flex-col gap-1.5">
       <div className="flex items-center gap-3 text-[12px] font-medium text-muted">
         <span className="h-px flex-1 bg-line" aria-hidden />
         <span className="flex items-center gap-1.5">
@@ -716,9 +716,10 @@ function ModeChangeDivider({
 }
 
 function TurnHeader({ turn }: { turn: TurnEntry }) {
+  const numbers = useContext(TurnNumbers);
   return (
     <div className="mb-2 flex flex-wrap items-baseline gap-x-3 gap-y-1">
-      <span className="font-mono text-[12px] text-faint">Turn {turn.number}</span>
+      <span className="font-mono text-[12px] text-faint">Turn {numbers.task(turn.number)}</span>
       <RoleMark role={turn.role as Role} className="text-[15px]" />
       {turn.restored ? (
         <span className="text-[13px] text-faint">No agent activity is saved for this turn.</span>
@@ -807,7 +808,6 @@ function FollowUpSection({
 }
 
 function RestoredQaCard({ items, initiallyOpen }: { items: ReferenceQaItem[]; initiallyOpen: boolean }) {
-  const [open, setOpen] = useState(initiallyOpen);
   if (!items.length) return null;
   const allTerminal = items.every((item) => item.source === "terminal");
   const title = allTerminal ? "Recorded Q&A (from terminal)" : "Additional saved Q&A";
@@ -818,27 +818,18 @@ function RestoredQaCard({ items, initiallyOpen }: { items: ReferenceQaItem[]; in
       : "Exact turn position is not saved."
     : null;
   return (
-    <section data-timeline-group="restored-qa" className="rounded-lg border border-line bg-panel">
-      <button
-        type="button"
-        className="flex w-full items-center gap-2 px-3 py-2 text-left"
-        onClick={() => setOpen(!open)}
-        aria-expanded={open}
-      >
-        {open ? <ChevronDown size={15} className="text-faint" /> : <ChevronRight size={15} className="text-faint" />}
+    <details open={initiallyOpen} data-timeline-group="restored-qa" className="group rounded-lg border border-line bg-panel">
+      <summary className="flex w-full cursor-pointer items-center gap-2 px-3 py-2 text-left">
+        <ChevronRight size={15} className="text-faint group-open:rotate-90" />
         <MessageCircleQuestion size={15} className="text-user" aria-hidden />
         <span className="text-[13px] font-bold text-ink">{title}</span>
         <span className="rounded-full bg-sunk px-2 py-0.5 font-mono text-[11px] text-muted">{items.length}</span>
-      </button>
-      {open && (
-        <div className="border-t border-line px-4 py-3">
-          {note && <p className="mb-2 text-[12px] text-muted">{note}</p>}
-          {items.map((item) => (
-            <QaCard key={item.id} qa={item} />
-          ))}
-        </div>
-      )}
-    </section>
+      </summary>
+      <div className="border-t border-line px-4 py-3">
+        {note && <p className="mb-2 text-[12px] text-muted">{note}</p>}
+        {items.map((item) => <QaCard key={item.id} id={`qa-${item.id}`} qa={item} />)}
+      </div>
+    </details>
   );
 }
 
@@ -880,8 +871,8 @@ export function Timeline({
   logWarnings?: FindingsWarning[];
 }) {
   const groups = useMemo(
-    () => precomputedGroups ?? timelineGroups(entries, logs, chat, reopenings, modeTransitions),
-    [precomputedGroups, entries, logs, chat, reopenings, modeTransitions],
+    () => precomputedGroups ?? timelineGroups(entries, logs, chat, reopenings, modeTransitions, [], summary?.accepted_turns),
+    [precomputedGroups, entries, logs, chat, reopenings, modeTransitions, summary?.accepted_turns],
   );
   const canonicalRequestIds = useMemo(() => {
     const ids = new Set<number>();
@@ -912,6 +903,11 @@ export function Timeline({
   const logContext = useMemo(() => ({ navigation: logNavigation, warnings: logWarnings }), [logNavigation, logWarnings]);
   const timeline = (
     <div className="flex flex-col gap-6">
+      {summary?.task && !summary.chat_origin && (
+        <section id="task-request" data-timeline-group="task-request" className="scroll-mt-4">
+          <UserMessage text={summary.task} workspace={workspace} />
+        </section>
+      )}
       {restoredItems.length > 0 && <RestoredQaCard items={restoredItems} initiallyOpen={entries.length === 0} />}
       {groups.map((group, i) => {
         const isLast = i === groups.length - 1;

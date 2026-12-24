@@ -1,4 +1,4 @@
-// Pure view helpers for task output detail modes (Focused, Compact, Verbose)
+// View helpers for task output detail modes (Focused, Compact, Verbose)
 // and Q&A history pairing and merging. No runtime DOM imports, so `npm test`
 // runs all tests directly in Node.
 
@@ -109,6 +109,9 @@ export interface ReferenceQaHistory {
   ordered: ReferenceQaItem[];
   decisionsSeparate: ReferenceQaItem[];
   restoredOnly: ReferenceQaItem[];
+  // Use the actual card keys for navigation. Ambiguous legacy answers in
+  // the reference dialog can have a different ID from their inline card.
+  inlineAnswers: Map<number, QaEntry>;
   // Canonical overrides for inline timeline QaCards (e.g., incomplete journal request whose
   // confirmed answer exists in ask_user_history, or legacy option-text normalization).
   canonicalByQaKey: Map<number, QaEntry>;
@@ -239,6 +242,39 @@ export function nextSingleToolOutputOpenKey(
     return only.entry.key;
   }
   return null;
+}
+
+export interface HistoryPosition {
+  pinned: boolean;
+  top?: number;
+  height?: number;
+}
+
+export function followHistory(pane: HTMLElement, position: HistoryPosition) {
+  if (!position.pinned) return;
+  pane.scrollTop = pane.scrollHeight;
+  // Record the actual position now. The scroll event can arrive after
+  // the question form changes the height and before the resize callback.
+  position.top = pane.scrollTop;
+  position.height = pane.clientHeight;
+}
+
+export function trackHistoryScroll(pane: HTMLElement, position: HistoryPosition) {
+  const { scrollTop, clientHeight, scrollHeight } = pane;
+  const movedUp = clientHeight === position.height && scrollTop < (position.top ?? 0);
+  if (!position.pinned || movedUp) {
+    position.pinned = scrollHeight - scrollTop - clientHeight < 80;
+  }
+  position.top = scrollTop;
+  position.height = clientHeight;
+}
+
+// Opening a question resizes the pane. Formatting a reply can resize its content.
+export function observePinnedHistory(pane: HTMLElement, position: HistoryPosition, content?: HTMLElement | null) {
+  const observer = new ResizeObserver(() => followHistory(pane, position));
+  observer.observe(pane);
+  if (content) observer.observe(content);
+  return () => observer.disconnect();
 }
 
 // Clamp the restored scrollTop when switching output modes so collapsing a tall section
@@ -2166,10 +2202,16 @@ export function buildReferenceQaHistory(
     }
   });
 
+  const inlineAnswers = new Map<number, QaEntry>();
+  for (const { qa } of journalQas) {
+    const card = canonicalByQaKey.get(qa.key) ?? qa;
+    if (card.status === "answered") inlineAnswers.set(card.key, card);
+  }
   return {
     ordered,
     decisionsSeparate,
     restoredOnly,
+    inlineAnswers,
     canonicalByQaKey,
     totalCount: ordered.length + decisionsSeparate.length,
   };

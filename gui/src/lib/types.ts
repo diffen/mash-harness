@@ -9,16 +9,17 @@ export interface RoleChoice {
 
 export type Status = "in_progress" | "interrupted" | "completed" | "aborted";
 
-// A chat is a conversation without a reviewer. Each chat turn ends with one outcome.
+// A chat uses a single agent. Each chat turn ends with one outcome.
 export type ChatOutcome = "replied" | "interrupted" | "failed";
 
-// The role choices. `reviewer: null` means no reviewer: the conversation is a chat.
+// Legacy choices for Chat and Task. Brainstorm uses panel.members instead.
 export interface Roles {
   implementer: RoleChoice;
   reviewer: RoleChoice | null;
 }
 
 export interface WorkerStatus {
+  panel_activity?: Record<string, string>;
   command_token?: string | null;
   supports_steer?: boolean;
   can_steer?: boolean;
@@ -37,6 +38,12 @@ export interface ConversationName {
 }
 
 export interface Summary extends ConversationName {
+  mode?: ConversationMode;
+  panel?: PanelState;
+  panel_status?: Pick<PanelState, "run" | "revision" | "phase" | "reason"> & {
+    waiting: string | null;
+    working: string[];
+  };
   task: string;
   workspace: string;
   status: Status;
@@ -72,6 +79,7 @@ export interface Summary extends ConversationName {
   chat_turn_count: number;
   chat_running: boolean;
   last_chat_outcome: ChatOutcome | null;
+  last_chat_run?: { number: number; provider: string; model: string | null };
   worker?: WorkerStatus;
 }
 
@@ -99,6 +107,8 @@ export interface SteerResult {
 
 // One saved chat turn. `reply` is null when mash saved no reply file.
 export interface ChatTurn {
+  provider?: string;
+  model?: string | null;
   steer_id?: string;
   steers?: ChatSteer[];
   number: number;
@@ -341,10 +351,61 @@ export interface SpeechSavePatch {
   profiles?: Partial<Record<AzureMaiModel, SpeechProfileSavePatch>>;
 }
 
-export type ConversationMode = "chat" | "task";
+export type ConversationMode = "chat" | "brainstorm" | "task";
+export interface PanelConfig {
+  members: RoleChoice[];
+  rounds: number;
+  independent: boolean;
+  length: string;
+  limit?: number;
+}
+export interface PanelState {
+  rounds: number;
+  seq: number;
+  run: number;
+  revision: number;
+  round: number;
+  limit: number;
+  reason: string;
+  phase: "idle" | "running" | "paused";
+  remaining: number;
+  next?: string;
+  opening: boolean;
+  preview?: { id: string; member: string; lost: number; held: boolean; messages: number[] };
+  members: Record<string, { status: string; choice: RoleChoice; resolved_model?: string }>;
+  turns: {
+    id: number;
+    name: string;
+    attempt: string;
+    resolved_model?: string;
+    round: number;
+    state: string;
+    opening_reply?: string | null;
+    finished_at?: string;
+    pass_after?: number;
+    error?: string;
+    notice?: string;
+    targets?: string[];
+    messages: number[];
+  }[];
+  entries: {
+    id: number;
+    time?: string;
+    name: string;
+    text: string;
+    kind: string;
+    turn: number | null;
+    targets?: string[];
+    delivery?: string;
+    in_turn?: boolean;
+    cancelled?: string[];
+  }[];
+}
 
 export interface Defaults {
   default_mode: ConversationMode;
+  brainstorm?: PanelConfig;
+  brainstorm_yolo?: boolean;
   chat_agent: RoleChoice;
   chat_yolo: boolean;
   roles: Roles;

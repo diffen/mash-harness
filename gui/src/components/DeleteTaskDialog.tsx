@@ -21,7 +21,7 @@ export function DeleteTaskDialog({ summary, onClose }: { summary: Summary; onClo
   const busy = useStore((s) => s.workers[summary.id]?.busy);
   const latest = useStore((s) => s.conversations[summary.workspace]?.find((c) => c.id === summary.id));
   const [deleting, setDeleting] = useState(false);
-  const what = summary.chat ? "chat" : "task";
+  const what = summary.panel ? "brainstorm" : summary.chat ? "chat" : "task";
 
   const command_token = useStore((s) => s.workers[summary.id]?.command_token);
   const deleteTask = async () => {

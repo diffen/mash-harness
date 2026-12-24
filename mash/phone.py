@@ -14,14 +14,14 @@ import uuid
 from .attachments import stage_attachments
 from .gui_worker import JOURNAL, gui_providers
 from .task_search import ALL_SOURCES
-from .state import Conversation, list_conversations
+from .state import Conversation, ConversationTurnNumbers, list_conversations
 
-PREFS = "default_mode chat_agent chat_yolo roles max_reviews yolo task_output_mode search_sources search_include_hidden"
+PREFS = "default_mode brainstorm brainstorm_yolo chat_agent chat_yolo roles max_reviews yolo task_output_mode search_sources search_include_hidden"
 SOURCES = [s for s in ALL_SOURCES if s != "reasoning"]
 READS = dict(home="", get="id cursor", log="id number role offset", chat="id number role offset",
              tool="id ref offset", files="query", preview="ref", search="query sources include_hidden",
              models="provider", efforts="provider model", usage="provider", probe="", result="operation")
-CHANGES = dict(rename="id name", start="text settings attachments", command="id revision name args attachments",
+CHANGES = dict(panel="id revision control attachments", rename="id name", start="text settings attachments", command="id revision name args attachments",
                steer="id target text attachments", answer="id token request value", stop="id token",
                delete="id revision", project="name id enabled order", preferences="settings revision")
 COMMANDS = dict(run="role text", message="text", clarify="text", reopen="text reviews",
@@ -154,7 +154,11 @@ def history(c, cursor):
         # Read backwards. Never scan the complete journal for the first page.
         buf = b""
         pos = end
-        while end and len(events) < 50:
+        # Keep frequent live reads small. On older pages allow extra events
+        # that the phone folds into Activity, within the same byte budget.
+        limit = 250 if cursor else 50
+        other_events = 0
+        while end and len(events) < limit and other_events < 50:
             if not buf or b"\n" not in buf[:-1]:
                 if pos:
                     size = min(pos, 65536)
@@ -197,6 +201,8 @@ def history(c, cursor):
                 if budget < 0 and events:
                     break
                 events.append(entry)
+                if entry["type"] != "activity" and entry.get("kind") != "Tool output":
+                    other_events += 1
             buf = buf[:start]
             end = pos + start
     return dict(events=events[::-1], cursor=seal(key, end) if end else None)
@@ -321,16 +327,16 @@ class Phone:
         return c
 
     def describe(self, c, project, detail=False):
-        data = self.server.describe(c)
+        data = self.server.describe(c, detail=detail)
         worker = data["worker"]
         request = worker.pop("pending_request")
         worker["waiting"] = bool(request)
         worker["request_kind"] = request.get("kind") if request else None
-        row = pick(data, "id name name_revision task chat next_role turn_number current_role status yolo max_reviews review_count "
+        row = pick(data, "id name name_revision task mode panel_status chat next_role turn_number current_role status yolo max_reviews review_count "
                    "updated_at completion_reason blockers worker")
         row.update(project=project["id"], task=data["task"][:180], incomplete=data["incomplete"])
         if detail:
-            row.update(pick(data, "task roles accepted_turns chat_origin has_task_to_chat suspended_reviewer "
+            row.update(pick(data, "panel task roles accepted_turns chat_origin has_task_to_chat suspended_reviewer "
                             "chat_turn_count incomplete has_saved_session"))
             row["in_use"] = False
             if not worker["alive"]:
@@ -396,7 +402,15 @@ class Phone:
             return [dict(id=r["summary"]["id"], matches=r["matches"]) for r in found["results"]]
         c = self.conversation(q, path)
         if op == "get":
-            return {**self.describe(c, project, True), **history(c, q.get("cursor"))}
+            row = {**self.describe(c, project, True), **history(c, q.get("cursor"))}
+            if row["turn_number"] and row["chat_turn_count"]:
+                numbers = ConversationTurnNumbers(c.data)
+                # Activity can include stopped turns with no accepted log or mode change.
+                row["turn_numbers"] = dict(
+                    task={n: numbers.task(n) for n in range(1, row["turn_number"] + 1)},
+                    chat=numbers.chat,
+                )
+            return row
         if op == "tool":
             with (c.directory / JOURNAL).open("rb") as f:
                 st = os.fstat(f.fileno())
@@ -464,7 +478,7 @@ class Phone:
         items = q.get("attachments", [])
         if items:
             require(project["files"] and isinstance(items, list) and len(items) <= MAX_UPLOAD_FILES)
-            require(op in ("start", "steer") or "text" in COMMANDS[q["name"]])
+            require(op in ("start", "steer", "panel") or "text" in COMMANDS[q["name"]])
             for item in items:
                 fields(item, "name data")
                 require(isinstance(item["data"], str) and isinstance(item["name"], str))
@@ -474,6 +488,8 @@ class Phone:
         try:
             if op == "start":
                 return s.m_conversation_start(dict(workspace=path, task=args["text"], settings=q["settings"]))
+            if op == "panel":
+                return s.m_conversation_brainstorm_control(dict(id=q["id"], control=dict(args, operation=q["operation"])))
             if op == "steer":
                 result = s.m_conversation_steer(dict(id=q["id"], steer_target=q["target"],
                                                      steer_id=q["operation"], text=args["text"]))
@@ -491,10 +507,16 @@ class Phone:
         if op == "project":
             return self.project(q, path, roots)
         if op in ("start", "preferences"):
-            settings = fields(q["settings"], PREFS if op == "preferences" else "roles yolo max_reviews")
-            if op == "preferences" and (settings.get("yolo") or settings.get("chat_yolo")) and not verified:
+            panel = q["settings"].get("mode") == "brainstorm"
+            keys = "mode brainstorm yolo" if panel else "roles yolo max_reviews"
+            settings = fields(q["settings"], PREFS if op == "preferences" else keys)
+            if "brainstorm" in settings or panel:
+                from .brainstorm import check_config
+                for choice in check_config(settings.get("brainstorm")).values():
+                    self.choice(choice, path)
+            if op == "preferences" and (settings.get("yolo") or settings.get("chat_yolo") or settings.get("brainstorm_yolo")) and not verified:
                 return {"verify": True}
-            if op == "start" or "roles" in settings:
+            if (op == "start" and not panel) or "roles" in settings:
                 self.roles(settings, path)
             if "chat_agent" in settings:
                 self.choice(settings["chat_agent"], path)
@@ -510,6 +532,18 @@ class Phone:
             return {}
         c = self.conversation(q, path)
         cid = q["id"]
+        if op == "panel":
+            from .brainstorm import SAME_RUN
+            args = fields(q["control"], "action run revision text member targets mention summary attempt rounds preview enabled")
+            action = args["action"]
+            require(c.panel and isinstance(action, str))
+            if action not in SAME_RUN:
+                require(q["revision"] == self.describe(c, project, True)["revision"])
+            if not verified and (action == "remove" or (action == "yolo" and args.get("enabled"))):
+                return {"verify":True}
+            require(not q.get("attachments") or action in ("send", "broadcast", "discuss"))
+            check_root(project)
+            return self.submit(op, q, project, path, dict(args))
         if op == "rename":
             require("name" in q, "Send name as text or null.")
             check_root(project)

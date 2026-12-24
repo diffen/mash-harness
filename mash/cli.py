@@ -34,6 +34,8 @@ HELP = """/roles                   Show current role assignments.
 /reset-session [ROLE]    Clear a saved provider session and keep the same role settings.
 /yolo                    Approve tool actions without permission questions.
 /yolo off                Restore permission questions.
+/brainstorm [TOPIC]       Start a discussion with two or more agents.
+/panel                   Show Brainstorm controls. Use /clear to leave the panel.
 /help                    Show these commands.
 Ctrl-C during a turn stops that turn. Ctrl-C at this prompt exits mash.
 
@@ -363,6 +365,19 @@ class Application:
                 self._engine.c.owner.close()
         self._engine = value
 
+    def start_panel(self, text, cfg, yolo=False):
+        from .brainstorm import Panel, check_config, initial
+        choices = check_config(cfg)
+        for provider in {row["provider"] for row in choices.values()}:
+            self.check_provider(provider)
+        validate_efforts(choices, self.workspace)
+        data = copy.deepcopy(self.defaults)
+        data.update(roles=dict(implementer=choices["Agent1"], reviewer=None),
+                    brainstorm=initial(cfg), yolo=yolo, permission_mode="bypass" if yolo else "relay")
+        c = Conversation.create(self.state_dir, self.workspace, text, data, claim=self.locking)
+        self.engine = Panel(c, self.ui)
+        self.engine.run(text)
+
     def start_task(self, text):
         if not self.select_roles():
             return
@@ -467,7 +482,7 @@ class Application:
             self.ui.show("This conversation is already in chat mode.")
             return
         if not (self.current or (self.engine and self.engine.c.data["status"] == "completed")):
-            incomplete = [c for c in list_conversations(self.state_dir, self.workspace, completed=False) if not c.chat]
+            incomplete = [c for c in list_conversations(self.state_dir, self.workspace, completed=False) if not c.chat and not c.panel]
             completed = list_conversations(self.state_dir, self.workspace, completed=True)
             entries = sorted([*incomplete, *completed], key=lambda c: c.data["updated_at"], reverse=True)
             if not entries:
@@ -572,7 +587,7 @@ class Application:
 
     @staticmethod
     def label(c):
-        mark = "[chat] " if c.chat else ""
+        mark = "[brainstorm] " if c.panel else "[chat] " if c.chat else ""
         name = c.name_fields()["name"]
         title = f"{name} | " if name else ""
         return f"{mark}{c.data['id']} | {c.data['updated_at']} | {title}{c.data['task']}"
@@ -648,6 +663,17 @@ class Application:
                 owner.close()
             state = "complete" if completed else "incomplete"
             raise ValueError(f"The selected conversation is no longer {state} or its workspace differs.")
+        if c.panel:
+            from .brainstorm import Panel, display_text
+            self.engine = Panel(c, self.ui)
+            if not c.observer:
+                for e in c.data["brainstorm"]["entries"]:
+                    self.ui.show(f"{e['name']} — {display_text(e)}")
+                for turn in c.data["brainstorm"]["turns"]:
+                    if turn["state"] == "ready":
+                        self.ui.show(f"{turn['name']} — {turn.get('held', 'PASS')}")
+                self.ui.show("Brainstorm. Use /panel for controls.")
+            return
         self.engine = Engine(c, self.ui)
         if completed:
             # Read only. The first turn after /reopen migrates the exchange
@@ -734,6 +760,17 @@ class Application:
         extra = parts[1] if len(parts) == 2 else ""
         if command == "/rename":
             return self.rename(extra)
+        if self.current and self.current.panel:
+            if command in ("/clear", "/new"):
+                self.engine.stop()
+                self.engine = None
+                return
+            return self.engine.terminal("/panel" if command in ("/help","/status") else text)
+        if command == "/brainstorm":
+            if self.current:
+                raise ValueError("Leave the current conversation first.")
+            from .brainstorm import configure
+            return configure(self, extra)
         c = self.current
         if c and c.chat:
             if command in {"/implementer", "/reviewer", "/clarify", "/reopen"} or (command == "/max-reviews" and extra):
@@ -864,13 +901,13 @@ class Application:
         except KeyboardInterrupt:
             self.ui.show("Provider selection cancelled.")
         self.summary()
-        self.ui.show("Enter text to start a conversation, /roles to show assignments, or /help.")
+        self.ui.show("Enter text to start a conversation, /brainstorm to start a panel, /roles to show assignments, or /help.")
         try:
             while True:
                 # The prompt tells the user that text is a chat message.
                 chat = self.current_chat or (not self.current and self.defaults["roles"]["reviewer"] is None)
                 try:
-                    text = self.ui.ask_command("mash chat> " if chat else "mash> ")
+                    text = self.ui.ask_command("mash panel> " if self.current and self.current.panel else "mash chat> " if chat else "mash> ")
                 except (EOFError, KeyboardInterrupt):
                     break
                 if not text.strip():
@@ -878,6 +915,8 @@ class Application:
                 try:
                     if text.startswith("/"):
                         self.command(text)
+                    elif self.current and self.current.panel:
+                        self.engine.terminal(text)
                     elif self.current_chat:
                         self.chat_message(text)
                     elif self.current:
@@ -984,7 +1023,7 @@ def main(argv=None):
         if args.command == "conversations":
             if args.conversation_command == "list":
                 for c in list_conversations(args.state_dir):
-                    mode = "chat" if c.chat else "task"
+                    mode = "brainstorm" if c.panel else "chat" if c.chat else "task"
                     ui.show(f"{c.data['id']} | {mode} | {c.data['status']} | {c.data['workspace']} | {c.data['task']}")
                     if name := c.name_fields()["name"]:
                         ui.show(f"    Name: {name}")

@@ -62,9 +62,23 @@ export function readFileMentionText(text: string): string | null {
   }
 }
 
-export function insertFileMention(text: string, mention: FileMention, path: string) {
+export interface AgentMention {
+  name: string;
+  label: string;
+  provider?: string | null;
+}
+
+export function mentionOptions(agents: readonly AgentMention[], query: string, files: readonly string[], quoted: boolean) {
+  const matches = quoted ? [] : agents.filter(a => fileMatchesQuery(a.name + " " + a.label, query));
+  return [
+    ...matches.map(a => ({ key: "agent:" + a.name, path: a.name, agent: a })),
+    ...files.map(path => ({ key: "file:" + path, path, agent: null })),
+  ];
+}
+
+export function insertFileMention(text: string, mention: FileMention, path: string, quote = false) {
   const suffix = text.slice(mention.end);
   const space = !suffix || !/^[\s)\]}.,;:!?]/u.test(suffix) ? " " : "";
-  const prefix = text.slice(0, mention.start) + fileMentionText(path) + space;
+  const prefix = text.slice(0, mention.start) + (quote ? "@" + JSON.stringify(path) : fileMentionText(path)) + space;
   return { text: prefix + suffix, caret: prefix.length };
 }

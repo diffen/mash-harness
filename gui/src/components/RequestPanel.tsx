@@ -115,11 +115,12 @@ function QuestionField({
   );
 }
 
-export function RequestPanel({ conversation, request, findingsControl, onStop }: {
+export function RequestPanel({ conversation, request, findingsControl, onStop, speaker }: {
   conversation: string;
   request: RequestEvent;
   findingsControl: ReactNode;
   onStop?: () => void;
+  speaker?: string;
 }) {
   const { send, sending } = useAnswer(conversation, request);
   const [answers, setAnswers] = useState<Answer[]>([]);
@@ -146,11 +147,12 @@ export function RequestPanel({ conversation, request, findingsControl, onStop }:
     </div>
   );
 
+  const requester = speaker ?? ("role" in request ? `${roleName(request.role)} (${request.provider})` : "");
   if (request.kind === "permission") {
     const lines = [...request.lines];
     if (lines[0]?.startsWith("Permission: ")) lines[0] = lines[0].split("\n").slice(1).join("\n");
     return (
-      <Frame role={request.role} icon={<ShieldQuestion size={18} />} title={`${roleName(request.role)} (${request.provider}) asks for permission`} actions={actions}>
+      <Frame role={request.role} icon={<ShieldQuestion size={18} />} title={`${requester} asks for permission`} actions={actions}>
         <pre className="mb-3 max-h-[34vh] overflow-auto whitespace-pre-wrap break-words rounded-md bg-sunk px-3 py-2 font-mono text-[12px] leading-relaxed">{lines.filter(Boolean).join("\n")}</pre>
         <div className="flex flex-wrap items-center gap-2">
           {request.choices.map((label, index) => (
@@ -171,7 +173,7 @@ export function RequestPanel({ conversation, request, findingsControl, onStop }:
     const complete = ready && (request.form || answers.every((a) => a.selected.length > 0 || a.text.trim()));
     const submit = () => send({ answers: request.items.map((item, i) => rawAnswer(item, answers[i], request.form)) });
     return (
-      <Frame role={request.role} icon={<MessageCircleQuestion size={18} />} title={`${roleName(request.role)} (${request.provider}) has a question`} actions={actions}>
+      <Frame role={request.role} icon={<MessageCircleQuestion size={18} />} title={`${requester} has a question`} actions={actions}>
         <div className="max-h-[50vh] overflow-y-auto pr-1">
           {request.message && <p className="mb-3 whitespace-pre-wrap text-muted">{request.message.split("\n").slice(request.form ? 1 : 0).join("\n")}</p>}
           {ready &&

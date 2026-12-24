@@ -1,8 +1,8 @@
-import { useEffect, useId, useImperativeHandle, useLayoutEffect, useRef, useState, type ClipboardEvent, type Ref } from "react";
+import { Fragment, useEffect, useId, useImperativeHandle, useLayoutEffect, useRef, useState, type ClipboardEvent, type Ref } from "react";
 import { Paperclip } from "lucide-react";
 import { call, desktop, pickFiles } from "../lib/backend";
 import { isFilePaste, mergeAttachments, pastedName, removeAttachment } from "../lib/attachments";
-import { fileMentionAt, fileMatchesQuery, insertFileMention, type FileMention } from "../lib/fileMentions";
+import { fileMentionAt, fileMatchesQuery, insertFileMention, mentionOptions, type AgentMention, type FileMention } from "../lib/fileMentions";
 import { discardAttachmentCopies, useStore } from "../store";
 import { AttachmentChips, DropOverlay, stagePastedFiles, useFileDrop } from "./Attachments";
 import { DictateButton } from "./DictateButton";
@@ -43,7 +43,7 @@ const MAX_PASTED_FILES = 20;
 // chips in the box. `attachments` are absolute paths.
 export function TaskDescription({ workspace, value, onChange, onStart, readOnly, ref, label = "Task",
   placeholder = "Describe the task. Type @ to find a project file.", enterSends = false, variant = "task", autoFocus = true,
-  attachments, onAttachmentsChange, onAddingChange }: {
+  attachments, onAttachmentsChange, onAddingChange, agents }: {
   workspace: string;
   value: string;
   onChange: (text: string) => void;
@@ -58,6 +58,7 @@ export function TaskDescription({ workspace, value, onChange, onStart, readOnly,
   variant?: TaskDescriptionVariant;
   autoFocus?: boolean;
   attachments?: readonly string[];
+  agents?: readonly AgentMention[];
   onAttachmentsChange?: (paths: string[]) => void;
   // Called with true while mash writes pasted files into the project, and
   // with false when it is done. The parent must not send in that time.
@@ -104,8 +105,8 @@ export function TaskDescription({ workspace, value, onChange, onStart, readOnly,
   const dismissed = useRef<{ text: string; caret: number } | null>(null);
   const [mention, setMention] = useState<FileMention | null>(null);
   const [result, setResult] = useState<{ workspace: string; query: string; files: string[] | null; error?: string } | null>(null);
-  // Keep the selected file by path, so a new result with another order does not change it.
-  const [activeFile, setActiveFile] = useState<string | null>(null);
+  // The agent list is local. File results arrive later and can contain a matching name.
+  const [activeKey, setActiveKey] = useState<string | null>(null);
   const query = mention?.query;
 
   useImperativeHandle(ref, () => ({
@@ -164,8 +165,11 @@ export function TaskDescription({ workspace, value, onChange, onStart, readOnly,
   const files = readOnly || !sameWorkspace || query === undefined ? undefined
     : fresh ? result.files
     : result.files?.filter((file) => fileMatchesQuery(file, query)) ?? undefined;
-  const active = Math.max(0, activeFile === null ? 0 : files?.indexOf(activeFile) ?? 0);
-  const option = files?.[active];
+  const options = !readOnly && mention
+    ? mentionOptions(agents ?? [], mention.query, files ?? [], value[mention.start + 1] === '"')
+    : [];
+  const active = Math.max(0, options.findIndex(item => item.key === activeKey));
+  const option = options[active];
   const optionId = (index: number) => listId + "-" + index;
 
   const updateMention = (element: HTMLTextAreaElement) => {
@@ -174,7 +178,7 @@ export function TaskDescription({ workspace, value, onChange, onStart, readOnly,
     if (dismissed.current?.text === text && dismissed.current.caret === caret) return;
     dismissed.current = null;
     const next = caret === selectionEnd ? fileMentionAt(text, caret) : null;
-    if (next?.start !== mention?.start || next?.query !== query) setActiveFile(null);
+    if (next?.start !== mention?.start || next?.query !== query) setActiveKey(null);
     setMention(next);
   };
 
@@ -187,9 +191,10 @@ export function TaskDescription({ workspace, value, onChange, onStart, readOnly,
     if (mention && (mention.end > value.length || value[mention.start] !== "@")) setMention(null);
   }, [value, mention]);
 
-  const choose = (file: string) => {
+  const choose = (item: typeof option) => {
     if (!mention || readOnly) return;
-    const inserted = insertFileMention(value, mention, file);
+    const quote = !!agents && !item.agent && /^Agent[1-9]\d*$/.test(item.path);
+    const inserted = insertFileMention(value, mention, item.path, quote);
     dismissed.current = inserted;
     if (inserted.text === value) input.current?.setSelectionRange(inserted.caret, inserted.caret);
     else insertedCaret.current = inserted.caret;
@@ -254,7 +259,7 @@ export function TaskDescription({ workspace, value, onChange, onStart, readOnly,
       aria-readonly={readOnly || undefined}
       autoFocus={autoFocus}
       aria-autocomplete="list"
-      aria-controls={files?.length ? listId : undefined}
+      aria-controls={options.length ? listId : undefined}
       aria-activedescendant={option ? optionId(active) : undefined}
       onChange={(e) => {
         onChange(e.currentTarget.value);
@@ -274,11 +279,11 @@ export function TaskDescription({ workspace, value, onChange, onStart, readOnly,
           e.stopPropagation();
           dismissed.current = { text: value, caret: e.currentTarget.selectionStart };
           setMention(null);
-        } else if (files?.length && (e.key === "ArrowDown" || e.key === "ArrowUp") && !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey) {
+        } else if (options.length && (e.key === "ArrowDown" || e.key === "ArrowUp") && !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey) {
           e.preventDefault();
           const step = e.key === "ArrowDown" ? 1 : -1;
-          const index = (active + step + files.length) % files.length;
-          setActiveFile(files[index]);
+          const index = (active + step + options.length) % options.length;
+          setActiveKey(options[index].key);
           document.getElementById(optionId(index))?.scrollIntoView({ block: "nearest" });
         } else if (option && e.key === "Enter" && !e.shiftKey) {
           e.preventDefault();
@@ -291,23 +296,30 @@ export function TaskDescription({ workspace, value, onChange, onStart, readOnly,
     />
   );
 
-  const fileList = files !== undefined && (
+  const fileList = (files !== undefined || options.length > 0) && (
     <div className={`absolute inset-x-0 z-10 rounded-lg border border-line bg-panel p-1 shadow-lg ${opensAbove ? "bottom-full mb-1" : "top-full mt-1"}`}>
-      {files?.length ? (
-        <ul id={listId} role="listbox" aria-label="Project files" className="max-h-52 overflow-y-auto">
-          {files.map((file, index) => (
-            <li
-              id={optionId(index)}
-              key={file}
-              role="option"
-              aria-selected={index === active}
-              className={"cursor-pointer whitespace-pre-wrap break-all rounded-md px-2 py-1 font-mono text-[12px] " + (index === active ? "bg-side-active" : "")}
-              onMouseEnter={() => setActiveFile(file)}
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => choose(file)}
-            >
-              {file}
-            </li>
+      {options.length ? (
+        <ul id={listId} role="listbox" aria-label={agents ? "Agents and project files" : "Project files"} className="max-h-52 overflow-y-auto">
+          {options.map((item, index) => (
+            <Fragment key={item.key}>
+              {agents && (index === 0 || (!item.agent && options[index - 1].agent)) && (
+                <li role="presentation" className="px-2 py-1 text-[12px] font-bold text-muted" onMouseDown={(e) => e.preventDefault()}>
+                  {item.agent ? "Agents" : "Project files"}
+                </li>
+              )}
+              <li
+                id={optionId(index)}
+                role="option"
+                aria-selected={index === active}
+                className={"flex cursor-pointer items-center gap-2 whitespace-pre-wrap break-all rounded-md px-2 py-1 text-[13px] " + (index === active ? "bg-side-active" : "")}
+                onMouseEnter={() => setActiveKey(item.key)}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => choose(item)}
+              >
+                {item.agent?.provider && <span aria-hidden className="panel-logo" data-provider={item.agent.provider} />}
+                {item.agent ? <><b>@{item.agent.name}</b>{item.agent.label}</> : <code className="text-[12px]">{item.path}</code>}
+              </li>
+            </Fragment>
           ))}
         </ul>
       ) : (

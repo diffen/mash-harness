@@ -246,6 +246,8 @@ class Activity:
             self.acp(msg)
         elif self.provider == "muse":
             self.muse(msg)
+        elif self.provider == "test" and isinstance(msg.get("activity"), str):
+            self.say(msg["activity"])
         elif self.provider == "test" and isinstance(msg.get("agent"), str):
             # The offline test agent sends its chat reply as {"agent": TEXT}.
             self.prose(msg["agent"])

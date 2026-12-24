@@ -1,6 +1,6 @@
 import { RenameButton } from "./RenameDialog";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { EyeOff, MessageSquare, Search, Star, X } from "lucide-react";
+import { EyeOff, Search, Star, X } from "lucide-react";
 import { call } from "../lib/backend";
 import { draftTitle, timeOf } from "../lib/drafts";
 import { taskLabel } from "../lib/attachments";
@@ -16,10 +16,10 @@ import {
   toggleSearchSource,
 } from "../lib/taskSearch";
 import type { Project, SearchSnippet, Summary, TaskSearchHit, TaskSearchResponse, WorkerStatus } from "../lib/types";
-import { useStore } from "../store";
+import { conversationState, useStore } from "../store";
 import { IS_MAC } from "./PreferencesDialog";
 import { DictateButton } from "./DictateButton";
-import { StateMark, stateText } from "./Sidebar";
+import { ActivityMark, StateMark, stateText } from "./Sidebar";
 import { Button } from "./ui";
 
 export const SEARCH_SHORTCUT = IS_MAC ? "Command-Shift-F" : "Control-Shift-F";
@@ -106,7 +106,7 @@ function ResultCard({
           onClick={() => onOpen(null)}
           className="flex min-w-0 flex-1 items-start gap-2.5 text-left"
         >
-          <span className="mt-1 flex w-3.5 shrink-0 justify-center" aria-label={status} title={status}>
+          <span className="flex h-5 w-4.5 shrink-0 items-center justify-center" aria-label={status} title={status}>
             <StateMark summary={summary} worker={worker} />
           </span>
           <span className={"min-w-0 flex-1 line-clamp-2 text-[15px] font-bold leading-snug hover:text-impl " + (hidden ? "text-muted" : "text-ink")}>
@@ -115,11 +115,6 @@ function ResultCard({
         </button>
         <div className="flex shrink-0 items-center gap-1.5">
           <RenameButton summary={summary} />
-          {summary.chat && (
-            <span className="inline-flex items-center gap-1 rounded-full bg-sunk px-2 py-0.5 text-[11px] font-medium text-muted">
-              <MessageSquare size={11} aria-hidden /> Chat
-            </span>
-          )}
           {favorite && (
             <span className="text-wait" title="Favorite" aria-label="Favorite">
               <Star size={13} className="fill-current" aria-hidden />
@@ -136,10 +131,15 @@ function ResultCard({
         </div>
       </div>
 
-      <div className="mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 pl-6 text-[12px] text-faint">
+      <div className="mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 pl-7 text-[12px] text-faint">
+        <ActivityMark summary={summary} state={conversationState(summary, worker)} />
         <span>{status}</span>
-        <span aria-hidden>·</span>
-        <span>{rolesBrief(summary)}</span>
+        {summary.mode !== "brainstorm" && (
+          <>
+            <span aria-hidden>·</span>
+            <span>{rolesBrief(summary)}</span>
+          </>
+        )}
         {updated && (
           <>
             <span aria-hidden>·</span>
@@ -156,13 +156,13 @@ function ResultCard({
       </div>
 
       {hit.matches.length > 0 && (
-        <div className="mt-3 flex flex-col gap-1.5 pl-6">
+        <div className="mt-3 flex flex-col gap-1.5 pl-7">
           {hit.matches.map((snippet, idx) => (
             <SnippetRow key={`${snippet.source}-${snippet.label}-${idx}`} snippet={snippet} onOpen={() => onOpen(snippet.anchor)} />
           ))}
           {extraMatches > 0 && (
             <p className="text-[11px] text-faint">
-              +{extraMatches} more {extraMatches === 1 ? "match" : "matches"} in this {summary.chat ? "chat" : "task"}
+              +{extraMatches} more {extraMatches === 1 ? "match" : "matches"} in this {summary.mode ?? (summary.chat ? "chat" : "task")}
             </p>
           )}
         </div>

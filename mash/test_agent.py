@@ -53,6 +53,8 @@ class TestHost:
         self._assigned_log_path = None
         self.prompts.append(prompt)
         action = self.script.pop(0) if self.script else {}
+        self.resolved_model = action.get("resolved_model")
+        self.resolved_effort = action.get("resolved_effort")
         self._confirm_cancel = action.get("confirm_cancel", True)
         self.turn_accepted = bool(action.get(
             "turn_accepted",
@@ -69,11 +71,19 @@ class TestHost:
             policy(Req(1, QUESTION, "question", "test/question", questions=q))
         if action.get("permission"):
             policy(Req(2, PERMISSION, "permission", "test/write", choices=["allow", "deny"]))
+        if action.get("activity"):
+            self.on_event("stdout", json.dumps({"activity": action["activity"]}))
         if action.get("sleep"):
             self.on_event("stdout", "Offline test agent is working.")
             until = time.monotonic() + float(action["sleep"])
             observed = 0
-            while steering and time.monotonic() < until:
+            tick = kwargs.get("on_tick") if self.role.startswith("Agent") else None
+            while (steering or tick) and time.monotonic() < until:
+                if tick:
+                    tick(time.monotonic() - until + float(action["sleep"]), None)
+                if not steering:
+                    time.sleep(.02)
+                    continue
                 behavior = action.get("steer_behavior", "apply")
                 if behavior == "late":
                     steering.accept()
@@ -90,13 +100,15 @@ class TestHost:
                 if action.get("wait_for_steers") and observed >= action["wait_for_steers"]:
                     break
                 time.sleep(0.02)
-            if not steering:
+            if not steering and not tick:
                 time.sleep(float(action["sleep"]))
         if kind is None or kind == "chat":
             # A chat turn has no log destination. The test agent replies with text.
             reply = action.get("reply", "Offline test reply.")
             if received:
                 reply = action.get("steered_reply", "\n\n".join(received))
+            if action.get("progress"):
+                self.on_event("stdout", json.dumps({"agent": action["progress"]}))
             if reply:
                 self.on_event("stdout", json.dumps({"agent": reply}))
             return TurnResult(status=action.get("status", COMPLETED), session_id=self.session_id)

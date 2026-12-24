@@ -78,6 +78,11 @@ export function preferenceChanges(
     if (form.chat_agent.provider) changes.chat_agent = cleanChoice(form.chat_agent);
     else error ??= "Select a provider for the chat agent.";
   }
+  if (JSON.stringify(form.brainstorm) !== JSON.stringify(saved.brainstorm)) {
+    if (form.brainstorm?.members.some(m => !m.provider)) error = "Choose a provider for each panel member.";
+    else changes.brainstorm = form.brainstorm;
+  }
+  if (form.brainstorm_yolo !== saved.brainstorm_yolo) changes.brainstorm_yolo = form.brainstorm_yolo;
   if (form.chat_yolo !== saved.chat_yolo) changes.chat_yolo = form.chat_yolo;
   if (form.max_reviews !== saved.max_reviews) {
     if (Number.isSafeInteger(form.max_reviews) && form.max_reviews > 0) changes.max_reviews = form.max_reviews;

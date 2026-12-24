@@ -369,7 +369,7 @@ fn issue(
         .map_err(err)?
         .get_public_key();
     Ok(json!({"ticket":ticket,"version":1,
-          "actions":["home","get","log","chat","tool","files","preview","search","models","efforts","usage","probe","result","start","command","steer","answer","stop","delete","rename","project","preferences"],"generation":s.generation(),"vapid":B64.encode(vapid),
+          "actions":["home","get","log","chat","tool","files","preview","search","models","efforts","usage","probe","result","start","panel","command","steer","answer","stop","delete","rename","project","preferences"],"generation":s.generation(),"vapid":B64.encode(vapid),
         "alerts":!device["push"].is_null(),"alertsOff":alerts_off(device)}))
 }
 
@@ -415,6 +415,7 @@ fn dispatch(
             op,
             "start"
                 | "command"
+                | "panel"
                 | "steer"
                 | "stop"
                 | "answer"
@@ -475,7 +476,7 @@ pub(super) async fn serve(
     )?;
     let hello = rpc(&s.app, generation, "hello", Value::Null).await?;
     ensure(
-        hello["protocol"] == 11
+        hello["protocol"] == 12
             && hello["features"]["phone_projects"] == true
             && hello["state_dir"] == s.binding["state"],
         "Backend changed.",

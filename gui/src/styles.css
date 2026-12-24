@@ -60,6 +60,43 @@
   }
 }
 
+.preferences-form :is(section, h3, input, select, textarea) { scroll-margin-block: 4rem; }
+.panel-violet { --member: light-dark(#6a32ad, #ceaaff); color: var(--member); }
+.panel-cyan { --member: light-dark(#056384, #80d9fa); color: var(--member); }
+.panel-slate { --member: light-dark(#46516a, #becbe0); color: var(--member); }
+.panel-logo {
+  flex: none;
+  width: 21px;
+  height: 21px;
+  border-radius: 6px;
+  background: white center / 70% no-repeat;
+  box-shadow: inset 0 0 0 1px #161a3014;
+}
+.panel-logo[data-provider="claude"] { background-image: url("../phone/icons/claude.svg"); }
+.panel-logo[data-provider="codex"] { background-image: url("../phone/icons/codex.svg"); background-size: 124%; }
+.panel-logo[data-provider="grok"] { background-image: url("../phone/icons/grok.svg"); }
+.panel-logo[data-provider="muse"] { background-image: url("../phone/icons/muse.svg"); }
+.panel-logo[data-provider="antigravity"] { background-image: url("../phone/icons/antigravity.svg"); background-size: 84%; }
+.panel-logo[data-provider="opencode"] { background-image: url("../phone/icons/opencode.svg"); background-size: auto 60%; }
+.panel-pill > span { max-width: 15rem; }
+.panel-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 12px;
+  height: 32px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 700;
+  background: var(--member, var(--user));
+  color: var(--on-role);
+}
+.panel-pill.live {
+  border: 2px dashed var(--member);
+  color: var(--member);
+  background: var(--panel);
+}
+
 @theme inline {
   --color-base: var(--base);
   --color-panel: var(--panel);
@@ -192,6 +229,9 @@ body {
 }
 
 /* Role colors as one variable, so a component can use --role. */
+#panel-request {
+  color: var(--ink);
+}
 .role-implementer {
   --role: var(--impl);
   --role-soft: var(--impl-soft);

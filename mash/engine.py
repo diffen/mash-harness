@@ -19,6 +19,24 @@ YOLO_WARNING = ("Warning: YOLO approves tool actions for both roles without perm
                 "User questions still require an answer.")
 
 
+def reported_setting(host, key):
+    value = getattr(host, "resolved_" + key, None)
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+def record_provider_run(c, host, choice, mode, role, number, attempt, result):
+    """Keep a record per dispatch. The normal turn save commits it to conversation.json."""
+    run = dict(mode=mode, role=role, turn=number, attempt_id=attempt, provider=choice["provider"],
+               status=result.status if result is not None else None)
+    for key in ("model", "effort"):
+        reported = reported_setting(host, key)
+        selected = choice.get(key) or None
+        run[key] = reported or selected
+        run[key + "_source"] = "reported" if reported else ("selected" if selected else "unknown")
+    c.data["provider_runs"].append(run)
+    c.event("provider_run", **run)
+
+
 class _FormExit(Exception):
     """The user declined or cancelled a provider form."""
 
@@ -292,7 +310,7 @@ class Engine:
                     if not host.session_id or host.session_id != saved:
                         raise HostResumeError(
                             f"Cannot confirm {role} session resume: provider returned {host.session_id!r}; "
-                            f"mash requested {saved!r}. Retry, or use /reset-session {role} to start a fresh session."
+                            f"mash requested {saved!r}."
                         )
                     resumed_confirmed = True
                     host._resume_event_logged = True
@@ -320,17 +338,12 @@ class Engine:
             host = self.hosts.pop(role, None)
             if host is not None:
                 host.stop()
-            if isinstance(exc, HostResumeError):
-                msg = str(exc)
-                if "/reset-session" not in msg:
-                    msg = f"{msg} Retry, or use /reset-session {role} to start a fresh session."
-                self._set_resume_error(role, msg)
-                raise HostResumeError(msg) from exc
-            if saved:
-                msg = (
-                    f"Cannot resume saved {role} session: {exc}. "
-                    f"Retry, or use /reset-session {role} to start a fresh session."
-                )
+            if saved or isinstance(exc, HostResumeError):
+                msg = str(exc) if isinstance(exc, HostResumeError) else f"Cannot resume saved {role} session: {exc}."
+                if self.c.data.get("brainstorm"):
+                    msg += " Retry or skip this turn."
+                elif "/reset-session" not in msg:
+                    msg += f" Retry, or use /reset-session {role} to start a fresh session."
                 self._set_resume_error(role, msg)
                 raise HostResumeError(msg) from exc
             raise
@@ -706,7 +719,11 @@ class Engine:
                     host.steering = steering
                 dispatched = True
                 options = {"attach_uuid": attached} if attached else {}
-                result = host.run_turn(prompt, self.policy, on_tick=tick, **options)
+                result = None
+                try:
+                    result = host.run_turn(prompt, self.policy, on_tick=tick, **options)
+                finally:
+                    record_provider_run(c, host, selection, "chat", role, number, None, result)
                 dispatched = False
                 if steering and result.status != "session_unavailable":
                     steering.close()
@@ -909,7 +926,11 @@ class Engine:
                             raise KeyboardInterrupt
                         host.steering = steering
                     dispatched_role = role
-                    result = host.run_turn(prompt, self.policy, on_tick=tick)
+                    result = None
+                    try:
+                        result = host.run_turn(prompt, self.policy, on_tick=tick)
+                    finally:
+                        record_provider_run(self.c, host, selection, "task", role, self.c.data["turn_number"], attempt, result)
                     dispatched_role = None
                     if steering:
                         host.steering = None

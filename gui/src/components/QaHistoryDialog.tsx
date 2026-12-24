@@ -1,6 +1,7 @@
+import { useContext } from "react";
 import { MessageCircleQuestion } from "lucide-react";
 import type { ReferenceQaHistory, ReferenceQaItem } from "../lib/timelineView";
-import { Button, Modal, RoleMark } from "./ui";
+import { Button, Modal, RoleMark, TurnNumbers } from "./ui";
 
 function statusLabel(item: ReferenceQaItem): string | null {
   if (item.status === "answered") return null;
@@ -13,15 +14,16 @@ function statusLabel(item: ReferenceQaItem): string | null {
   return "Cancelled";
 }
 
-function turnBadge(item: ReferenceQaItem): string | null {
-  if (item.chatTurnNumber != null) return `Chat turn ${item.chatTurnNumber}`;
-  if (item.turnNumber != null) return `Turn ${item.turnNumber}`;
+function useTurnBadge(item: ReferenceQaItem): string | null {
+  const numbers = useContext(TurnNumbers);
+  if (item.chatTurnNumber != null) return `Turn ${numbers.chat(item.chatTurnNumber)}`;
+  if (item.turnNumber != null) return `Turn ${numbers.task(item.turnNumber)}`;
   return null;
 }
 
 function QaDialogCard({ item, onJump }: { item: ReferenceQaItem; onJump?: (anchor: string) => void }) {
   const status = statusLabel(item);
-  const turn = turnBadge(item);
+  const turn = useTurnBadge(item);
   return (
     <div className="rounded-lg border border-line bg-panel px-4 py-3">
       <div className="mb-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px]">

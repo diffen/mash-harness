@@ -4,7 +4,30 @@
 // update (FR-2.4c, AC-40b, GUI-4). Task startup still blocks work until support
 // is available.
 
-import type { ProbeResult, ProviderUsage, UsageWindow } from "./types";
+import type { PanelState, ProbeResult, ProviderUsage, RoleChoice, UsageWindow } from "./types";
+
+const providerNames = new Map([
+  ["antigravity", "Antigravity"], ["claude", "Claude"], ["codex", "Codex"],
+  ["grok", "Grok"], ["muse", "Muse"], ["opencode", "OpenCode"],
+]);
+
+export function providerLabel(choice: RoleChoice): string {
+  if (!choice.provider) return "";
+  const provider = providerNames.get(choice.provider) ?? choice.provider;
+  return choice.model ? provider + " · " + choice.model : provider;
+}
+
+// Keep routing IDs and the shared transcript independent of the user's display labels.
+export function panelModel(panel: PanelState, name: string, turnModel?: string) {
+  const member = panel.members[name];
+  return member?.choice.model || turnModel || member?.resolved_model;
+}
+
+export function panelName(panel: PanelState, name: string, turnModel?: string): string {
+  const choice = panel.members[name]?.choice;
+  if (!choice?.provider) return name === "User" ? "You" : name;
+  return name + " · " + providerLabel({ ...choice, model: panelModel(panel, name, turnModel) || null });
+}
 
 export interface ProviderOption {
   value: string;

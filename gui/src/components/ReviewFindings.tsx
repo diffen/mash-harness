@@ -1,8 +1,8 @@
-import { Fragment, memo, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { Fragment, memo, useContext, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { ChevronDown, ChevronRight, CornerDownRight, FileText } from "lucide-react";
 import { filterFindings, findingStatus, findingsSummary, type Finding, type FindingEvent, type FindingFilter, type FindingsHistory, type FindingSource, type FindingsWarning, type Review } from "../lib/reviewFindings";
 import type { Summary } from "../lib/types";
-import { Button, Md, Select, roleName } from "./ui";
+import { Button, Md, Select, TurnNumbers, roleName } from "./ui";
 
 export interface FindingsSelection {
   filter: FindingFilter;
@@ -31,10 +31,11 @@ function preview(text: string, length = 155) {
 }
 
 function SourceButton({ source, onOpen, label = "Open source log" }: { source: FindingSource; onOpen: OpenSource; label?: string }) {
+  const { task } = useContext(TurnNumbers);
   if (!source.available) return <span className="text-[12px] text-muted">Source log unavailable</span>;
   return (
     <Button
-      aria-label={label + " for " + roleName(source.role).toLowerCase() + " turn " + source.turn_number}
+      aria-label={label + " for " + roleName(source.role).toLowerCase() + " turn " + task(source.turn_number)}
       className="px-2 py-0.5 text-[12px]"
       onClick={(event) => onOpen(source, event.currentTarget)}
     >
@@ -43,10 +44,10 @@ function SourceButton({ source, onOpen, label = "Open source log" }: { source: F
   );
 }
 
-function turnLabel(source: FindingSource, review?: number) {
+function turnLabel(source: FindingSource, number: number, review?: number) {
   return [
     roleName(source.role),
-    "Turn " + source.turn_number,
+    "Turn " + number,
     review == null ? null : "Review " + review,
     [source.provider, source.model].filter(Boolean).join(" / "),
   ].filter(Boolean).join(" · ");
@@ -96,8 +97,9 @@ function FindingsWarnings({ history, loading, workspace, onOpen }: {
   onOpen: OpenSource;
 }) {
   const [expanded, setExpanded] = useState(false);
+  const { task } = useContext(TurnNumbers);
   if (!history.warnings.length) return null;
-  const turns = [...new Set(history.warnings.map((warning) => warning.source.turn_number))];
+  const turns = [...new Set(history.warnings.map((warning) => task(warning.source.turn_number)))];
   return (
     <details className="rounded-lg border border-line bg-sunk p-3 text-[13px]" onToggle={(event) => setExpanded(event.currentTarget.open)}>
       <summary className="cursor-pointer font-medium">
@@ -107,7 +109,7 @@ function FindingsWarnings({ history, loading, workspace, onOpen }: {
         {history.warnings.map((warning, index) => (
           <li key={index} className="min-w-0 rounded-md border border-line bg-panel p-2">
             <p className="mb-1 break-words">
-              <strong>Turn {warning.source.turn_number}</strong> · {warning.message}
+              <strong>Turn {task(warning.source.turn_number)}</strong> · {warning.message}
               {warning.line && <span className="text-muted"> · Line {warning.line}</span>}
             </p>
             {warning.excerpt && <WarningExcerpt warning={warning} workspace={workspace} />}
@@ -137,12 +139,13 @@ function ReviewSummary({ review, selection, onToggle, summary, onOpen, loading }
   onOpen: OpenSource;
   loading: boolean;
 }) {
+  const { task } = useContext(TurnNumbers);
   const notesKey = "notes:" + review.source.turn_number;
   const couldNotIdentify = review.log && !review.reports.size && !review.log.explicitNone;
   return (
     <section aria-label={"Review " + review.number + " summary"} className="space-y-2 rounded-lg border border-line bg-panel p-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <p className="font-semibold">Review {review.number} · Turn {review.source.turn_number}</p>
+        <p className="font-semibold">Review {review.number} · Turn {task(review.source.turn_number)}</p>
         <SourceButton source={review.source} onOpen={onOpen} label="Open review log" />
       </div>
       <p className="text-[13px] text-muted">
@@ -172,6 +175,7 @@ function FindingHistory({ finding, review, selection, summary, onSelect, onOpen 
   onOpen: OpenSource;
 }) {
   const title = useRef<HTMLHeadingElement>(null);
+  const { task } = useContext(TurnNumbers);
   const keys = detailsKeys(finding);
   const allExpanded = keys.every((key) => selection.expanded.has(key));
   const anyExpanded = keys.some((key) => selection.expanded.has(key));
@@ -215,14 +219,14 @@ function FindingHistory({ finding, review, selection, summary, onSelect, onOpen 
           const selected = eventReview !== undefined && eventReview.number === review?.number;
           return (
             <li key={key} className={"min-w-0 rounded-lg border p-3 " + (selected ? "border-ink" : "border-line")}>
-              <p className="mb-1 text-[12px] font-medium text-muted">{turnLabel(source, eventReview?.number)}{selected && " · Selected review"}</p>
+              <p className="mb-1 text-[12px] font-medium text-muted">{turnLabel(source, task(source.turn_number), eventReview?.number)}{selected && " · Selected review"}</p>
               {event.kind === "report" || event.kind === "reply" ? (
                 <>
                   <p className="break-words font-semibold">
                     {event.kind === "report" ? event.title : event.response || event.originalValue || "Reply excerpt"}
                   </p>
                   <p className="mb-2 break-words text-[13px] text-muted">
-                    {event.kind === "report" ? event.severity : "Reply to review " + event.precedingReview.number + " (turn " + event.precedingReview.source.turn_number + ")"}
+                    {event.kind === "report" ? event.severity : "Reply to review " + event.precedingReview.number + " (turn " + task(event.precedingReview.source.turn_number) + ")"}
                     {!expanded && event.body && " · Excerpt: " + preview(event.body)}
                   </p>
                   <div className="space-y-2">
@@ -265,6 +269,7 @@ export const ReviewFindings = memo(function ReviewFindings({ history, summary, s
   onClose: () => void;
   loading: boolean;
 }) {
+  const { task } = useContext(TurnNumbers);
   const activeRow = useRef<HTMLButtonElement>(null);
   const selectedReview = history.reviews.find((review) => review.source.turn_number === selection.reviewTurn);
   const rows = useMemo(() => filterFindings(history.findings, selectedReview, selection.filter), [history.findings, selectedReview, selection.filter]);
@@ -326,7 +331,7 @@ export const ReviewFindings = memo(function ReviewFindings({ history, summary, s
       )}
       {history.followUps.length > 0 && (
         <ul aria-label="Task follow-ups" className="flex flex-wrap gap-x-4 gap-y-1 text-[12px] text-muted">
-          {history.followUps.map((followUp) => <li key={followUp.number}>Follow-up {followUp.number} · After turn {followUp.turn_number}</li>)}
+          {history.followUps.map((followUp) => <li key={followUp.number}>Follow-up {followUp.number} · After turn {task(followUp.turn_number)}</li>)}
         </ul>
       )}
       <div className="flex flex-wrap items-end justify-between gap-2">
@@ -352,7 +357,7 @@ export const ReviewFindings = memo(function ReviewFindings({ history, summary, s
             <option value="">Whole conversation</option>
             {history.reviews.map((review) => (
               <option key={review.source.turn_number} value={review.source.turn_number}>
-                Review {review.number} · Turn {review.source.turn_number}{boundaries.has(review.number) && " · After follow-up"}
+                Review {review.number} · Turn {task(review.source.turn_number)}{boundaries.has(review.number) && " · After follow-up"}
               </option>
             ))}
           </Select>
@@ -380,11 +385,11 @@ export const ReviewFindings = memo(function ReviewFindings({ history, summary, s
                   key={review.number}
                   type="button"
                   aria-pressed={selectedReview?.number === review.number}
-                  aria-label={"Review " + review.number + ", turn " + review.source.turn_number +
+                  aria-label={"Review " + review.number + ", turn " + task(review.source.turn_number) +
                     (boundaries.has(review.number) ? ", after follow-up " + boundaries.get(review.number)?.join(", ") : "")}
                   onClick={() => selectReview(review.source.turn_number)}
                   style={{ gridRow: 1, gridColumn: review.number + 1 }}
-                  title={"Review " + review.number + " · Turn " + review.source.turn_number}
+                  title={"Review " + review.number + " · Turn " + task(review.source.turn_number)}
                   className={"findings-review-cell flex items-center justify-center gap-0.5 border-b border-l border-line py-2 text-[12px] font-semibold hover:bg-panel " +
                     (selectedReview?.number === review.number ? "bg-ink text-panel hover:bg-ink" : "bg-sunk")}
                 >

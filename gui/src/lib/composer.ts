@@ -86,6 +86,36 @@ const texts = new Map<string, string>();
 export function taskDraftKey(id: string) {
   return "task:" + id;
 }
+// A panel has its own draft. Chat cleanup on a non-chat update must
+// never erase it. A send can finish while another conversation is open.
+export const panelDraftKey = (id: string) => "panel:" + id;
+const panelSends = new Map<string, Draft>();
+
+export function panelDraft(id: string): Draft {
+  const key = panelDraftKey(id);
+  return { text: composerText(key), files: composerFiles(key) };
+}
+
+export function sendingPanel(id: string) {
+  return panelSends.has(id);
+}
+
+export function beginPanelSend(id: string) {
+  if (sendingPanel(id)) return false;
+  panelSends.set(id, panelDraft(id));
+  notifyComposer(panelDraftKey(id));
+  return true;
+}
+
+export function finishPanelSend(id: string, accepted: boolean) {
+  const pending = panelSends.get(id);
+  if (!pending) return;
+  panelSends.delete(id);
+  const key = panelDraftKey(id);
+  if (accepted && unchanged(key, pending)) forgetComposerText(key);
+  notifyComposer(key);
+}
+
 const continueDrafts = new Map<string, string>();
 // Absolute paths of the attached files, for the same three inputs.
 const files = new Map<string, string[]>();
@@ -301,11 +331,13 @@ export function allDraftFiles(id: string): string[] {
   const pending = pendingChatDrafts.get(id);
   return mergeAttachments(
     mergeAttachments(mergeAttachments(composerFiles(id), taskDraftFiles(id)), sending.get(id)?.staged ?? sending.get(taskDraftKey(id))?.staged ?? []),
-    mergeAttachments(continueDraftFiles(id), pending?.files ?? []),
+    mergeAttachments(mergeAttachments(continueDraftFiles(id), pending?.files ?? []), composerFiles(panelDraftKey(id))),
   );
 }
 
 export function forgetAllDrafts(id: string) {
+  panelSends.delete(id);
+  forgetComposerText(panelDraftKey(id));
   forgetSteers(id);
   const hadText = texts.delete(id);
   const hadFiles = files.delete(id);
